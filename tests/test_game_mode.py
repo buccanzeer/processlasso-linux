@@ -9,7 +9,7 @@ from unittest import mock
 
 import game_identity
 import game_mode
-import process_lasso_game
+import processlasso_linux_game
 import config
 
 
@@ -19,6 +19,16 @@ class GameIdentityTests(unittest.TestCase):
                 "Z:\\Games\\SpaceGame.exe"]
         self.assertEqual(game_identity.executable_alias(argv), "spacegame.exe")
 
+    def test_wine_command_resolves_windows_game_executable(self):
+        argv = [
+            "/games/runners/wine64",
+            r"C:\Program Files\RSI Launcher\RSI Launcher.exe",
+        ]
+
+        self.assertEqual(
+            game_identity.executable_alias(argv), "rsi launcher.exe"
+        )
+
     def test_native_identity_is_reused_by_safe_executable_alias(self):
         config = {"games": []}
         catalog = game_identity.GameCatalog(config)
@@ -27,6 +37,48 @@ class GameIdentityTests(unittest.TestCase):
         self.assertIsNone(warning)
         self.assertEqual(first.game_id, second.game_id)
         self.assertEqual(config["games"][0]["executable_aliases"], ["foo"])
+
+    def test_lutris_umu_games_have_separate_reusable_profiles(self):
+        cfg = {"games": [{"id": "old", "name": "umu-run",
+                          "executable_aliases": ["umu-run"]}]}
+        catalog = game_identity.GameCatalog(cfg)
+        first, _ = catalog.resolve(["/usr/bin/umu-run", "/games/one/Game.exe"],
+                                   {"GAME_NAME": "One", "GAME_DIRECTORY": "/games/one"})
+        second, _ = catalog.resolve(["/usr/bin/umu-run", "/games/two/Game.exe"],
+                                    {"GAME_NAME": "Two", "GAME_DIRECTORY": "/games/two"})
+        cfg["games"][1]["name"] = "My custom name"
+        again, _ = catalog.resolve(["umu-run", "/games/one/Game.exe"],
+                                   {"GAME_NAME": "One", "GAME_DIRECTORY": "/games/one"})
+        self.assertNotEqual(first.game_id, second.game_id)
+        self.assertNotEqual(first.game_id, "old")
+        self.assertEqual(first.game_id, again.game_id)
+        self.assertEqual(again.name, "My custom name")
+        self.assertEqual(first.executable_aliases, ("game.exe",))
+
+    def test_lutris_same_title_in_different_directories_is_distinct(self):
+        catalog = game_identity.GameCatalog({})
+        first, _ = catalog.resolve(["umu-run"],
+                                   {"GAME_NAME": "Game", "GAME_DIRECTORY": "/one"})
+        second, _ = catalog.resolve(["umu-run"],
+                                    {"GAME_NAME": "Game", "GAME_DIRECTORY": "/two"})
+        self.assertNotEqual(first.game_id, second.game_id)
+        self.assertEqual(first.executable_aliases, ())
+
+    def test_umu_without_metadata_uses_game_executable(self):
+        identity, _ = game_identity.GameCatalog({}).resolve(
+            ["/usr/bin/umu-run", "/games/SpaceGame.exe"], {})
+        self.assertEqual(identity.name, "spacegame")
+        self.assertEqual(identity.executable_aliases, ("spacegame.exe",))
+
+    @mock.patch("processlasso_linux_game.socket.socket")
+    def test_wrapper_passes_lutris_metadata_without_unrelated_environment(self, socket):
+        socket.return_value.recv.return_value = b'{"ok": true}'
+        with mock.patch.dict(os.environ, {"GAME_NAME": "One", "GAME_DIRECTORY": "/one",
+                                          "SECRET": "private"}, clear=True):
+            processlasso_linux_game._request(["umu-run", "game.exe"])
+        request = json.loads(socket.return_value.sendall.call_args.args[0])
+        self.assertEqual(request["environment"],
+                         {"GAME_NAME": "One", "GAME_DIRECTORY": "/one"})
 
     def test_ambiguous_alias_uses_defaults(self):
         config = {"games": [
@@ -43,8 +95,66 @@ class GameIdentityTests(unittest.TestCase):
                                                 {"type": "offset", "offset": 2})
         self.assertEqual(game_identity.effective_policy(cfg, identity), {
             "affinity": None, "nice": {"type": "offset", "offset": 2},
-            "wrappers": [], "environment": [],
+            "wrappers": [], "environment": [], "focus_game": False,
         })
+
+    def test_legacy_profile_inherits_launch_defaults_without_sharing_lists(self):
+        cfg = {"wrappers": ["gamemoderun", "mangohud"], "environment": ["GPU=nvidia"],
+               "games": [{"id": "1", "name": "Game"}]}
+        identity, warning = game_identity.GameCatalog(cfg).resolve(["game"], {}, "1")
+        self.assertIsNone(warning)
+        policy = game_identity.effective_policy(cfg, identity)
+        self.assertEqual(policy["wrappers"], cfg["wrappers"])
+        self.assertEqual(policy["environment"], cfg["environment"])
+        policy["wrappers"].clear()
+        policy["environment"].clear()
+        self.assertEqual(cfg["wrappers"], ["gamemoderun", "mangohud"])
+        self.assertEqual(cfg["environment"], ["GPU=nvidia"])
+
+    def test_autofocus_inheritance_and_explicit_overrides_are_strict_booleans(self):
+        for default in (False, True, "true", "false", None):
+            for override in ("inherit", True, False, "true", "false", None):
+                with self.subTest(default=default, override=override):
+                    cfg = {"focus_game": default, "games": [{
+                        "id": "1", "name": "Game", "focus_game": override}]}
+                    identity = game_identity.GameCatalog(cfg)._view(cfg["games"][0])
+                    expected = override if isinstance(override, bool) else default is True
+                    self.assertIs(game_identity.effective_policy(cfg, identity)["focus_game"], expected)
+        legacy = game_identity.GameCatalog({})._view({"id": "1", "name": "Game"})
+        self.assertEqual(legacy.focus_game, "inherit")
+        self.assertIs(game_identity.effective_policy({}, legacy)["focus_game"], False)
+
+    def test_autofocus_initialization_defaults_off_and_preserves_existing_choices(self):
+        for value in (None, False, True):
+            cfg = {"game_mode": {"defaults_initialized": True}}
+            if value is not None:
+                cfg["game_mode"]["focus_game"] = value
+            initialized = config._initialize_game_mode_defaults(cfg)
+            self.assertIs(initialized["game_mode"]["focus_game"], value is True)
+
+    def test_profile_launch_overrides_resolve_independently(self):
+        cfg = {"wrappers": ["gamemoderun"], "environment": ["GPU=nvidia"], "games": []}
+        cases = [
+            ("disabled", "inherit", [], ["GPU=nvidia"]),
+            ("inherit", "disabled", ["gamemoderun"], []),
+            (["mangohud", "custom --flag"], ["GPU=amd", "LABEL=two words"],
+             ["mangohud", "custom --flag"], ["GPU=amd", "LABEL=two words"]),
+            ([], [], [], []),
+        ]
+        for wrappers, environment, expected_wrappers, expected_environment in cases:
+            with self.subTest(wrappers=wrappers, environment=environment):
+                game = {"id": "1", "name": "Game", "wrappers": wrappers, "environment": environment}
+                cfg["games"] = [game]
+                identity, warning = game_identity.GameCatalog(cfg).resolve(["game"], {}, "1")
+                self.assertIsNone(warning)
+                policy = game_identity.effective_policy(cfg, identity)
+                self.assertEqual(policy["wrappers"], expected_wrappers)
+                self.assertEqual(policy["environment"], expected_environment)
+                for field in ("wrappers", "environment"):
+                    if isinstance(game[field], list):
+                        self.assertIsNot(policy[field], game[field])
+                self.assertEqual(cfg["wrappers"], ["gamemoderun"])
+                self.assertEqual(cfg["environment"], ["GPU=nvidia"])
 
 
 class GameModeDefaultTests(unittest.TestCase):
@@ -98,6 +208,7 @@ class GameModeDefaultTests(unittest.TestCase):
             loaded["game_mode"]["environment"],
         )
         self.assertEqual(persisted["game_mode"]["wrappers"], [])
+        self.assertIs(persisted["game_mode"]["focus_game"], False)
         cpu_info.assert_not_called()
 
 
@@ -134,9 +245,9 @@ class GameSessionPreferenceTests(unittest.TestCase):
         self.assertIsNone(manager._active_ccd)
         self.assertIsNone(manager.config["game_mode"]["ccd_preference"])
 
-    @mock.patch("process_lasso_game.os.execvp")
-    @mock.patch("process_lasso_game.apply_launch_policy", return_value=[])
-    @mock.patch("process_lasso_game._request")
+    @mock.patch("processlasso_linux_game.os.execvp")
+    @mock.patch("processlasso_linux_game.apply_launch_policy", return_value=[])
+    @mock.patch("processlasso_linux_game._request")
     def test_wrapper_preserves_exact_argv_and_existing_environment(self, request, apply, execvp):
         policy = {"environment": [
             "__NV_PRIME_RENDER_OFFLOAD=1",
@@ -145,7 +256,7 @@ class GameSessionPreferenceTests(unittest.TestCase):
         ], "wrappers": ["gamemoderun", "mangohud"]}
         request.return_value = {"ok": True, "token": "abc", "policy": policy}
         with mock.patch.dict(os.environ, {"LD_PRELOAD": "libexample.so"}, clear=True):
-            process_lasso_game.main(["--", "command", "a b", "--flag"])
+            processlasso_linux_game.main(["--", "command", "a b", "--flag"])
             self.assertEqual(os.environ["LD_PRELOAD"], "libexample.so")
             self.assertEqual(os.environ[game_mode.MARKER_ENV], "abc")
             self.assertEqual(os.environ["__NV_PRIME_RENDER_OFFLOAD"], "1")
@@ -172,16 +283,16 @@ class GameSessionPreferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             game_mode.parse_wrapper_commands(["mangohud '"])
 
-    @mock.patch("process_lasso_game.os.execvp")
-    @mock.patch("process_lasso_game.apply_launch_policy", return_value=[])
-    @mock.patch("process_lasso_game._request")
+    @mock.patch("processlasso_linux_game.os.execvp")
+    @mock.patch("processlasso_linux_game.apply_launch_policy", return_value=[])
+    @mock.patch("processlasso_linux_game._request")
     def test_invalid_wrapper_config_fails_open(self, request, _apply, execvp):
         request.return_value = {
             "ok": True, "token": "abc",
             "policy": {"wrappers": ["mangohud '"]},
         }
 
-        process_lasso_game.main(["game", "--flag"])
+        processlasso_linux_game.main(["game", "--flag"])
 
         execvp.assert_called_once_with("game", ["game", "--flag"])
 

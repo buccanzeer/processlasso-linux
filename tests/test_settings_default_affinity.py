@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 import unittest
 from unittest import mock
 
@@ -10,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication
 
 import cpu_tools
+from types import SimpleNamespace
 from gui.settings_tab import SettingsTab
 
 
@@ -17,6 +19,14 @@ class DefaultAffinitySettingsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        """Derive capability fixtures from each test's explicit CPU fixture."""
+        mock.patch("feature_flags.get_capabilities", side_effect=lru_cache(maxsize=1)(lambda: SimpleNamespace(
+            nvidia_mfg=False, launch_autofocus=False,
+            scheduler_hints=cpu_tools.get_cpu_info().features.x3d_mode_control,
+        ))).start()
+        self.addCleanup(mock.patch.stopall)
 
     @mock.patch("gui.settings_tab.QMessageBox.information")
     @mock.patch("gui.settings_tab.subprocess.run")

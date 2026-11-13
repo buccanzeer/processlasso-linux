@@ -1,10 +1,10 @@
-"""htop-style per-CPU utilization bar widget."""
+"""Readable per-CPU load meters and a rolling system CPU history chart."""
 from __future__ import annotations
 
 import os
 from PyQt6.QtWidgets import QWidget, QSizePolicy, QToolTip
-from PyQt6.QtCore import Qt, pyqtSlot, QPoint
-from PyQt6.QtGui import QPainter, QColor, QFont, QPen, QLinearGradient
+from PyQt6.QtCore import Qt, pyqtSlot, QPoint, QPointF, QRect, QRectF
+from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath
 
 
 # Bar background / border — Breeze Dark
@@ -22,10 +22,6 @@ _RAMP = [
     (85,  239,  68,  68),   # #ef4444  red
     (100, 220,  38,  38),   # #dc2626  deep red
 ]
-
-# Temperature warm tint colour (orange)
-_TEMP_TINT = QColor(249, 115, 22)   # #f97316
-
 
 def _bar_color(pct: float) -> QColor:
     """Smooth interpolated colour across the load ramp."""
@@ -113,10 +109,10 @@ def _read_temps_all(n_cpus: int) -> dict[int, float]:
 class CpuBarsWidget(QWidget):
     """Compact grid of per-CPU horizontal utilization bars.
 
-    Automatically lays bars out in rows to fit the available width.
-    Each bar shows: CPU index label | filled portion | % text.
-    Offline CPUs are shown greyed out.
-    Hover shows tooltip with CPU index and temperature.
+    Cells reflow into rows using the available font metrics. Each cell shows a
+    CPU label, utilization, optional frequency, and a separate load track.
+    Offline CPUs are muted; hover shows available utilization, frequency, and
+    temperature readings.
     """
 
     def __init__(self, parent=None):
@@ -148,69 +144,41 @@ class CpuBarsWidget(QWidget):
         except Exception:
             self._freqs = {}
         self.update()  # triggers paintEvent
-        # Resize height to fit the number of rows needed
-        n = len(self._cpu_pcts)
-        if n == 0:
-            return
-        bar_h = 26
-        gap   = 3
-        cols  = self._cols(n)
-        rows  = (n + cols - 1) // cols
-        needed = rows * (bar_h + gap) + gap + 4
-        self.setMinimumHeight(needed)
-        self.setMaximumHeight(needed)
+        self._sync_height()
+
+    def _row_pitch(self) -> int:
+        """Allow enlarged application fonts enough room above the load track."""
+        return max(54, self.fontMetrics().height() + 34)
 
     def _cols(self, n: int) -> int:
-        """Choose number of columns that fill width reasonably with minimal wasted slots."""
-        w = self.width() or 900
-        bar_min_w = 90
-        max_cols = min(max(1, w // bar_min_w), n)
-        lo = max(1, max_cols // 2)
+        """Keep labels readable rather than packing every CPU into tiny cells."""
+        text_width = self.fontMetrics().horizontalAdvance("CPU 999  100% · 9.99 GHz")
+        cell_width = max(180, text_width + 24)
+        return max(1, min(n, max(1, (self.width() - 8) // cell_width)))
 
-        # First pass: find largest column count (≤ max_cols, ≥ lo) that divides n evenly
-        for c in range(max_cols, lo - 1, -1):
-            if n % c == 0:
-                return c
+    def _cell_rect(self, index: int) -> QRect:
+        """Use the same cell geometry for drawing and pointer hit testing."""
+        cols = self._cols(len(self._cpu_pcts))
+        width = max(1, (self.width() - 8 - (cols - 1) * 8) // cols)
+        return QRect(4 + (index % cols) * (width + 8),
+                     4 + (index // cols) * self._row_pitch(), width, self._row_pitch() - 8)
 
-        # Second pass: no perfect divisor found — minimize wasted slots
-        best_c = max_cols
-        best_waste = (max_cols - n % max_cols) % max_cols
-        for c in range(max_cols - 1, lo - 1, -1):
-            waste = (c - n % c) % c
-            if waste < best_waste:
-                best_waste = waste
-                best_c = c
-        return best_c
+    def _sync_height(self):
+        """Reflow immediately when the window width or CPU count changes."""
+        n = len(self._cpu_pcts)
+        rows = (n + self._cols(n) - 1) // self._cols(n) if n else 0
+        needed = rows * self._row_pitch() + 4 if rows else 30
+        if self.minimumHeight() != needed or self.maximumHeight() != needed:
+            self.setFixedHeight(needed)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_height()
 
     def _bar_index_at(self, pos: QPoint) -> int:
-        """Return the CPU bar index under the given widget position, or -1."""
-        n = len(self._cpu_pcts)
-        if n == 0:
-            return -1
-        bar_h = 26
-        gap   = 3
-        cols  = self._cols(n)
-        w     = self.width()
-        bar_w = max(60, (w - gap * (cols + 1)) // cols)
-        for i in range(n):
-            col = i % cols
-            row = i // cols
-            x   = gap + col * (bar_w + gap)
-            y   = gap + row * (bar_h + gap)
-            if x <= pos.x() <= x + bar_w and y <= pos.y() <= y + bar_h:
-                return i
-        return -1
-
-    def _temp_tint(self, temp: float) -> QColor:
-        """Return a temperature tint colour blended with the bar colour.
-
-        Returns orange tint colour scaled to temperature (40°C→80°C range).
-        """
-        if temp <= 40.0:
-            return QColor(0, 0, 0, 0)
-        t = min(1.0, (temp - 40.0) / 40.0)
-        alpha = int(t * 120)
-        return QColor(249, 115, 22, alpha)
+        """Return the CPU under the pointer, excluding gaps between cells."""
+        return next((i for i in range(len(self._cpu_pcts))
+                     if self._cell_rect(i).contains(pos)), -1)
 
     def event(self, ev) -> bool:
         """Handle ToolTip events to show per-CPU hover info."""
@@ -237,178 +205,98 @@ class CpuBarsWidget(QWidget):
         return super().event(ev)
 
     def paintEvent(self, event):
-        n = len(self._cpu_pcts)
-        if n == 0:
-            return
-
+        """Draw labels above a separate load track so text never covers data."""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        w     = self.width()
-        bar_h = 26
-        gap   = 3
-        cols  = self._cols(n)
-        bar_w = max(60, (w - gap * (cols + 1)) // cols)
-
-        label_w = 30   # fixed width for "CPU N" label on the left
-        font = QFont()
-        font.setPixelSize(10)
-        font.setFamily("monospace")
-        freq_font = QFont()
-        freq_font.setPixelSize(9)
-        freq_font.setFamily("monospace")
+        font = self.font()
         p.setFont(font)
-
         for i, pct in enumerate(self._cpu_pcts):
-            col  = i % cols
-            row  = i // cols
-            x    = gap + col * (bar_w + gap)
-            y    = gap + row * (bar_h + gap)
-
+            rect = self._cell_rect(i)
             offline = i in self._offline
-
-            # Background
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(_BG)
-            p.drawRoundedRect(x, y, bar_w, bar_h, 4, 4)
-
-            # Filled portion (skip for offline CPUs)
-            if not offline and pct > 0:
-                fill_w = max(0, int((bar_w - label_w - 2) * pct / 100))
-                base_color = _bar_color(pct)
-                # Apply temperature tint if available
-                temp = self._temps.get(i)
-                if temp is not None and temp > 40.0:
-                    tint = self._temp_tint(temp)
-                    # Blend tint over bar colour
-                    t_a = tint.alpha() / 255.0
-                    blended = QColor(
-                        int(base_color.red()   * (1 - t_a) + tint.red()   * t_a),
-                        int(base_color.green() * (1 - t_a) + tint.green() * t_a),
-                        int(base_color.blue()  * (1 - t_a) + tint.blue()  * t_a),
-                    )
-                    p.setBrush(blended)
-                else:
-                    p.setBrush(base_color)
-                p.drawRoundedRect(x + label_w + 1, y + 2,
-                                  fill_w, bar_h - 4, 2, 2)
-
-            # Border
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(_BORDER, 1))
-            p.drawRoundedRect(x, y, bar_w, bar_h, 4, 4)
-
-            # CPU index label
+            p.drawRoundedRect(QRectF(rect), 5, 5)
+            label = rect.adjusted(8, 3, -8, -21)
             p.setPen(_OFFLIN if offline else _ONLINE)
-            p.drawText(x + 2, y, label_w - 2, bar_h,
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                       str(i))
-
-            # Percentage text (right-aligned, upper ~16px of bar)
-            if offline:
-                pct_text = "off"
-                p.setPen(_OFFLIN)
-            else:
-                pct_text = f"{pct:.0f}%"
-                p.setPen(QColor(255, 255, 255, 220) if pct >= 50 else _ONLINE)
-            p.setFont(font)
-            p.drawText(x + label_w + 2, y, bar_w - label_w - 4, bar_h - 10,
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                       pct_text)
-
-            # Frequency text (right-aligned, lower 10px of bar)
-            if not offline:
-                freq = self._freqs.get(i)
-                if freq is not None:
-                    p.setFont(freq_font)
-                    p.setPen(QColor(180, 200, 220, 160))
-                    p.drawText(x + label_w + 2, y + bar_h - 11, bar_w - label_w - 4, 11,
-                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                               f"{freq:.2f}G")
-                    p.setFont(font)
-
+            p.drawText(label, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                       f"CPU {i}")
+            value = "Offline" if offline else f"{pct:.0f}%"
+            freq = self._freqs.get(i)
+            if freq is not None and not offline:
+                value += f" · {freq:.2f} GHz"
+            metrics = p.fontMetrics()
+            available = max(0, label.width() - metrics.horizontalAdvance(f"CPU {i}") - 12)
+            if metrics.horizontalAdvance(value) > available:
+                value = "Offline" if offline else f"{pct:.0f}%"
+            value = metrics.elidedText(value, Qt.TextElideMode.ElideRight, available)
+            p.drawText(label, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, value)
+            track = QRectF(rect.x() + 8, rect.bottom() - 13, max(0, rect.width() - 16), 6)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(65, 72, 79))
+            p.drawRoundedRect(track, 3, 3)
+            if not offline and pct > 0:
+                fill = QRectF(track)
+                fill.setWidth(track.width() * max(0, min(100, pct)) / 100)
+                p.setBrush(_bar_color(pct))
+                p.drawRoundedRect(fill, 3, 3)
         p.end()
 
 
 class CpuHistoryWidget(QWidget):
-    """36px tall rolling area chart showing overall CPU history above the bars."""
+    """Rolling total CPU load with a fixed, labelled 0–100 percent scale."""
 
-    _HISTORY_LEN = 120   # keep the last 120 global monitor samples
+    _HISTORY_LEN = 120
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._history: list[float] = []
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(36)
+        self.setFixedHeight(100)
+        self.setToolTip("Average utilization across all logical CPUs; last 120 monitor samples.")
 
     @pyqtSlot(list)
     def update_cpu(self, percpu: list[float]):
         avg = sum(percpu) / len(percpu) if percpu else 0.0
-        self._history.append(avg)
-        if len(self._history) > self._HISTORY_LEN:
-            self._history = self._history[-self._HISTORY_LEN:]
+        self._history.append(max(0.0, min(100.0, avg)))
+        self._history = self._history[-self._HISTORY_LEN:]
         self.update()
 
     def paintEvent(self, event):
-        if not self._history:
-            return
-
+        """Draw a bright outline separately from the translucent area fill."""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        w = self.width()
-        h = self.height()
-
-        # Background
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(_BG)
-        p.drawRect(0, 0, w, h)
-
-        n = len(self._history)
-        if n < 2:
-            p.end()
-            return
-
-        # Compute x positions and y values
-        xs = [int(w * i / (self._HISTORY_LEN - 1)) for i in range(self._HISTORY_LEN)]
-        # Only use the last n samples, aligned to right edge
-        offset = self._HISTORY_LEN - n
-
-        from PyQt6.QtGui import QPainterPath, QPolygonF
-        from PyQt6.QtCore import QPointF
-
-        # Build area path
-        path = QPainterPath()
-        first_x = xs[offset]
-        first_y = h - 2 - int((h - 4) * self._history[0] / 100.0)
-        path.moveTo(first_x, h - 2)
-        path.lineTo(first_x, first_y)
-
-        for i, pct in enumerate(self._history[1:], 1):
-            x = xs[offset + i]
-            y = h - 2 - int((h - 4) * pct / 100.0)
-            path.lineTo(x, y)
-
-        last_x = xs[offset + n - 1]
-        path.lineTo(last_x, h - 2)
-        path.closeSubpath()
-
-        # Fill with gradient
-        grad = QLinearGradient(0, 0, 0, h)
-        avg_pct = self._history[-1] if self._history else 0.0
-        top_col = _bar_color(avg_pct)
-        top_col.setAlpha(180)
-        bot_col = QColor(top_col)
-        bot_col.setAlpha(40)
-        grad.setColorAt(0.0, top_col)
-        grad.setColorAt(1.0, bot_col)
-
-        p.setBrush(grad)
-        p.drawPath(path)
-
-        # Border at top
-        p.setPen(QPen(_BORDER, 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRect(0, 0, w - 1, h - 1)
-
+        p.fillRect(self.rect(), _BG)
+        p.setPen(_ONLINE)
+        current = f"{self._history[-1]:.0f}%" if self._history else "—"
+        p.drawText(QRect(10, 4, max(0, self.width() - 20), 22),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   f"Total CPU   {current}")
+        chart = QRectF(48, 32, max(1, self.width() - 60), self.height() - 42)
+        for value in (0, 50, 100):
+            y = chart.bottom() - chart.height() * value / 100
+            p.setPen(QPen(QColor(62, 69, 76), 1))
+            p.drawLine(QPointF(chart.left(), y),
+                       QPointF(chart.right(), y))
+            p.setPen(QColor(170, 181, 192))
+            p.drawText(QRectF(2, y - 8, 40, 16), Qt.AlignmentFlag.AlignRight |
+                       Qt.AlignmentFlag.AlignVCenter, f"{value}%")
+        if self._history:
+            line = QPainterPath()
+            offset = self._HISTORY_LEN - len(self._history)
+            for i, value in enumerate(self._history):
+                x = chart.left() + chart.width() * (offset + i) / (self._HISTORY_LEN - 1)
+                y = chart.bottom() - chart.height() * value / 100
+                if i == 0:
+                    line.moveTo(x, y)
+                else:
+                    line.lineTo(x, y)
+            area = QPainterPath(line)
+            area.lineTo(chart.right(), chart.bottom())
+            area.lineTo(chart.left() + chart.width() * offset / (self._HISTORY_LEN - 1), chart.bottom())
+            area.closeSubpath()
+            p.fillPath(area, QColor(60, 210, 140, 45))
+            p.setPen(QPen(QColor(75, 225, 155), 2))
+            p.drawPath(line)
+            p.setBrush(QColor(75, 225, 155))
+            p.drawEllipse(line.currentPosition(), 2.5, 2.5)
         p.end()

@@ -11,6 +11,30 @@ import config
 
 
 class MonitorConfigTests(unittest.TestCase):
+    def test_feature_migration_and_reload_preserve_disabled_preferences(self):
+        """Persist missing switches while retaining feature preferences (PLL-FLAGS-001)."""
+        original = {
+            "features": {"nvidia_mfg": False},
+            "game_mode": {"defaults_initialized": True, "ccd_preference": "frequency",
+                          "mfg_auto": True, "focus_game": True,
+                          "games": [{"id": "game", "name": "Game", "focus_game": True}]},
+            "cpu": {"default_affinity": "8-15"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(original))
+            with mock.patch.object(config, "CONFIG_DIR", Path(directory)), mock.patch.object(config, "CONFIG_FILE", path):
+                loaded = config.load()
+                self.assertEqual(loaded["features"], {"nvidia_mfg": False, "scheduler_hints": True, "launch_autofocus": True})
+                self.assertEqual(json.loads(path.read_text())["features"], loaded["features"])
+                loaded["features"] = {name: False for name in loaded["features"]}
+                config.save(loaded)
+                reloaded = config.load()
+                self.assertEqual(reloaded["features"], loaded["features"])
+                for key, value in original["game_mode"].items():
+                    self.assertEqual(reloaded["game_mode"][key], value)
+                self.assertEqual(reloaded["cpu"], original["cpu"])
+
     @mock.patch("cpu_tools.get_cpu_info")
     def test_load_retires_legacy_rules_without_migrating_them(self, cpu_info):
         cpu_info.return_value.topology.preferred = set()

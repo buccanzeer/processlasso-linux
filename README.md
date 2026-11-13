@@ -1,4 +1,4 @@
-# Process Lasso for Linux — CPU affinity and priority manager
+# processlasso-linux — CPU affinity and priority manager
 
 A KDE/Linux process manager inspired by Windows Process Lasso. Built with Python + PyQt6.
 
@@ -30,10 +30,35 @@ adjusts scheduler rankings while leaving every CPU online and available.
 Add this to a Steam game's launch options:
 
 ```text
-processlasso-game %command%
+processlasso-linux-game %command%
 ```
 
-The wrapper asks the user service to resolve the Steam/native game identity,
+For optional launch autofocus, enable **Focus game window once at launch (KDE
+Wayland)** in the **Game Mode** tab and click **Save**. In **Edit Selected
+Profile**, each game can inherit that default, enable autofocus, or disable it
+individually. To enable it only for streaming games, leave the default off and
+enable it in those profiles. Keep using `processlasso-linux-game %command%`;
+no launch flag is needed. Changes apply on the next launch. Autofocus waits up to 60 seconds for a
+matching game window, focuses it once, then exits. It is off by default and does
+not continuously enforce focus; unsupported desktops and focus failures leave
+the game launch unaffected. Launcher windows are excluded conservatively, so
+some games or launch chains may not be matched.
+
+Optional `--focus-game` and `--no-focus-game` launch flags override the saved
+setting for an individual launch.
+
+For Lutris, set **Configure → System options → Command prefix** to
+`processlasso-linux-game` (enable advanced options if needed). Each launch uses Lutris's
+`GAME_NAME` and `GAME_DIRECTORY` to identify the individual game, including games
+launched through `umu-run`. Without that metadata, Wine/UMU commands fall back to
+the actual executable. Launching a whole store launcher identifies that launcher;
+it cannot distinguish games subsequently started inside it.
+
+Select a saved profile and click **Delete Selected Profile(s)…** to remove it.
+Running sessions keep their launch policy; the next launch creates a fresh profile
+with default settings. Old shared `umu-run` profiles can be deleted this way.
+
+The wrapper asks the user service to resolve the Steam/Lutris/native game identity,
 applies the Game Mode affinity and nice policy once to the launch process,
 applies the configured launch wrappers and environment, and temporarily selects
 the configured AMD X3D CCD preference. The game and its initial threads inherit
@@ -43,10 +68,12 @@ inherited nice value and clamped to its configured floor and ceiling. The game
 may later change its own thread masks or priorities; use a process-level Always
 policy when an ongoing affinity boundary or nice policy is required.
 
+Each game profile can inherit, disable, or replace the default launch wrappers and environment assignments in **Edit Selected Profile**. Custom lists replace the corresponding defaults; wrapper order is outermost first. Disabling environment overrides preserves variables inherited from the launching process. These settings apply on the next launch.
+
 Launch wrappers are blank by default; adding `gamemoderun` then
 `mangohud` in the Game Mode tab runs games as
 `gamemoderun mangohud %command%` while Steam's launch option remains
-`processlasso-game %command%`. Remove matching wrappers from existing Steam
+`processlasso-linux-game %command%`. Remove matching wrappers from existing Steam
 launch options to avoid applying them twice. The default environment enables
 NVIDIA PRIME render offload for OpenGL and Vulkan games; edit or clear the
 assignments in the Game Mode tab when another GPU policy is desired. The Game
@@ -56,7 +83,7 @@ ProBalance and the global default affinity do not alter active game sessions.
 
 Game Mode defaults to `cache (recommended)`. Select `Disabled` if Game Mode
 should leave the global X3D scheduler mode unchanged. Settings defaults to
-`frequency (recommended)`; for games, use `processlasso-game` and Game Mode so
+`frequency (recommended)`; for games, use `processlasso-linux-game` and Game Mode so
 the game session can temporarily select the cache CCD. These controls are only
 available when dual-CCD X3D mode control is detected.
 
@@ -65,13 +92,20 @@ A newly detected session flashes the running-session area once. If the window
 or tab is hidden, one notification is queued and displayed the next time the
 Game Mode screen is shown.
 
+DLSS Multi Frame Generation (MFG) is optional and off by default for new or
+missing settings. Existing saved global and per-game choices are preserved.
+See [MFG setup and launch behavior](docs/mfg.md) for game eligibility and
+per-game setup.
+
 ### Processes tab
 - Live process table — sortable by CPU%, RAM, NVIDIA GPU%, GPU memory, PID,
   nice, affinity, and I/O
 - **Per-CPU utilization bars** — htop-style with colour ramp (green → yellow → orange → red by load)
-- **CPU frequency display** — each bar shows current GHz (e.g. `4.43G`) alongside utilization %
-- **Temperature tint** — bars shift orange as core temps rise (reads from hwmon/k10temp/zenpower)
-- **Rolling CPU history chart** — 4-minute area graph above the bars, colour-coded by load
+- **CPU frequency display** — each bar shows current GHz (e.g. `4.43 GHz`) alongside utilization % when it fits
+- **Temperature tooltip** — hover a CPU bar to see its available temperature reading
+- **Rolling CPU history chart** — average CPU utilization across logical CPUs, with a labelled 0–100% scale and the latest 120 monitor samples
+- **Readable CPU utilization grid** — per-CPU bars reflow into readable rows inside a 110–230 px scroll area
+- **System resource summary** — system RAM used / total (used is total minus available) and one GPU utilization / VRAM meter per detected GPU; unavailable GPU usage counters are labelled unavailable
 - Filter bar (Ctrl+F) — live search by process name or PID
 - Right-click context menu: current/Always affinity and priority, clear Always settings, Kill / Force Kill
 - Multi-select with Shift/Ctrl+click; Delete key to kill selected processes
@@ -102,7 +136,7 @@ Game Mode screen is shown.
   policies do not disable the default
 - Global monitor interval (0.5 s – 10 s)
 - Start minimized to tray on launch
-- `processlasso.service` systemd user-service autostart toggle (no root required)
+- `processlasso-linux.service` systemd user-service autostart toggle (starts minimised in the system tray; no root required)
 - Privileged helper status and install/update action
 
 ### System tray
@@ -124,27 +158,33 @@ Game Mode screen is shown.
 ## Install
 
 ```bash
-git clone https://github.com/FranzJeger/process-lasso-linux.git
-cd process-lasso-linux
+git clone https://github.com/nztom/processlasso-linux.git
+cd processlasso-linux
 bash install.sh
 ```
 
 The installer detects your package manager and prints the correct install command for any missing dependency.
 
-After installation, launch the UI with `processlasso`. The background user
-service is named `processlasso.service`; inspect it with:
+After installation, launch the UI with `processlasso-linux`. The background user
+service is named `processlasso-linux.service`; inspect it with:
 
 ```bash
-systemctl --user status processlasso.service
+systemctl --user status processlasso-linux.service
 ```
 
-The process is named `processlasso` by default. To customize it, change
+The process is named `processlasso-linux` by default. To customize it, change
 `PROCESS_NAME` in `app_identity.py` and run the installer again.
+
+Existing installations can migrate their configuration and data directories
+with the [project rename guide](docs/project-rename.md) before installing the
+renamed application.
 
 For exact Current, Always, default, Game Mode, nice-offset, and ProBalance
 behavior, see [Policy semantics](docs/policy-semantics.md). Runtime state owners
 and cleanup triggers are documented in
 [Runtime process-state ownership](docs/runtime-state-ownership.md).
+See [Contributing](CONTRIBUTING.md) for branch, local-runtime, and source-update
+guidance.
 
 ## Distro compatibility
 
@@ -185,11 +225,6 @@ The detector identifies P-cores by their higher maximum frequency for
 topology-aware affinity selection.
 
 ---
-
-## Built with AI
-
-This project was built entirely with [Claude](https://claude.ai) (Anthropic). Every line of Python, the GUI, the sysfs integration, the helper binary — all of it was written through a conversation with an AI assistant. No apologies. It works, it's fast, and the dark theme slaps.
-
 
 ---
 

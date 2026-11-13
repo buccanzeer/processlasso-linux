@@ -1,7 +1,7 @@
-"""Qt stylesheet inspired by Process Lasso's compact Windows dark interface."""
+"""Qt stylesheet inspired by processlasso-linux's compact Windows dark interface."""
 
 WINDOWS_DARK_THEME = """
-/* Process Lasso Windows-style dark theme */
+/* processlasso-linux Windows-style dark theme */
 QWidget {
     background-color: #202225;
     color: #d9dde3;

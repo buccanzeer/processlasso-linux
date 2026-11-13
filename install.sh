@@ -1,19 +1,23 @@
 #!/bin/bash
-# Process Lasso installer
+# processlasso-linux installer
 # Run from the directory containing this script, or from any directory.
 # Usage: bash install.sh [--uninstall]
 
 set -e
 
-INSTALL_DIR="$HOME/.local/share/process-lasso"
-LAUNCHER="/usr/local/bin/processlasso"
-GAME_LAUNCHER="/usr/local/bin/processlasso-game"
+INSTALL_DIR="$HOME/.local/share/processlasso-linux"
+LAUNCHER="/usr/local/bin/processlasso-linux"
+GAME_LAUNCHER="/usr/local/bin/processlasso-linux-game"
 LEGACY_LAUNCHER="/usr/local/bin/process-lasso"
+PREVIOUS_LAUNCHER="/usr/local/bin/processlasso"
 LEGACY_GAME_LAUNCHER="/usr/local/bin/process-lasso-game"
-DESKTOP="$HOME/.local/share/applications/processlasso.desktop"
+PREVIOUS_GAME_LAUNCHER="/usr/local/bin/processlasso-game"
+DESKTOP="$HOME/.local/share/applications/processlasso-linux.desktop"
 LEGACY_DESKTOP="$HOME/.local/share/applications/process-lasso.desktop"
-SERVICE="$HOME/.config/systemd/user/processlasso.service"
+PREVIOUS_DESKTOP="$HOME/.local/share/applications/processlasso.desktop"
+SERVICE="$HOME/.config/systemd/user/processlasso-linux.service"
 LEGACY_SERVICE="$HOME/.config/systemd/user/process-lasso.service"
+PREVIOUS_SERVICE="$HOME/.config/systemd/user/processlasso.service"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -46,13 +50,13 @@ detect_pkg_manager
 if [[ "$1" == "--uninstall" ]]; then
     info "Stopping and disabling service..."
     if command -v systemctl &>/dev/null; then
-        systemctl --user stop processlasso.service process-lasso.service 2>/dev/null || true
-        systemctl --user disable processlasso.service process-lasso.service 2>/dev/null || true
+        systemctl --user stop processlasso-linux.service processlasso.service process-lasso.service 2>/dev/null || true
+        systemctl --user disable processlasso-linux.service processlasso.service process-lasso.service 2>/dev/null || true
     fi
     info "Removing files..."
-    rm -f "$DESKTOP" "$LEGACY_DESKTOP" "$SERVICE" "$LEGACY_SERVICE"
-    sudo rm -f "$LAUNCHER" "$GAME_LAUNCHER" "$LEGACY_LAUNCHER" "$LEGACY_GAME_LAUNCHER" 2>/dev/null || warn "Could not remove launchers (run with sudo manually)"
-    info "Config preserved at ~/.config/process-lasso/ — remove manually if desired."
+    rm -f "$DESKTOP" "$LEGACY_DESKTOP" "$PREVIOUS_DESKTOP" "$SERVICE" "$LEGACY_SERVICE" "$PREVIOUS_SERVICE"
+    sudo rm -f "$LAUNCHER" "$GAME_LAUNCHER" "$LEGACY_LAUNCHER" "$LEGACY_GAME_LAUNCHER" "$PREVIOUS_LAUNCHER" "$PREVIOUS_GAME_LAUNCHER" 2>/dev/null || warn "Could not remove launchers (run with sudo manually)"
+    info "Config preserved at ~/.config/processlasso-linux/ — remove manually if desired."
     info "App files preserved at $INSTALL_DIR — remove manually if desired."
     if command -v systemctl &>/dev/null; then
         systemctl --user daemon-reload
@@ -61,6 +65,9 @@ if [[ "$1" == "--uninstall" ]]; then
     exit 0
 fi
 
+# PLL-MAIN-001: uninstall exits above; deployments require pinned MFG source.
+bash "$SCRIPT_DIR/scripts/prepare-mfg-source.sh"
+
 # ── Dependency check ───────────────────────────────────────────────────────
 info "Checking dependencies..."
 python3 -c "import psutil" 2>/dev/null || error "python-psutil missing. Install: $(pkg_hint python-psutil psutil psutil psutil psutil)"
@@ -68,6 +75,28 @@ python3 -c "import PyQt6"  2>/dev/null || error "python-pyqt6 missing.  Install:
 info "Dependencies OK."
 
 PROCESS_NAME="$(PYTHONPATH="$SCRIPT_DIR" python3 -c 'import app_identity; print(app_identity.PROCESS_NAME)')"
+
+# PLL-RENAME-001: no storage moves while a managed service can write state.
+# Inspect one unit at a time so an absent legacy unit cannot hide stop failures.
+if command -v systemctl &>/dev/null; then
+    for unit in processlasso.service process-lasso.service processlasso-linux.service; do
+        load_state="$(systemctl --user show --property=LoadState --value "$unit")" || error "Could not inspect $unit before migration."
+        [[ "$load_state" == "not-found" ]] && continue
+        active_state="$(systemctl --user show --property=ActiveState --value "$unit")" || error "Could not inspect activity of $unit."
+        if ! systemctl --user stop "$unit"; then
+            case "$active_state" in
+                active|activating|deactivating|reloading) error "Could not stop $unit; migration aborted." ;;
+                *) warn "Could not stop inactive $unit." ;;
+            esac
+        fi
+        active_state="$(systemctl --user show --property=ActiveState --value "$unit")" || error "Could not verify $unit stopped."
+        case "$active_state" in
+            active|activating|deactivating|reloading) error "$unit is still running; migration aborted." ;;
+        esac
+    done
+fi
+info "Migrating legacy storage (app and managed games must be closed)..."
+python3 "$SCRIPT_DIR/scripts/migrate-project-name.py"
 
 # ── Copy app files ─────────────────────────────────────────────────────────
 if [[ "$SCRIPT_DIR" != "$INSTALL_DIR" ]]; then
@@ -83,17 +112,25 @@ fi
 # ── Launcher ───────────────────────────────────────────────────────────────
 info "Installing launcher to $LAUNCHER ..."
 LAUNCHER_CONTENT="#!/bin/bash
-exec -a $PROCESS_NAME python3 $INSTALL_DIR/main.py \"\$@\"
+exec -a $PROCESS_NAME python3 \"$INSTALL_DIR/main.py\" \"\$@\"
 "
 if command -v sudo &>/dev/null; then
     echo "$LAUNCHER_CONTENT" | sudo tee "$LAUNCHER" > /dev/null
     sudo chmod +x "$LAUNCHER"
     GAME_LAUNCHER_CONTENT="#!/bin/bash
-exec python3 $INSTALL_DIR/process_lasso_game.py \"\$@\"
+exec python3 \"$INSTALL_DIR/processlasso_linux_game.py\" \"\$@\"
 "
     echo "$GAME_LAUNCHER_CONTENT" | sudo tee "$GAME_LAUNCHER" > /dev/null
     sudo chmod +x "$GAME_LAUNCHER"
-    sudo rm -f "$LEGACY_LAUNCHER" "$LEGACY_GAME_LAUNCHER"
+    # PLL-RENAME-001: compatibility commands preserve every positional argument.
+    for alias in "$LEGACY_LAUNCHER" "$PREVIOUS_LAUNCHER"; do
+        printf '#!/bin/bash\nexec "%s" "$@"\n' "$LAUNCHER" | sudo tee "$alias" > /dev/null
+        sudo chmod +x "$alias"
+    done
+    for alias in "$LEGACY_GAME_LAUNCHER" "$PREVIOUS_GAME_LAUNCHER"; do
+        printf '#!/bin/bash\nexec "%s" "$@"\n' "$GAME_LAUNCHER" | sudo tee "$alias" > /dev/null
+        sudo chmod +x "$alias"
+    done
     info "Launcher installed."
 else
     warn "sudo not available. Manually create $LAUNCHER:"
@@ -103,14 +140,14 @@ fi
 # ── Desktop entry ──────────────────────────────────────────────────────────
 info "Installing desktop entry..."
 mkdir -p "$(dirname "$DESKTOP")"
-rm -f "$LEGACY_DESKTOP"
+rm -f "$LEGACY_DESKTOP" "$PREVIOUS_DESKTOP"
 cat > "$DESKTOP" << EOF
 [Desktop Entry]
-Name=Process Lasso
+Name=processlasso-linux
 Comment=Linux process manager with CPU affinity, nice priority, and ProBalance
 Exec=$LAUNCHER
 Icon=utilities-system-monitor
-StartupWMClass=Process Lasso
+StartupWMClass=processlasso-linux
 Terminal=false
 Type=Application
 Categories=System;Monitor;
@@ -124,12 +161,12 @@ if command -v systemctl &>/dev/null; then
     mkdir -p "$(dirname "$SERVICE")"
     cat > "$SERVICE" << EOF
 [Unit]
-Description=Process Lasso
+Description=processlasso-linux
 After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
-ExecStart=$LAUNCHER
+ExecStart=$LAUNCHER --minimized
 Restart=on-failure
 RestartSec=5
 
@@ -137,13 +174,13 @@ RestartSec=5
 WantedBy=graphical-session.target
 EOF
 
-    systemctl --user disable --now process-lasso.service 2>/dev/null || true
-    rm -f "$LEGACY_SERVICE"
+    systemctl --user disable processlasso.service process-lasso.service 2>/dev/null || true
+    rm -f "$LEGACY_SERVICE" "$PREVIOUS_SERVICE"
     systemctl --user daemon-reload
-    systemctl --user enable processlasso.service
+    systemctl --user enable processlasso-linux.service
     info "Service enabled (starts automatically with graphical session)."
 else
-    warn "systemd not available — autostart not configured. Run 'processlasso' manually or set up autostart via your DE."
+    warn "systemd not available — autostart not configured. Run 'processlasso-linux' manually or set up autostart via your DE."
 fi
 
 # ── CPU topology detection + privileged helper ─────────────────────────────
@@ -184,9 +221,9 @@ else:
 echo
 echo -e "${GREEN}Installation complete!${NC}"
 echo
-echo "  Start now:      processlasso"
-echo "  Start service:  systemctl --user start processlasso.service"
-echo "  Usage:           processlasso-game %command%"
+echo "  Start now:      processlasso-linux"
+echo "  Start service:  systemctl --user start processlasso-linux.service"
+echo "  Usage:           processlasso-linux-game %command%"
 echo "  Uninstall:      bash $INSTALL_DIR/install.sh --uninstall"
 echo
 echo "Asymmetric CPU controls (AMD X3D / Intel Hybrid):"

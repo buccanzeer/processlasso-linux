@@ -13,12 +13,13 @@ import uuid
 from pathlib import Path
 
 import cpu_tools
+from feature_flags import feature_enabled
 from game_identity import GameCatalog, effective_policy
 import utils
 
 MARKER_ENV = "PROCESS_LASSO_GAME_SESSION"
-SOCKET_NAME = "process-lasso-game.sock"
-STATE_NAME = "process-lasso-game-sessions.json"
+SOCKET_NAME = "processlasso-linux-game.sock"
+STATE_NAME = "processlasso-linux-game-sessions.json"
 ENVIRONMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -50,7 +51,7 @@ def parse_wrapper_commands(commands) -> list[str]:
 def runtime_dir() -> Path:
     path = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     if not path.is_dir():
-        path = Path("/tmp") / f"process-lasso-{os.getuid()}"
+        path = Path("/tmp") / f"processlasso-linux-{os.getuid()}"
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path
 
@@ -107,6 +108,11 @@ class GameSessionManager:
         tmp.replace(self.state_path)
 
     def _load_state(self):
+        """Recover persisted sessions and reconcile owned scheduler state.
+
+        Live sessions restore or reapply their saved CCD preference according to
+        current feature support and the saved switch (PLL-FLAGS-001).
+        """
         try:
             data = json.loads(self.state_path.read_text())
             self._saved_ccd = data.get("saved_ccd")
@@ -124,7 +130,7 @@ class GameSessionManager:
         if not self.sessions and self._saved_ccd:
             self._restore_ccd()
         elif self.sessions:
-            self._active_ccd = self.config.get("game_mode", {}).get("ccd_preference", "cache")
+            self.reconcile_feature_flags()
 
     def activate(self, request: dict) -> dict:
         game_cfg = self.config.setdefault("game_mode", {})
@@ -154,16 +160,15 @@ class GameSessionManager:
                 "game_name": session["game_name"], "policy": policy}
 
     def _activate_ccd(self, preference):
-        if not preference:
+        """Apply a supported preference, preserving the owned original (PLL-FLAGS-001)."""
+        if not preference or not feature_enabled(self.config, "scheduler_hints"):
             return
-        if not cpu_tools.get_cpu_info().features.x3d_mode_control:
-            self._log("[Game Mode] AMD X3D scheduler preference unavailable")
-            return
-        current = cpu_tools.get_x3d_mode()
-        if current is None:
-            self._log("[Game Mode] AMD X3D scheduler preference unavailable")
-            return
-        self._saved_ccd = current
+        if self._saved_ccd is None:
+            current = cpu_tools.get_x3d_mode()
+            if current is None:
+                self._log("[Game Mode] AMD X3D scheduler preference unavailable")
+                return
+            self._saved_ccd = current
         ok, message = cpu_tools.set_x3d_mode(preference)
         if not ok:
             self._log(f"[Game Mode] X3D activation failed: {message}")
@@ -171,38 +176,55 @@ class GameSessionManager:
             self._active_ccd = preference
 
     def set_ccd_preference(self, preference):
-        """Change Game Mode's preference without losing the saved global mode."""
+        """Save the user's preference and reconcile active scheduler ownership.
+
+        The saved preference remains available while the feature is disabled;
+        active sessions apply it when support and the switch permit, or restore the
+        original mode they own (PLL-FLAGS-001).
+        """
         self.config.setdefault("game_mode", {})["ccd_preference"] = preference
-        if self.sessions:
-            if preference:
-                ok, message = cpu_tools.set_x3d_mode(preference)
-                if ok:
-                    self._active_ccd = preference
-                else:
-                    self._log(f"[Game Mode] X3D preference change failed: {message}")
-            else:
-                if self._saved_ccd:
-                    ok, message = cpu_tools.set_x3d_mode(self._saved_ccd)
-                    if not ok:
-                        self._log(f"[Game Mode] X3D restore failed: {message}")
-                self._saved_ccd = None
-                self._active_ccd = None
+        self.reconcile_feature_flags()
+
+    def reconcile_feature_flags(self):
+        """Apply current full-config policy or restore owned state (PLL-FLAGS-001).
+
+        Failed restoration retains its target for refresh retries, including when
+        support disappears. Fresh writes always require effective feature support.
+        """
+        preference = self.config.get("game_mode", {}).get("ccd_preference", "cache")
+        if not self.sessions or not preference or not feature_enabled(self.config, "scheduler_hints"):
+            if self._saved_ccd or self._active_ccd:
+                self._restore_ccd()
+        elif self._active_ccd != preference:
+            self._activate_ccd(preference)
             self._persist()
 
     def _restore_ccd(self):
+        """Restore owned mode, retaining failed recovery for retry (PLL-FLAGS-001)."""
+        self._active_ccd = None
         if self._saved_ccd:
             ok, message = cpu_tools.set_x3d_mode(self._saved_ccd)
             if not ok:
                 self._log(f"[Game Mode] X3D restore failed: {message}")
+                self._persist()
+                return
         self._saved_ccd = None
-        self._active_ccd = None
+        if self.sessions:
+            self._persist()
+            return
         try:
             self.state_path.unlink()
         except FileNotFoundError:
             pass
 
     def refresh(self, process_records) -> dict[tuple[int, float], dict]:
-        """Return current process identities mapped to their game session."""
+        """Reconcile scheduler ownership and map process identities to sessions.
+
+        ``process_records`` supplies the current process snapshot. Feature changes
+        are applied or trigger restoration before the session mapping is returned
+        (PLL-FLAGS-001).
+        """
+        self.reconcile_feature_flags()
         records = list(process_records)
         # If another UI changes the global kernel preference while games are
         # active, remember it as the new restoration target and keep the Game
@@ -309,7 +331,7 @@ class GameIPCServer(threading.Thread):
     daemon = True
 
     def __init__(self, manager):
-        super().__init__(name="process-lasso-game-ipc")
+        super().__init__(name="processlasso-linux-game-ipc")
         self.manager = manager
         self._stop_event = threading.Event()
         self._socket = None

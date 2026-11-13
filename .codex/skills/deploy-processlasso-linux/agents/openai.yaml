@@ -1,0 +1,4 @@
+interface:
+  display_name: "Deploy processlasso-linux"
+  short_description: "Verify and redeploy the local application"
+  default_prompt: "Use $deploy-processlasso-linux to verify, reinstall, and restart my local processlasso-linux app."

@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 DEFAULT_STATE_FILE = (
-    Path.home() / ".local" / "state" / "process-lasso" /
+    Path.home() / ".local" / "state" / "processlasso-linux" /
     "thread-priority-state.json"
 )
 

@@ -49,3 +49,25 @@ class NvidiaGpuMemorySamplerTests(unittest.TestCase):
         sampler._last_utilization_timestamp = {}
 
         self.assertEqual(sampler.sample(), ({}, {}))
+
+
+class GpuMemorySamplerTests(unittest.TestCase):
+    """Check merged metrics, identity forwarding, and backend cleanup."""
+
+    def test_merge_and_close_optional_backends(self):
+        """Sum memory, cap utilization, forward identities, and close both backends."""
+        from unittest.mock import Mock, patch
+        from gpu_memory import GpuMemorySampler
+        nvidia = Mock()
+        nvidia.sample.return_value = ({42: 75.0}, {42: 100, 7: 3})
+        drm = Mock()
+        drm.sample.return_value = ({42: 40.0, 8: 5.0}, {42: 20, 8: 9})
+        with patch("gpu_memory.NvidiaGpuMemorySampler", return_value=nvidia), patch("drm_gpu.DrmGpuSampler", return_value=drm):
+            sampler = GpuMemorySampler()
+        selected = {42: 1001.0}
+        self.assertEqual(sampler.sample(selected), ({42: 100.0, 8: 5.0}, {42: 120, 7: 3, 8: 9}))
+        drm.sample.assert_called_once_with(selected)
+        nvidia.sample.assert_called_once_with()
+        sampler.close()
+        nvidia.close.assert_called_once_with()
+        drm.close.assert_called_once_with()

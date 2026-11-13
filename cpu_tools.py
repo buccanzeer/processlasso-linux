@@ -10,7 +10,7 @@ Lasso's former Windows "Gaming Mode" (now Performance Mode), Windows Game
 Mode, or Feral GameMode/gamemoderun.
 
 Requires root for sysfs writes. A tiny sudo-whitelisted helper is
-installed to /usr/local/bin/process-lasso-sysfs with a NOPASSWD sudoers
+installed to /usr/local/bin/processlasso-linux-sysfs with a NOPASSWD sudoers
 rule, so no password prompt at runtime.
 """
 from __future__ import annotations
@@ -33,13 +33,15 @@ _topo_cache: "CPUTopology | None" = None
 _static_cpu_info_cache: "_StaticCPUInfo | None" = None
 _static_cpu_info_lock = threading.Lock()
 
-HELPER      = "/usr/local/bin/process-lasso-sysfs"
-SUDOERS_FILE = "/etc/sudoers.d/process-lasso"
+from app_identity import HELPER_PATH
+
+HELPER      = HELPER_PATH
+SUDOERS_FILE = "/etc/sudoers.d/processlasso-linux"
 X3D_FALLBACK_MODES = ("cache", "frequency")
 
 HELPER_CONTENT = """\
 #!/bin/bash
-# Process Lasso privileged sysfs helper — managed by process-lasso.
+# processlasso-linux privileged sysfs helper — managed by processlasso-linux.
 set -euo pipefail
 case "$1" in
     x3d-mode)

@@ -1,4 +1,4 @@
-"""Load/save config from ~/.config/process-lasso/config.json."""
+"""Load/save config from ~/.config/processlasso-linux/config.json."""
 from __future__ import annotations
 
 import json
@@ -6,7 +6,7 @@ import os
 import copy
 from pathlib import Path
 
-CONFIG_DIR = Path.home() / ".config" / "process-lasso"
+CONFIG_DIR = Path.home() / ".config" / "processlasso-linux"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 MONITOR_INTERVAL_DEFAULT_MS = 1000
 MONITOR_INTERVAL_MIN_MS = 500
@@ -25,6 +25,7 @@ DEFAULT_GAME_ENVIRONMENT = [
 
 DEFAULT_CONFIG = {
     "version": 3,
+    "features": {"nvidia_mfg": True, "scheduler_hints": True, "launch_autofocus": True},
     "process_policies": [],
     "cpu": {
         # Applied to non-game processes without an Always affinity policy;
@@ -58,6 +59,8 @@ DEFAULT_CONFIG = {
         "affinity": None,
         "nice": None,
         "wrappers": [],
+        "focus_game": False,
+        "mfg_auto": False,
         "environment": DEFAULT_GAME_ENVIRONMENT,
         "games": [],
     },
@@ -81,9 +84,15 @@ def _compact_cpulist(cpus: set[int]) -> str | None:
 
 
 def _initialize_game_mode_defaults(config: dict) -> dict:
-    """Populate hardware-aware defaults once, preserving later user choices."""
+    """Fill missing Game Mode defaults while preserving saved user choices.
+
+    Global automatic MFG defaults to ``False`` for existing and new configs;
+    an explicit saved value remains unchanged (GLOBAL-MFG01).
+    """
     game_mode = config.setdefault("game_mode", {})
     game_mode.setdefault("wrappers", [])
+    game_mode.setdefault("focus_game", False)
+    game_mode.setdefault("mfg_auto", False)
     game_mode.setdefault("environment", copy.deepcopy(DEFAULT_GAME_ENVIRONMENT))
     if game_mode.get("defaults_initialized", False):
         return config
@@ -142,7 +151,12 @@ def _migrate_monitor_config(config: dict, source: dict | None = None) -> bool:
 
 
 def load() -> dict:
-    """Load config, filling missing keys with defaults."""
+    """Load and migrate configuration, filling missing keys with defaults.
+
+    Older Game Mode settings gain ``mfg_auto=False`` and are saved while other
+    configured launch defaults remain intact. Missing feature switches default on
+    independently of hardware availability (PLL-FLAGS-001).
+    """
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     if CONFIG_FILE.exists():
         try:
@@ -160,12 +174,19 @@ def load() -> dict:
             )
             needs_game_environment = "environment" not in data.get("game_mode", {})
             needs_game_wrappers = "wrappers" not in data.get("game_mode", {})
+            needs_game_focus = "focus_game" not in data.get("game_mode", {})
+            # Persist missing switches independently of current hardware (PLL-FLAGS-001).
+            flags = data.get("features", {})
+            needs_features = isinstance(flags, dict) and any(
+                name not in flags for name in DEFAULT_CONFIG["features"])
+            needs_game_mfg = "mfg_auto" not in data.get("game_mode", {})
             monitor_migrated = _migrate_monitor_config(
                 merged, data.get("monitor", {})
             )
             merged = _initialize_game_mode_defaults(merged)
             if (needs_game_defaults or needs_game_environment
-                    or needs_game_wrappers or monitor_migrated or retired_rules):
+                    or needs_game_wrappers or needs_game_focus or needs_game_mfg
+                    or monitor_migrated or retired_rules or needs_features):
                 save(merged)
             return merged
         except (json.JSONDecodeError, OSError):

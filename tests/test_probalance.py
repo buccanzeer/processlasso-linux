@@ -9,6 +9,8 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import nice_helper
+
 from probalance import ProBalance, _ProcState
 from process_info import ProcessIdentity
 
@@ -177,9 +179,15 @@ class ProBalanceTests(unittest.TestCase):
         probalance.update_config({**config, "enabled": False})
         self.assertEqual(probalance.get_throttled_pids(), {101})
 
-        probalance.tick([], 1.0)
+        probalance.tick([
+            {"pid": 101, "name": "worker", "cpu_percent": 100.0, "nice": 10},
+        ], 1.0)
 
         self.assertEqual(probalance.get_throttled_pids(), set())
+        self.assertEqual(
+            set_nice.call_args_list,
+            [mock.call(101, 10), mock.call(101, 0), mock.call(101, 0)],
+        )
 
     @mock.patch("probalance.utils.set_nice", side_effect=[True, False, True])
     def test_cooldown_retries_failed_restore(self, set_nice):
@@ -213,6 +221,97 @@ class ProBalanceTests(unittest.TestCase):
             set_nice.call_args_list,
             [mock.call(101, 10), mock.call(101, 0), mock.call(101, 0)],
         )
+
+
+class ProBalancePrivilegedRestoreTests(unittest.TestCase):
+    """Exercise the real ProBalance -> utils -> nice_helper call chain.
+
+    Only OS reads and subprocess execution are faked. The fake kernel rejects
+    unprivileged negative deltas, including a restore to nonnegative niceness.
+    """
+
+    def _exercise_restore(self, reason, original_nice, fail_first=False):
+        pid, worker_tid = 101, 102
+        priorities = {pid: original_nice, worker_tid: original_nice}
+        config = {
+            "enabled": True,
+            "cpu_threshold_percent": 80.0,
+            "consecutive_seconds": 0,
+            "nice_adjustment": 10,
+            "nice_floor": 15,
+            "restore_threshold_percent": 40.0,
+            "restore_hysteresis_seconds": 0,
+            "exempt_patterns": [],
+        }
+        privileged_attempts = 0
+
+        def run(command, **kwargs):
+            nonlocal privileged_attempts
+            privileged = command[0] == "sudo"
+            if privileged:
+                self.assertEqual(command[:3], ["sudo", nice_helper.HELPER, "renice-pids"])
+                privileged_attempts += 1
+                if fail_first and privileged_attempts == 1:
+                    return mock.Mock(returncode=1, stderr="permission denied", stdout="")
+                target = int(command[3])
+                tids = list(map(int, command[4:]))
+            else:
+                self.assertEqual(command[:2], ["renice", "-n"])
+                target = int(command[2])
+                tids = list(map(int, command[4:]))
+                if any(target < priorities[tid] for tid in tids):
+                    return mock.Mock(returncode=1, stderr="permission denied", stdout="")
+            for tid in tids:
+                priorities[tid] = target
+            return mock.Mock(returncode=0, stderr="", stdout="")
+
+        def snapshot(cpu):
+            return [{"pid": pid, "name": "worker", "cpu_percent": cpu,
+                     "nice": priorities[pid]}]
+
+        with mock.patch("utils.get_process_tids", return_value=[pid, worker_tid]), \
+                mock.patch("utils.os.getpriority", side_effect=lambda which, tid: priorities[tid]), \
+                mock.patch("utils.subprocess.run", side_effect=run) as subprocess_run:
+            probalance = ProBalance(config)
+            probalance.tick(snapshot(100.0), 1.0)
+            throttled_nice = original_nice + 10
+            self.assertEqual(priorities, {pid: throttled_nice, worker_tid: throttled_nice})
+            self.assertEqual(probalance.get_throttled_pids(), {pid})
+            self.assertEqual(subprocess_run.call_args.args[0],
+                             ["renice", "-n", str(throttled_nice), "-p", "101", "102"])
+
+            if reason == "disabled":
+                probalance.update_config({**config, "enabled": False})
+            elif reason == "excluded":
+                probalance.update_config({**config, "exempt_patterns": ["worker"]})
+            else:
+                probalance.tick(snapshot(0.0), 1.0)
+
+            if fail_first:
+                self.assertEqual(probalance.get_throttled_pids(), {pid})
+                self.assertEqual(priorities[pid], throttled_nice)
+                probalance.tick(snapshot(0.0), 1.0)
+
+            self.assertEqual(priorities, {pid: original_nice, worker_tid: original_nice})
+            self.assertEqual(probalance.get_throttled_pids(), set())
+            self.assertEqual(privileged_attempts, 2 if fail_first else 1)
+            commands = [call.args[0] for call in subprocess_run.call_args_list]
+            self.assertEqual(commands, [
+                ["renice", "-n", str(throttled_nice), "-p", "101", "102"],
+                *([["sudo", nice_helper.HELPER, "renice-pids", str(original_nice),
+                    "101", "102"]] * (2 if fail_first else 1)),
+            ])
+
+    def test_restore_uses_privilege_for_negative_delta_at_any_target_sign(self):
+        for reason in ("disabled", "excluded", "cooldown"):
+            for original_nice in (-5, 0, 5):
+                with self.subTest(reason=reason, original_nice=original_nice):
+                    self._exercise_restore(reason, original_nice)
+
+    def test_failed_privileged_restore_retains_state_and_retries(self):
+        for reason in ("disabled", "excluded", "cooldown"):
+            with self.subTest(reason=reason):
+                self._exercise_restore(reason, 0, fail_first=True)
 
 
 if __name__ == "__main__":

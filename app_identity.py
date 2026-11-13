@@ -1,8 +1,9 @@
-"""Application identity settings shared by launch paths."""
+"""Canonical application identity shared by launchers and runtime modules."""
 from __future__ import annotations
 
-# Public executable/process names. Persistent storage and service identifiers
-# retain their legacy names so upgrades do not orphan existing user data.
-PROCESS_NAME = "processlasso"
-APP_COMMAND = "processlasso"
-GAME_COMMAND = "processlasso-game"
+PROJECT_NAME = "processlasso-linux"
+PROCESS_NAME = PROJECT_NAME
+APP_COMMAND = PROJECT_NAME
+GAME_COMMAND = PROJECT_NAME + "-game"
+SERVICE_NAME = PROJECT_NAME + ".service"
+HELPER_PATH = "/usr/local/bin/" + PROJECT_NAME + "-sysfs"

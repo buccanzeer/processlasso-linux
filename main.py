@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Process Lasso — Linux KDE process manager with ProBalance.
+"""processlasso-linux — Linux KDE process manager with ProBalance.
 
 Entry point: configures Qt and starts the main window.
 """
@@ -31,7 +31,7 @@ def _set_process_name(name: str) -> None:
     """Set Linux's task name (limited by the kernel to 15 bytes)."""
     try:
         libc = ctypes.CDLL(None, use_errno=True)
-        libc.prctl(15, name[:15].encode("utf-8"), 0, 0, 0)  # PR_SET_NAME
+        libc.prctl(15, name.encode("utf-8")[:15], 0, 0, 0)  # PR_SET_NAME
     except (AttributeError, OSError):
         # The display name is cosmetic; startup must not fail on other platforms.
         logging.getLogger(__name__).debug("Could not set process name", exc_info=True)
@@ -55,10 +55,10 @@ def main():
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Process Lasso")
-    app.setApplicationDisplayName("Process Lasso")
-    app.setOrganizationName("process-lasso")
-    app.setDesktopFileName("processlasso")
+    app.setApplicationName("processlasso-linux")
+    app.setApplicationDisplayName("processlasso-linux")
+    app.setOrganizationName("processlasso-linux")
+    app.setDesktopFileName("processlasso-linux")
 
     config.load()
     app.setStyleSheet(WINDOWS_DARK_THEME)
@@ -66,7 +66,7 @@ def main():
 
     # Closing the main window hides it to the system tray.
     app.setQuitOnLastWindowClosed(False)
-    window = MainWindow(app)
+    window = MainWindow(app, start_minimized="--minimized" in sys.argv[1:])
     sys.exit(app.exec())
 
 

@@ -184,27 +184,41 @@ def _set_thread_nice_batch(tids: list[int], nice: int) -> set[int]:
         log.debug("invalid niceness request tids=%s nice=%s", tids, nice)
         return set()
 
-    if nice < 0:
+    normal = []
+    privileged = []
+    applied = set()
+    for tid in tids:
+        try:
+            current = get_thread_nice(tid)
+        except OSError as exc:
+            log.debug("cannot read niceness tid=%d: %s", tid, exc)
+            continue
+        delta = nice - current
+        if delta > 0:
+            normal.append(tid)
+        elif delta < 0:
+            privileged.append(tid)
+        else:
+            applied.add(tid)
+
+    if normal:
+        try:
+            result = subprocess.run(
+                ["renice", "-n", str(nice), "-p", *map(str, normal)],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0:
+                applied.update(normal)
+            else:
+                log.warning("renice nice=%d failed: %s", nice, result.stderr.strip())
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+            log.warning("renice nice=%d failed: %s", nice, exc)
+
+    if privileged:
         import nice_helper
 
-        return nice_helper.set_negative_nice_threads(tids, nice)
-
-    try:
-        result = subprocess.run(
-            ["renice", "-n", str(nice), "-p", *map(str, tids)],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
-        log.warning("renice nice=%d failed: %s", nice, exc)
-        return set()
-
-    if result.returncode == 0:
-        log.debug("renice nice=%d: applied to %d thread(s)", nice, len(tids))
-        return set(tids)
-    log.warning("renice nice=%d failed: %s", nice, result.stderr.strip())
-    return set()
+        applied.update(nice_helper.set_privileged_nice_threads(privileged, nice))
+    return applied
 
 
 def set_process_nice(pid: int, nice: int) -> bool:

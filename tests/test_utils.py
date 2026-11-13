@@ -40,19 +40,21 @@ class SetNiceTests(unittest.TestCase):
     def test_missing_process_has_no_threads(self, listdir):
         self.assertEqual(utils.get_process_tids(1234), [])
 
-    @mock.patch("nice_helper.set_negative_nice_threads", return_value={1234, 1235})
+    @mock.patch("nice_helper.set_privileged_nice_threads", return_value={1234, 1235})
     @mock.patch("utils.get_process_tids", return_value=[1234, 1235])
     @mock.patch("utils.subprocess.run")
-    def test_negative_nice_uses_privileged_helper(self, run, _get_tids, helper):
+    @mock.patch("utils.get_thread_nice", return_value=0)
+    def test_negative_nice_uses_privileged_helper(self, current, run, _get_tids, helper):
         self.assertTrue(utils.set_nice(1234, -1))
 
         helper.assert_called_once_with([1234, 1235], -1)
         run.assert_not_called()
 
-    @mock.patch("nice_helper.set_negative_nice_threads", return_value=set())
+    @mock.patch("nice_helper.set_privileged_nice_threads", return_value=set())
     @mock.patch("utils.get_process_tids", return_value=[1234])
     @mock.patch("utils.subprocess.run")
-    def test_negative_nice_propagates_helper_failure(self, run, _get_tids, helper):
+    @mock.patch("utils.get_thread_nice", return_value=0)
+    def test_negative_nice_propagates_helper_failure(self, current, run, _get_tids, helper):
         self.assertFalse(utils.set_nice(1234, -5))
 
         helper.assert_called_once_with([1234], -5)
@@ -60,7 +62,8 @@ class SetNiceTests(unittest.TestCase):
 
     @mock.patch("utils.subprocess.run")
     @mock.patch("utils.get_process_tids", return_value=[1234, 1235])
-    def test_non_negative_nice_sets_all_threads_unprivileged(self, get_tids, run):
+    @mock.patch("utils.get_thread_nice", return_value=0)
+    def test_non_negative_nice_sets_all_threads_unprivileged(self, current, get_tids, run):
         run.return_value.returncode = 0
 
         self.assertTrue(utils.set_nice(1234, 5))
@@ -71,6 +74,51 @@ class SetNiceTests(unittest.TestCase):
             text=True,
             timeout=5,
         )
+
+    @mock.patch("nice_helper.set_privileged_nice_threads", return_value={1234, 1235})
+    @mock.patch("utils.get_process_tids", return_value=[1234, 1235])
+    @mock.patch("utils.subprocess.run")
+    @mock.patch("utils.get_thread_nice", return_value=10)
+    def test_restore_to_zero_uses_helper_directly(self, current, run, tids, helper):
+        run.return_value.returncode = 1
+        self.assertTrue(utils.set_nice(1234, 0))
+        helper.assert_called_once_with([1234, 1235], 0)
+        run.assert_not_called()
+
+    @mock.patch("nice_helper.set_privileged_nice_threads", return_value=set())
+    @mock.patch("utils.subprocess.run")
+    @mock.patch("utils.get_thread_nice", return_value=10)
+    def test_restore_propagates_privileged_failure(self, current, run, helper):
+        run.return_value.returncode = 1
+        self.assertFalse(utils.set_thread_nice(1234, 5))
+        helper.assert_called_once_with([1234], 5)
+
+    @mock.patch("utils.get_thread_nice", side_effect=[-10, 10, 0])
+    @mock.patch("nice_helper.set_privileged_nice_threads", return_value={2})
+    @mock.patch("utils.subprocess.run")
+    def test_mixed_deltas_split_threads_and_skip_unchanged(self, run, helper, current):
+        run.return_value.returncode = 0
+        self.assertEqual(utils.set_nice_threads([1, 2, 3], 0), {1, 2, 3})
+        run.assert_called_once_with(
+            ["renice", "-n", "0", "-p", "1"],
+            capture_output=True, text=True, timeout=5,
+        )
+        helper.assert_called_once_with([2], 0)
+
+    @mock.patch("utils.get_thread_nice", return_value=-10)
+    @mock.patch("nice_helper.set_privileged_nice_threads")
+    @mock.patch("utils.subprocess.run")
+    def test_positive_delta_to_negative_target_uses_normal_renice(self, run, helper, current):
+        run.return_value.returncode = 0
+        self.assertTrue(utils.set_thread_nice(1234, -5))
+        helper.assert_not_called()
+        self.assertEqual(run.call_args.args[0], ["renice", "-n", "-5", "-p", "1234"])
+
+    @mock.patch("utils.get_thread_nice", side_effect=[ProcessLookupError(), 0])
+    @mock.patch("utils.subprocess.run")
+    def test_vanished_thread_does_not_block_remaining_threads(self, run, current):
+        run.return_value.returncode = 0
+        self.assertEqual(utils.set_nice_threads([1, 2], 5), {2})
 
     @mock.patch("utils.get_online_cpus", return_value={0, 1, 2, 3})
     @mock.patch("utils.os.sched_setaffinity")
@@ -196,8 +244,9 @@ class SetNiceTests(unittest.TestCase):
 
         self.assertEqual(set_thread.call_count, 2)
 
-    @mock.patch("nice_helper.set_negative_nice_threads", return_value={1235})
-    def test_negative_thread_nice_uses_shared_batch_helper(self, helper):
+    @mock.patch("nice_helper.set_privileged_nice_threads", return_value={1235})
+    @mock.patch("utils.get_thread_nice", return_value=0)
+    def test_negative_thread_nice_uses_shared_batch_helper(self, current, helper):
         self.assertTrue(utils.set_thread_nice(1235, -8))
 
         helper.assert_called_once_with([1235], -8)

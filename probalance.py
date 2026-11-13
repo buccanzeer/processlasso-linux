@@ -37,9 +37,8 @@ class ProBalance:
         self._states: dict[ProcessIdentity, _ProcState] = {}
 
     def update_config(self, config: dict):
-        was_enabled = self._cfg.get("enabled", True)
         self._cfg = config
-        if was_enabled and not config.get("enabled", True):
+        if not config.get("enabled", True):
             self._restore_all_throttled()
         elif config.get("enabled", True):
             self._restore_exempt_throttled()

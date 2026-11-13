@@ -1,6 +1,15 @@
-"""Optional NVIDIA per-process GPU-memory sampling via NVML."""
+"""Collect optional per-process NVIDIA and DRM GPU metrics.
+
+The NVIDIA backend retains its NVML accounting path. The DRM backend reads
+selected process identities and exposes driver-provided resident memory and
+interval utilization where available.
+
+Boundaries: this module combines backend samples by PID, passes supplied
+process identities into sampling, and closes the backend instances it creates.
+"""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 
 
@@ -95,3 +104,37 @@ class NvidiaGpuMemorySampler:
             except Exception:
                 pass
             self._initialized = False
+
+
+class GpuMemorySampler:
+    """Combine optional NVIDIA and DRM metrics by process ID."""
+
+    def __init__(self):
+        """Own independent optional backend lifetimes."""
+        from drm_gpu import DrmGpuSampler
+
+        self._nvidia = NvidiaGpuMemorySampler()
+        self._drm = DrmGpuSampler()
+
+    def sample(self, processes: Mapping[int, float | None] | None = None) -> tuple[dict[int, float], dict[int, int]]:
+        """Return per-PID utilization percentages and memory bytes.
+
+        ``processes`` maps selected PIDs to their cached creation times for
+        DRM identity checks. Utilization from both backends is summed and
+        capped at 100 percent; memory contributions are added in bytes.
+        Missing or unavailable backend metrics remain absent from the result.
+        """
+        utilization, memory = self._nvidia.sample()
+        drm_utilization, drm_memory = self._drm.sample(processes)
+        for pid, percent in drm_utilization.items():
+            utilization[pid] = min(100.0, utilization.get(pid, 0.0) + percent)
+        for pid, used in drm_memory.items():
+            memory[pid] = memory.get(pid, 0) + used
+        return utilization, memory
+
+    def close(self):
+        """Release both optional backend lifetimes."""
+        try:
+            self._nvidia.close()
+        finally:
+            self._drm.close()

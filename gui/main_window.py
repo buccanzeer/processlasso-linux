@@ -6,7 +6,7 @@ from datetime import datetime
 from PyQt6.QtWidgets import (
     QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBoxLayout,
     QTextEdit, QSystemTrayIcon, QMenu, QApplication,
-    QLineEdit, QLabel, QPushButton, QCheckBox, QComboBox,
+    QLineEdit, QLabel, QPushButton, QCheckBox, QComboBox, QScrollArea, QFrame,
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QIcon, QAction, QCloseEvent, QKeySequence, QShortcut
@@ -19,6 +19,7 @@ from gui.process_table import ProcessTable
 from gui.probalance_tab import ProBalanceTab
 from gui.settings_tab import SettingsTab
 from gui.cpu_bars import CpuBarsWidget, CpuHistoryWidget
+from gui.resource_summary import ResourceSummaryWidget
 from gui.game_mode_tab import GameModeTab
 from game_mode import GameIPCServer, GameSessionManager
 
@@ -31,7 +32,7 @@ def _window_size_for_available(width: int, height: int) -> tuple[int, int]:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, app: QApplication):
+    def __init__(self, app: QApplication, *, start_minimized: bool = False):
         super().__init__()
         self._app = app
         self._config = cfg_module.load()
@@ -42,7 +43,7 @@ class MainWindow(QMainWindow):
             self._config, save_callback=lambda: cfg_module.save(self._config)
         )
 
-        self.setWindowTitle("Process Lasso")
+        self.setWindowTitle("processlasso-linux")
 
         # Keep the normal startup size, but allow small or unusually shaped
         # displays to constrain both the initial and minimum window sizes.
@@ -69,12 +70,17 @@ class MainWindow(QMainWindow):
         self._game_ipc = GameIPCServer(self._game_sessions)
         self._game_ipc.start()
 
-        if self._config.get("ui", {}).get("start_minimized", False):
+        if start_minimized or self._config.get("ui", {}).get("start_minimized", False):
             self.hide()
         else:
             self.show()
 
     def _build_ui(self):
+        """Assemble the application tabs and their signal connections.
+
+        Settings is hosted in a resizable scroll area so optional hardware
+        controls remain reachable on shorter displays (PLL-FLAGS-001).
+        """
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
@@ -93,7 +99,17 @@ class MainWindow(QMainWindow):
         proc_layout.addWidget(self._cpu_history)
 
         self._cpu_bars = CpuBarsWidget()
-        proc_layout.addWidget(self._cpu_bars)
+        cpu_scroll = QScrollArea()
+        cpu_scroll.setWidgetResizable(True)
+        cpu_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        cpu_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        cpu_scroll.setMinimumHeight(110)
+        cpu_scroll.setMaximumHeight(230)
+        cpu_scroll.setWidget(self._cpu_bars)
+        proc_layout.addWidget(cpu_scroll)
+
+        self._resources = ResourceSummaryWidget()
+        proc_layout.addWidget(self._resources)
 
         # Filter row
         filter_row = QHBoxLayout()
@@ -154,14 +170,22 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self._pb_tab, "ProBalance")
 
         self._game_tab = GameModeTab(
-            self._config.setdefault("game_mode", {}), self._game_sessions
+            self._config.setdefault("game_mode", {}), self._game_sessions,
+            full_config=self._config,
         )
         self._game_tab.settings_changed.connect(self._on_game_settings_changed)
         self._tabs.addTab(self._game_tab, "Game Mode")
 
         self._settings_tab = SettingsTab(self._config)
         self._settings_tab.settings_changed.connect(self._on_settings_changed)
-        self._tabs.addTab(self._settings_tab, "Settings")
+        # Optional feature switches can increase the Settings content height.
+        # A resizable viewport keeps every supported control reachable on
+        # shorter displays (PLL-FLAGS-001).
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        settings_scroll.setWidget(self._settings_tab)
+        self._tabs.addTab(settings_scroll, "Settings")
 
         log_widget = QWidget()
         log_layout = QVBoxLayout(log_widget)
@@ -189,7 +213,7 @@ class MainWindow(QMainWindow):
         if icon.isNull():
             icon = QIcon.fromTheme("utilities-system-monitor")
         self._tray.setIcon(icon)
-        self._tray.setToolTip("Process Lasso")
+        self._tray.setToolTip("processlasso-linux")
 
         menu = QMenu()
         show_action = QAction("Show / Hide", self)
@@ -215,6 +239,7 @@ class MainWindow(QMainWindow):
         self._monitor.process_snapshot_ready.connect(self._on_snapshot)
         self._monitor.cpu_snapshot_ready.connect(self._cpu_bars.update_cpu)
         self._monitor.cpu_snapshot_ready.connect(self._cpu_history.update_cpu)
+        self._monitor.hardware_snapshot_ready.connect(self._resources.update_snapshot)
         self._monitor.cpu_snapshot_ready.connect(self._on_cpu_for_tray)
         self._monitor.log_message.connect(self._append_log)
         self._game_sessions._log = self._monitor._emit_log
@@ -254,7 +279,7 @@ class MainWindow(QMainWindow):
     @pyqtSlot(list)
     def _on_cpu_for_tray(self, percpu: list):
         avg = sum(percpu) / len(percpu) if percpu else 0.0
-        self._tray.setToolTip(f"Process Lasso — CPU avg {avg:.0f}%")
+        self._tray.setToolTip(f"processlasso-linux — CPU avg {avg:.0f}%")
 
     def _on_policies_changed(self):
         self._save_config()
@@ -332,8 +357,17 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(dict)
     def _on_settings_changed(self, updated_config: dict):
+        """Apply a full settings update and refresh dependent live controls.
+
+        ``updated_config`` replaces the window's saved configuration. Active
+        Game Mode ownership is reconciled before the Settings and Game Mode
+        tabs refresh their feature gates (PLL-FLAGS-001).
+        """
         self._config = updated_config
         self._game_sessions.config = self._config
+        self._game_sessions.reconcile_feature_flags()
+        self._game_tab.set_feature_config(self._config)
+        self._settings_tab.set_feature_config(self._config)
         self._monitor.update_config(self._config)
         # Reapply saved policies and eligible default affinity immediately.
         self._monitor.reapply_all_defaults()
@@ -378,7 +412,7 @@ class MainWindow(QMainWindow):
         event.ignore()
         self.hide()
         self._tray.showMessage(
-            "Process Lasso",
+            "processlasso-linux",
             "Running in the system tray. Right-click the tray icon to quit.",
             QSystemTrayIcon.MessageIcon.Information,
             2000,

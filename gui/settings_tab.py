@@ -16,6 +16,7 @@ import utils
 import app_identity
 import config as config_module
 import cpu_tools
+import feature_flags
 from gui.dialogs import AffinityDialog
 
 
@@ -24,6 +25,13 @@ class SettingsTab(QWidget):
     helper_changed = pyqtSignal()
 
     def __init__(self, config: dict, parent=None):
+        """Build a settings editor over the full configuration.
+
+        ``config`` supplies saved values and feature gates; the widget emits
+        the updated full dictionary when a setting changes. PLL-FLAGS-001
+        keeps supported feature switches visible while dependent controls
+        follow current hardware and saved policy.
+        """
         super().__init__(parent)
         self._config = config
         self._cpu_info = cpu_tools.get_cpu_info()
@@ -32,6 +40,11 @@ class SettingsTab(QWidget):
         self._build_ui()
 
     def _build_ui(self):
+        """Create settings controls and switches for detected features.
+
+        Feature controls are included only when their capability is present;
+        scheduler controls are refreshed against the effective gate.
+        """
         layout = QVBoxLayout(self)
 
         # ── Detected CPU topology ─────────────────────────────────────────
@@ -80,6 +93,27 @@ class SettingsTab(QWidget):
         cpu_layout.addWidget(apply_cpu_btn)
 
         layout.addWidget(cpu_group)
+
+        self._features_group = QGroupBox("Optional Hardware Features")
+        features_layout = QVBoxLayout(self._features_group)
+        self._feature_checkboxes = {}
+        capabilities = feature_flags.get_capabilities()
+        for name, label in (
+            ("nvidia_mfg", "NVIDIA DLSS Multi Frame Generation controls"),
+            ("scheduler_hints", "AMD cache/frequency scheduler hints"),
+            ("launch_autofocus", "Focus game windows at launch (KDE Wayland)"),
+        ):
+            if not getattr(capabilities, name):
+                continue
+            checkbox = QCheckBox(label)
+            checkbox.setChecked(feature_flags.feature_enabled(self._config, name))
+            checkbox.toggled.connect(
+                lambda checked, feature=name: self._set_feature_flag(feature, checked)
+            )
+            self._feature_checkboxes[name] = checkbox
+            features_layout.addWidget(checkbox)
+        self._features_group.setVisible(bool(self._feature_checkboxes))
+        layout.addWidget(self._features_group)
 
         # ── AMD X3D scheduler preference ──────────────────────────────────
         # This is a system-wide hardware scheduler setting, not a process mode.
@@ -142,10 +176,10 @@ class SettingsTab(QWidget):
         # ── Autostart ────────────────────────────────────────────────────────
         auto_group = QGroupBox("Autostart")
         auto_layout = QVBoxLayout(auto_group)
-        self._autostart_cb = QCheckBox("Start Process Lasso automatically with your desktop session")
+        self._autostart_cb = QCheckBox("Start processlasso-linux automatically in the system tray")
         self._autostart_cb.setToolTip(
             "Installs / removes a systemd user service unit\n"
-            "(~/.config/systemd/user/processlasso.service)"
+            "(~/.config/systemd/user/processlasso-linux.service)"
         )
         auto_layout.addWidget(self._autostart_cb)
         autostart_apply_btn = QPushButton("Apply Autostart Setting")
@@ -157,7 +191,7 @@ class SettingsTab(QWidget):
         helper_group = QGroupBox("Root Helper")
         helper_layout = QVBoxLayout(helper_group)
         helper_desc = QLabel(
-            "Installs the privileged helper used for negative nice values and AMD X3D controls."
+            "Installs the privileged helper used for priority and hardware controls."
         )
         helper_desc.setWordWrap(True)
         helper_layout.addWidget(helper_desc)
@@ -180,10 +214,37 @@ class SettingsTab(QWidget):
         self._update_helper_status()
         self._refresh_x3d_mode()
 
+    def _set_feature_flag(self, name, enabled):
+        """Save one supported feature switch and emit the full config.
+
+        ``name`` selects a capability and ``enabled`` is its requested state.
+        Unknown or unsupported switches leave configuration unchanged.
+        Supported changes update dependent controls before emission. A
+        malformed feature container is reset with all known switches off
+        before applying the selected switch, preserving other features' off
+        states (FF-R1).
+        """
+        if not getattr(feature_flags.get_capabilities(), name, False):
+            return
+        if not isinstance(self._config.setdefault("features", {}), dict):
+            self._config["features"] = dict.fromkeys(
+                config_module.DEFAULT_CONFIG["features"], False
+            )
+        self._config["features"][name] = enabled
+        self._refresh_x3d_mode()
+        self.settings_changed.emit(self._config)
+
     def _refresh_x3d_mode(self):
+        """Refresh CPU topology and the visible scheduler preference controls.
+
+        The controls are populated only when scheduler hints are effectively
+        enabled for the current full configuration (PLL-FLAGS-001).
+        """
         self._cpu_info = cpu_tools.get_cpu_info()
         self._topology = self._cpu_info.topology
-        self._x3d_supported = self._cpu_info.features.x3d_mode_control
+        self._x3d_supported = feature_flags.feature_enabled(
+            self._config, "scheduler_hints"
+        )
         self._x3d_group.setVisible(self._x3d_supported)
         self._x3d_group.setEnabled(self._x3d_supported)
         if not self._x3d_supported:
@@ -198,8 +259,12 @@ class SettingsTab(QWidget):
         )
 
     def refresh_current_x3d_mode(self, sync_selector=False):
-        """Refresh the live mode with only a lightweight sysfs read."""
-        if not self._x3d_supported:
+        """Read the active sysfs mode when scheduler hints are enabled.
+
+        ``sync_selector`` also copies the live mode into the selector. The
+        method leaves the selector untouched while the feature is gated off.
+        """
+        if not feature_flags.feature_enabled(self._config, "scheduler_hints"):
             return
         mode = cpu_tools.get_x3d_mode()
         index = self._x3d_mode_combo.findData(mode)
@@ -224,6 +289,13 @@ class SettingsTab(QWidget):
         self._refresh_x3d_mode()
 
     def _apply_x3d_mode(self):
+        """Apply the selected scheduler mode while its feature gate is open.
+
+        A fresh effective-policy check prevents a stale or hidden control from
+        issuing a sysfs write after the switch is disabled.
+        """
+        if not feature_flags.feature_enabled(self._config, "scheduler_hints"):
+            return
         mode = self._x3d_mode_combo.currentData()
         ok, message = cpu_tools.set_x3d_mode(mode)
         if not ok:
@@ -236,14 +308,14 @@ class SettingsTab(QWidget):
 
     def _update_helper_status(self):
         if cpu_tools.is_helper_current() and cpu_tools.is_sudoers_installed():
-            self._helper_status.setText("✓ Helper installed — priority and X3D controls available")
+            self._helper_status.setText("✓ Helper installed — privileged controls available")
             self._helper_status.setStyleSheet("color: #a6e3a1;")
         elif cpu_tools.is_helper_installed() and cpu_tools.is_sudoers_installed():
             self._helper_status.setText("⚠ Helper needs update — click 'Install / Update Helper'")
             self._helper_status.setStyleSheet("color: #f9e2af;")
         else:
             self._helper_status.setText(
-                "✗ Helper not installed — install it to enable priority and X3D controls"
+                "✗ Helper not installed — install it to enable privileged controls"
             )
             self._helper_status.setStyleSheet("color: #f38ba8;")
 
@@ -280,7 +352,7 @@ class SettingsTab(QWidget):
         # Autostart: check if systemd user service is enabled
         try:
             r = subprocess.run(
-                ["systemctl", "--user", "is-enabled", "processlasso.service"],
+                ["systemctl", "--user", "is-enabled", "processlasso-linux.service"],
                 capture_output=True, text=True
             )
             self._autostart_cb.setChecked(r.stdout.strip() == "enabled")
@@ -328,18 +400,18 @@ class SettingsTab(QWidget):
     def _apply_autostart(self):
         enable = self._autostart_cb.isChecked()
         service_dir = os.path.expanduser("~/.config/systemd/user")
-        service_file = os.path.join(service_dir, "processlasso.service")
-        legacy_service_file = os.path.join(service_dir, "process-lasso.service")
+        service_file = os.path.join(service_dir, "processlasso-linux.service")
+        legacy_units = ("process-lasso.service", "processlasso.service")
         if enable:
             os.makedirs(service_dir, exist_ok=True)
             # Find the main.py location
             main_py = os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py")
-            launch_command = "exec -a {} /usr/bin/python3 {}".format(
+            launch_command = "exec -a {} /usr/bin/python3 {} --minimized".format(
                 shlex.quote(app_identity.PROCESS_NAME), shlex.quote(main_py)
             )
             unit = (
                 "[Unit]\n"
-                "Description=Process Lasso Linux\n"
+                "Description=processlasso-linux Linux\n"
                 "After=graphical-session.target\n\n"
                 "[Service]\n"
                 f"ExecStart=/usr/bin/bash -c {shlex.quote(launch_command)}\n"
@@ -350,26 +422,43 @@ class SettingsTab(QWidget):
             try:
                 with open(service_file, "w") as f:
                     f.write(unit)
-                subprocess.run(
-                    ["systemctl", "--user", "disable", "--now", "process-lasso.service"],
-                    check=False,
-                )
-                try:
-                    os.remove(legacy_service_file)
-                except FileNotFoundError:
-                    pass
+                # Retire only previous identities; never stop this GUI's unit.
+                for legacy_unit in legacy_units:
+                    subprocess.run(
+                        ["systemctl", "--user", "disable", "--now", legacy_unit],
+                        check=False,
+                    )
+                    try:
+                        os.remove(os.path.join(service_dir, legacy_unit))
+                    except FileNotFoundError:
+                        pass
                 subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-                subprocess.run(["systemctl", "--user", "enable", "processlasso.service"], check=True)
+                subprocess.run(["systemctl", "--user", "enable", "processlasso-linux.service"], check=True)
                 QMessageBox.information(self, "Autostart", "Autostart enabled.")
             except Exception as e:
                 QMessageBox.warning(self, "Autostart", f"Failed to enable: {e}")
         else:
             try:
-                subprocess.run(["systemctl", "--user", "disable", "processlasso.service"], check=False)
+                subprocess.run(["systemctl", "--user", "disable", "processlasso-linux.service"], check=False)
                 QMessageBox.information(self, "Autostart", "Autostart disabled.")
             except Exception as e:
                 QMessageBox.warning(self, "Autostart", f"Failed to disable: {e}")
 
     def update_config(self, config: dict):
+        """Reload persisted values and feature-gated controls from full config."""
         self._config = config
         self._load_config()
+        self.set_feature_config(config)
+
+    def set_feature_config(self, config: dict):
+        """Refresh feature switches from ``config`` without reloading drafts.
+
+        Checkbox signals are blocked during refresh so an external config
+        update does not emit a second settings change.
+        """
+        self._config = config
+        for name, checkbox in self._feature_checkboxes.items():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(feature_flags.feature_enabled(config, name))
+            checkbox.blockSignals(False)
+        self._refresh_x3d_mode()

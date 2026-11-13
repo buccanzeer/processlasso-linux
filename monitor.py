@@ -14,7 +14,8 @@ from rules import RuleEngine
 from probalance import ProBalance
 from process_info import ProcessInfo, ProcessPolicyView, ProcessSnapshot
 from runtime_cleanup import ProcessRuntimeCleanup
-from gpu_memory import NvidiaGpuMemorySampler
+from gpu_memory import GpuMemorySampler
+from hardware_stats import HardwareStatsSampler
 import config as config_module
 import utils
 
@@ -198,10 +199,12 @@ class MonitorThread(QThread):
 
     process_snapshot_ready = pyqtSignal(list)    # list[ProcessPolicyView]
     cpu_snapshot_ready     = pyqtSignal(list)    # emitted with list of per-CPU % floats
+    hardware_snapshot_ready = pyqtSignal(dict)  # RAM bytes and device GPU metrics
     log_message = pyqtSignal(str)                # log lines for UI
 
     def __init__(self, rule_engine: RuleEngine, probalance: ProBalance, config: dict,
                  game_sessions=None):
+        """Own process and hardware samplers for the supplied policy/config state."""
         super().__init__()
         self._rule_engine = rule_engine
         self._probalance = probalance
@@ -215,7 +218,8 @@ class MonitorThread(QThread):
         self._manually_overridden_pids: set[int] = set()
         self._manual_overrides_by_pid: dict[int, set[str]] = {}
         self._process_cache: dict[int, ProcessInfo] = {}
-        self._gpu_memory = NvidiaGpuMemorySampler()
+        self._gpu_memory = GpuMemorySampler()
+        self._hardware_stats = HardwareStatsSampler()
 
         # Track original affinity before we change it for internal restoration.
         # pid → frozenset of CPU numbers that were online when we first touched the process.
@@ -477,6 +481,17 @@ class MonitorThread(QThread):
         return by_pid
 
     def run(self):
+        """Run sampling and release both GPU backend lifetimes on thread exit."""
+        try:
+            self._run_monitor_loop()
+        finally:
+            try:
+                self._gpu_memory.close()
+            finally:
+                self._hardware_stats.close()
+
+    def _run_monitor_loop(self):
+        """Emit process, CPU, and hardware snapshots at the configured cadence."""
         last_monitor = 0.0
         last_pb_tick = time.monotonic()
 
@@ -517,7 +532,12 @@ class MonitorThread(QThread):
                 proc = by_pid.get(pid)
                 if proc is not None:
                     _update_proc_metrics(proc, info, include_details=True)
-            gpu_percent, gpu_memory = self._gpu_memory.sample()
+            # Pass the cached PID and creation-time pairs so DRM sampling stays
+            # within the monitored process set and can reject PID reuse.
+            gpu_percent, gpu_memory = self._gpu_memory.sample({
+                pid: info.get("create_time")
+                for pid, info in self._process_cache.items()
+            })
             for pid, info in self._process_cache.items():
                 info["gpu_percent"] = gpu_percent.get(pid, 0.0)
                 info["gpu_mem"] = gpu_memory.get(pid, 0)
@@ -551,9 +571,12 @@ class MonitorThread(QThread):
                 self.cpu_snapshot_ready.emit(full)
             except Exception:
                 pass
+            try:
+                self.hardware_snapshot_ready.emit(self._hardware_stats.sample())
+            except Exception as exc:
+                log.debug("Hardware-summary sampling unavailable: %s", exc)
             last_monitor = now
           except Exception as exc:
             log.exception("MonitorThread: unexpected error in main loop: %s", exc)
             # Keep error back-off interruptible for shutdown and settings saves.
             self._wait_for_wake(1.0)
-        self._gpu_memory.close()
