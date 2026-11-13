@@ -122,13 +122,17 @@ processlasso-linux-game --mfg %command%
 processlasso-linux-game --no-mfg %command%
 ```
 
-The launch wrapper passes through an explicitly configured
-`PROTON_NVIDIA_NVCUDA` value and leaves the variable unset when it was not set by
-the launching environment. To opt in for a runner that supports Proton's NVIDIA
-CUDA bridge, set it in the game's launch options:
+MFG launches automatically default `PROTON_NVIDIA_NVCUDA=1` so compatible
+Proton runners expose their NVIDIA CUDA bridge. This applies to automatic and
+explicitly enabled MFG. Explicit environment assignments, including `0` or an
+empty value, are preserved. Disabled, skipped, and safe fallback launches do not
+receive this automatic default.
+
+To disable the bridge for a particular game, set `PROTON_NVIDIA_NVCUDA=0` in its
+Process Lasso environment assignments, or use Steam launch options:
 
 ```text
-PROTON_NVIDIA_NVCUDA=1 processlasso-linux-game %command%
+PROTON_NVIDIA_NVCUDA=0 processlasso-game %command%
 ```
 
 This variable only enables the bridge when the selected runner provides it. It

@@ -171,8 +171,8 @@ def prepare_launch(game,argv,environment,*,enabled=None,config_path=None,catalog
     Required and automatic plans use the saved deployment method, defaulting to
     symlink (PLL-MFG-010). Required mode returns a plan or raises configuration errors, using an already
     installed runtime. Prepared launch environments preserve an explicitly
-    inherited ``PROTON_NVIDIA_NVCUDA`` value and leave it unset when absent
-    (PLL-MAIN-001). Skipped launches retain their original environment.
+    inherited ``PROTON_NVIDIA_NVCUDA`` value and default it to ``1`` when absent
+    (PLL-MFG-011). Skipped launches retain their original environment.
     """
     if enabled is False:
         return None

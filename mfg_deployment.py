@@ -158,13 +158,14 @@ def merge_launch_environment(environment,dll_name):
     """Return copied MFG launch policy for an inherited mapping and proxy name.
 
     ``environment`` supplies inherited launch variables and ``dll_name`` selects
-    the Wine override. CUDA bridge variables remain explicit caller policy
-    (PLL-MAIN-001), including empty strings and ``0``; copying leaves the
-    input mapping unchanged. Wine override conflicts continue to raise the
-    existing ``ValueError`` before a launch environment is returned.
+    the Wine override. MFG launches default ``PROTON_NVIDIA_NVCUDA`` to ``1``
+    (PLL-MFG-011). Explicit values, including empty strings and ``0``, remain
+    caller policy; copying leaves the input mapping unchanged. Wine override
+    conflicts continue to raise the existing ``ValueError`` before a launch environment is returned.
     """
     merged = dict(environment)
     merged['WINEDLLOVERRIDES'] = merge_wine_overrides(merged.get('WINEDLLOVERRIDES',''),dll_name)
+    merged.setdefault('PROTON_NVIDIA_NVCUDA','1')
     return merged
 
 

@@ -116,8 +116,8 @@ def prepare_automatic(profile,settings,argv,environment,*,dll_path=None):
     pre-launch skip. The saved deployment method defaults to symlink (PLL-MFG-010).
     GLOBAL07 retained-proxy errors propagate as ``MfgRecoveryRequired`` so the
     caller requires manual recovery. The returned copied environment preserves
-    an explicitly inherited ``PROTON_NVIDIA_NVCUDA`` value and leaves it unset
-    when absent (PLL-MAIN-001). The input mapping remains unchanged.
+    an explicitly inherited ``PROTON_NVIDIA_NVCUDA`` value and defaults it to ``1``
+    when absent (PLL-MFG-011). The input mapping remains unchanged.
     """
     try:
         method = validate_deployment_method(settings.get('deployment_method','symlink'))
