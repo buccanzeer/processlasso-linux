@@ -42,8 +42,11 @@ overrides, and no recognized anti-cheat marker within the selected game scope.
 It skips native games and uncertain or unsupported installations, reports the
 reason, and continues the normal launch. The pinned runtime downloads only after
 all eligibility checks pass. Setup and automatic discovery do not deploy files
-into game folders; a temporary proxy link is created beside the rendering
-executable only at launch.
+into game folders; a temporary proxy is created beside the rendering executable
+only at launch. MFG Setup offers **Symbolic link** (the compatibility default)
+and **Copy file**. The selected deployment method is saved for the profile in
+all three MFG modes: inherited, enabled, and disabled. Profiles without a saved
+method continue to use symbolic links.
 
 To change one game's behavior, select exactly one profile in Game Mode and choose
 **MFG Setup…**. The **MFG mode** choices are **Use global automatic setting**,
@@ -54,8 +57,9 @@ global setting. Per-game data is stored separately by catalog UUID at
 `$XDG_CONFIG_HOME/processlasso-linux/mfg.json` (default
 `~/.config/processlasso-linux/mfg.json`).
 
-The dialog can detect or **Browse…** for a Windows x64 rendering executable and
-accepts an optional **Proxy DLL override**. A unique automatic candidate can be
+The dialog can detect or **Browse…** for a Windows x64 rendering executable,
+accepts an optional **Proxy DLL override**, and lets you choose **Symbolic link**
+or **Copy file** under **DLL deployment**. A unique automatic candidate can be
 selected from a profile executable alias, selected session, or exact non-generic
 Steam manifest title inside its scoped install root, together with rendering
 evidence. If the dialog cannot identify exactly one automatic candidate, choose
@@ -93,9 +97,13 @@ an explicit profile path, and inspect a launch plan:
 ```sh
 processlasso-linux-mfg list
 processlasso-linux-mfg configure 12345678-1234-1234-1234-123456789abc \
-  --exe "/path/to/Game/Binaries/Win64/Game.exe"
+  --exe "/path/to/Game/Binaries/Win64/Game.exe" --deployment-method copy
 processlasso-linux-mfg inspect 12345678-1234-1234-1234-123456789abc
 ```
+
+`configure --deployment-method` accepts `symlink` or `copy`; omitting it selects
+`symlink`. `inspect` includes the selected `deployment_method` in its JSON plan
+output.
 
 ## Launch
 
@@ -145,13 +153,16 @@ generation, and PE imports do not prove that the game loads the DLL early
 enough. Confirm the unlocker's menu/status in the game. Bink routes requiring
 original DLL renaming are excluded.
 
-Deployment creates an exclusive symlink beside the rendering executable and
-holds a per-directory lock for the session. Existing entries, including
-case-insensitive aliases and dangling links, are never replaced; name selection
-uses another supported imported DLL name when available. The matching Wine
-native/builtin DLL override is added while unrelated overrides are preserved.
-The Windows DLL remains in application data, which Steam/Proton's container must
-be able to access.
+Deployment creates an exclusive symbolic link or regular file beside the
+rendering executable and holds a per-directory lock for the session. Existing
+entries, including case-insensitive aliases and dangling links, are never
+replaced; name selection uses another supported imported DLL name when
+available. Copy deployment records its source, destination, file identity, and
+SHA-256 digest in `.processlasso-mfg-copy.json` while the temporary copy is
+owned. The matching Wine native/builtin DLL override is added while unrelated
+overrides are preserved. With symbolic-link deployment, the Windows DLL remains
+in application data, which Steam/Proton's container must be able to access.
+Copy deployment places its runtime bytes beside the rendering executable.
 
 A supported proxy-name symlink targeting `MFGUnlocker.dll` or `RTXMFG.dll` blocks
 deployment, including case variants and dangling links. Automatic mode does not
@@ -163,13 +174,23 @@ adopted through Linux's subreaper mechanism. A game handed to an already-running
 external service falls outside that process tree and requires separate
 compatibility testing. Terminating the wrapper forwards signals and waits for
 tracked game processes. On normal exit or launch failure, cleanup removes only
-the original owned symlink. Settings and logs created by the unlocker remain in
+the unchanged proxy it created. For copies, cleanup checks the recorded file
+identity and bytes before removal. Settings and logs created by the unlocker remain in
 the game directory for future launches.
 
-SIGKILL, power failure, or system crashes can leave a symlink behind. Inspect
-the entry and verify the game is stopped before manually removing it. If setup
-cannot prove that a partial link was removed, automatic mode stops and reports
-that manual recovery is needed instead of continuing the game launch. If
-supervision cannot prove that descendants finished, the wrapper also preserves
-the link. Remove a retained link only after verifying its target and that no game
-process still uses it.
+SIGKILL, power failure, or system crashes can leave a proxy behind. An uncertain
+copy attempt can also leave `.processlasso-mfg-copy.json`; its source,
+destination, identity, and hash may be incomplete if the interruption happened
+while recording or copying. A receipt blocks further proxy selection until
+manual recovery. Wait until all game processes have exited, then inspect both
+the receipt and its recorded destination. Do not delete a destination based on
+the receipt alone: confirm the file identity and contents, and remove only
+entries verified as stale and owned by this deployment. If either entry is
+uncertain, preserve it and investigate before retrying. Apply the same
+all-processes-stopped check when inspecting a retained symbolic link; verify its
+target before removing it. After confirming the copy destination is absent or
+safely removed, remove the receipt only when its record is verified as belonging
+to this attempt. If setup cannot prove that a partial proxy and its
+receipt were safely removed, automatic mode stops instead of continuing the
+game launch. If supervision cannot prove that descendants finished, the wrapper
+preserves the proxy and, for copy deployment, its receipt for manual recovery.

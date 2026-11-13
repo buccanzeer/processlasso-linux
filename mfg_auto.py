@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from game_identity import STEAM_APP_ID_KEYS, steam_manifests
-from mfg_deployment import MfgRecoveryRequired, merge_launch_environment, plan_deployment, select_dll_name
+from mfg_deployment import validate_deployment_method, MfgRecoveryRequired, merge_launch_environment, plan_deployment, select_dll_name
 from mfg_discovery import MAX_SCAN_ENTRIES, discover_executables
 from mfg_pe import validate_x64_pe
 from mfg_runtime import DEFAULT_DLL, ensure_runtime, runtime_ready
@@ -113,13 +113,14 @@ def prepare_automatic(profile,settings,argv,environment,*,dll_path=None):
     no scoped anti-cheat marker, a free supported proxy name, and compatible Wine
     overrides before downloading or using the runtime. Returns the deployment
     plan and merged environment, or raises ``AutoMfgUnavailable`` for a
-    pre-launch skip. GLOBAL07 retained-proxy errors propagate as
-    ``MfgRecoveryRequired`` so the caller requires manual recovery. A returned
-    The returned copied environment preserves an explicitly inherited
-    ``PROTON_NVIDIA_NVCUDA`` value and leaves it unset when absent
-    (PLL-MAIN-001). The input mapping remains unchanged.
+    pre-launch skip. The saved deployment method defaults to symlink (PLL-MFG-010).
+    GLOBAL07 retained-proxy errors propagate as ``MfgRecoveryRequired`` so the
+    caller requires manual recovery. The returned copied environment preserves
+    an explicitly inherited ``PROTON_NVIDIA_NVCUDA`` value and leaves it unset
+    when absent (PLL-MAIN-001). The input mapping remains unchanged.
     """
     try:
+        method = validate_deployment_method(settings.get('deployment_method','symlink'))
         manifests = steam_manifests(require_install_directory=True)
         saved = settings.get('executable')
         if saved and Path(saved).is_file():
@@ -137,7 +138,7 @@ def prepare_automatic(profile,settings,argv,environment,*,dll_path=None):
             if dll_path is not None:
                 raise AutoMfgUnavailable('automatic MFG runtime override is missing or invalid')
             runtime = ensure_runtime()
-        plan = plan_deployment(executable,runtime,name)
+        plan = plan_deployment(executable,runtime,name,method)
         return plan,merged
     except (AutoMfgUnavailable,MfgRecoveryRequired):
         raise

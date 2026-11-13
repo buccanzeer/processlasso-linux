@@ -21,7 +21,7 @@ from typing import Mapping
 from game_identity import STEAM_APP_ID_KEYS, executable_alias
 from feature_flags import feature_enabled
 from mfg_auto import AutoMfgUnavailable, ephemeral_profile, prepare_automatic
-from mfg_deployment import DeploymentPlan, OwnedDeployment, merge_launch_environment, plan_deployment
+from mfg_deployment import DEPLOYMENT_METHODS, validate_deployment_method, DeploymentPlan, OwnedDeployment, merge_launch_environment, plan_deployment
 from mfg_discovery import discover_executables
 from mfg_runtime import DEFAULT_DLL
 from mfg_pe import SUPPORTED_NAMES
@@ -67,10 +67,12 @@ def update_game_settings(game_id,settings,config_path=None):
     Takes a persistent file lock, reloads the current settings, and merges only
     the supplied keys into the selected UUID. Other UUIDs and unrelated keys
     remain intact. A ``None`` or ``auto`` DLL name removes that override.
-    Invalid IDs or configuration containers raise ``ValueError``.
+    Invalid IDs, containers, or deployment methods raise ``ValueError`` (PLL-MFG-010).
     """
     if not isinstance(game_id,str) or not game_id or not isinstance(settings,dict):
         raise ValueError('game ID and settings object are required')
+    if 'deployment_method' in settings:
+        validate_deployment_method(settings['deployment_method'])
     path = Path(config_path or CONFIG_DIR/'mfg.json')
     path.parent.mkdir(parents=True,exist_ok=True)
     with path.with_name(path.name+'.lock').open('a+b') as lock:
@@ -166,7 +168,8 @@ def prepare_launch(game,argv,environment,*,enabled=None,config_path=None,catalog
     pre-launch eligibility or setup fails. Catalog read errors become optional
     skips only when CLI activation is unset and no saved mapping requires MFG;
     explicit CLI or known required profile activation keeps them strict (GLOBAL05).
-    Required mode returns a plan or raises configuration errors, using an already
+    Required and automatic plans use the saved deployment method, defaulting to
+    symlink (PLL-MFG-010). Required mode returns a plan or raises configuration errors, using an already
     installed runtime. Prepared launch environments preserve an explicitly
     inherited ``PROTON_NVIDIA_NVCUDA`` value and leave it unset when absent
     (PLL-MAIN-001). Skipped launches retain their original environment.
@@ -246,7 +249,7 @@ def prepare_launch(game,argv,environment,*,enabled=None,config_path=None,catalog
     runtime = dll_path or DEFAULT_DLL
     if not Path(runtime).is_file():
         raise ValueError('MFG runtime is missing; open Game Mode MFG setup to install it')
-    plan = plan_deployment(executable,runtime,settings.get('dll_name'))
+    plan = plan_deployment(executable,runtime,settings.get('dll_name'),settings.get('deployment_method','symlink'))
     merged = merge_launch_environment(environment,plan.dll_name)
     return LaunchPlan(plan,MappingProxyType(merged))
 
@@ -267,7 +270,7 @@ def run_mfg_launch(plan,command):
             lease = stack.enter_context(deployment)
         except (OSError,ValueError) as exc:
             if deployment.safe_to_fallback is not True:
-                raise RuntimeError("MFG deployment cleanup is unproven; inspect retained link for manual recovery") from exc
+                raise RuntimeError("MFG deployment cleanup is unproven; inspect retained proxy for manual recovery") from exc
             if plan.automatic:
                 raise AutoMfgUnavailable(str(exc)) from exc
             raise
@@ -300,7 +303,8 @@ def save_config(path,value):
 def main(arguments=None):
     """Run the configure, list, or inspect command for per-game MFG settings.
 
-    Returns zero on success and one for configuration or filesystem errors.
+    Configure persists the selected symlink/copy method and inspect reports it
+    (PLL-MFG-010). Returns zero on success and one for configuration or filesystem errors.
     Settings remain in the separate MFG file; catalog records are only read.
     """
     parser = argparse.ArgumentParser(prog='processlasso-linux-mfg')
@@ -311,6 +315,7 @@ def main(arguments=None):
     configure.add_argument('game')
     configure.add_argument('--exe',type=Path,required=True)
     configure.add_argument('--dll-name',choices=('auto',)+SUPPORTED_NAMES,default='auto')
+    configure.add_argument('--deployment-method',choices=DEPLOYMENT_METHODS,default='symlink')
     configure.add_argument('--disabled',action='store_true')
     sub.add_parser('list')
     inspect = sub.add_parser('inspect')
@@ -329,11 +334,12 @@ def main(arguments=None):
                 raise ValueError('--exe must name an existing absolute executable path')
             entry = {'executable':str(args.exe.resolve()),'enabled':not args.disabled}
             entry['dll_name'] = args.dll_name
+            entry['deployment_method'] = args.deployment_method
             update_game_settings(profile['id'],entry,args.config)
             print(f'Configured {profile["name"]} ({profile["id"]})')
         else:
             plan = prepare_launch(args.game,[],os.environ,enabled=True,config_path=args.config,catalog_path=args.catalog,dll_path=args.dll)
-            print(json.dumps({'executable':str(plan.deployment.executable),'dll':str(plan.deployment.dll),'destination':str(plan.deployment.destination),'WINEDLLOVERRIDES':plan.environment['WINEDLLOVERRIDES']},indent=2))
+            print(json.dumps({'executable':str(plan.deployment.executable),'dll':str(plan.deployment.dll),'destination':str(plan.deployment.destination),'deployment_method':plan.deployment.deployment_method,'WINEDLLOVERRIDES':plan.environment['WINEDLLOVERRIDES']},indent=2))
         return 0
     except (OSError,ValueError,TypeError,KeyError) as exc:
         print(f'processlasso-linux-mfg: {exc}',file=sys.stderr)

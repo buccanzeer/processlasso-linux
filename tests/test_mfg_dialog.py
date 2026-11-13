@@ -116,7 +116,7 @@ class MfgDialogTests(unittest.TestCase):
         dialog._save()
         self._wait(lambda: dialog.result() == QDialog.DialogCode.Accepted)
         self.assertEqual(get_game_settings('selected', self.config),
-                         {'enabled': True, 'executable': str(self.exe)})
+                         {'enabled': True, 'executable': str(self.exe), 'deployment_method': 'symlink'})
         self.assertFalse((self.exe.parent/'version.dll').exists())
         self.install.assert_called_once_with()
         reopened = MfgSetupDialog({'id': 'selected'}, config_path=self.config)
@@ -124,6 +124,26 @@ class MfgDialogTests(unittest.TestCase):
         self._wait(lambda: not reopened._busy)
         self.assertTrue(reopened.mode.currentData() is True)
         self.assertEqual(reopened.executable.currentData(), str(self.exe))
+
+    def test_deployment_method_roundtrip_all_modes_and_cancel(self):
+        """Both deployment methods survive every mode; Cancel saves nothing (PLL-MFG-010)."""
+        self.discovery.return_value = [self._candidate()]
+        for method in ('copy', 'symlink'):
+            for mode in (True, None, False):
+                with self.subTest(method=method, mode=mode):
+                    dialog = self._dialog()
+                    dialog.deployment_method.setCurrentIndex(dialog.deployment_method.findData(method))
+                    dialog.mode.setCurrentIndex(dialog.mode.findData(mode))
+                    dialog._save()
+                    self._wait(lambda: dialog.result() == QDialog.DialogCode.Accepted)
+                    saved = get_game_settings('selected', self.config)
+                    self.assertEqual(saved['deployment_method'], method)
+                    self.assertIs(saved['enabled'], mode)
+                    reopened = self._dialog()
+                    self.assertEqual(reopened.deployment_method.currentData(), method)
+                    reopened.deployment_method.setCurrentIndex(1-reopened.deployment_method.currentIndex())
+                    reopened.reject()
+                    self.assertEqual(get_game_settings('selected', self.config), saved)
 
     def test_ambiguous_and_uncertain_candidates_require_explicit_choice(self):
         """Multiple paths and a lone uncertain path never become an implicit selection."""
@@ -170,7 +190,7 @@ class MfgDialogTests(unittest.TestCase):
         update_game_settings('other', {'enabled': True, 'executable': '/other/Game.exe'}, self.config)
         dialog.mode.setCurrentIndex(2)
         dialog._save()
-        self.assertEqual(get_game_settings('selected', self.config), dict(saved, enabled=False))
+        self.assertEqual(get_game_settings('selected', self.config), dict(saved, enabled=False, deployment_method='symlink'))
         self.assertEqual(get_game_settings('other', self.config)['executable'], '/other/Game.exe')
         self.install.assert_not_called()
 
