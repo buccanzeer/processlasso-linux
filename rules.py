@@ -442,7 +442,9 @@ class RuleEngine:
 
         Narrower application-selected masks remain valid. Out-of-bounds masks
         are intersected with the boundary, with bounded drift correction unless
-        the rule requests continuous force-apply behavior.
+        the rule requests continuous force-apply behavior. R1 checks each TID's
+        current-UID ownership before reading thread state and again before a write;
+        an eligible process leader does not authorize its foreign worker threads.
         """
         rule = self._effective_affinity_rule(proc_name)
         if rule is None or (
@@ -457,6 +459,8 @@ class RuleEngine:
             return []
         actions = []
         for tid in tids if tids is not None else utils.get_process_tids(pid):
+            if not utils.current_user_owns_process(tid):
+                continue
             try:
                 identity = thread_identity(
                     pid, tid, rule.rule_id, self._priority_state.boot_id
@@ -499,6 +503,8 @@ class RuleEngine:
                 # keep the thread runnable inside the configured boundary.
                 constrained = desired
             effective_affinity = utils._cpuset_to_cpulist(constrained)
+            if not utils.current_user_owns_process(tid):
+                continue
             if not utils.set_thread_affinity(tid, effective_affinity):
                 continue
             kind = "initial affinity" if first_seen else "affinity drift"
@@ -523,10 +529,18 @@ class RuleEngine:
     def _prepare_absolute_threads(
         self, rule: Rule, pid: int, tids: list[int], original_nice_hint: int | None = None
     ) -> dict[int, str]:
-        """Persist pre-Absolute baselines before the existing clamp is applied."""
+        """Capture eligible thread identities and persist pre-Absolute baselines.
+
+        For each supplied TID, R1 requires current-UID ownership before reading
+        identity or nice state. The resulting mapping contains only prepared
+        caller-owned threads; pending baselines are persisted before the caller
+        applies the configured Absolute nice value.
+        """
         pending: dict[str, dict] = {}
         keyed: dict[int, str] = {}
         for tid in tids:
+            if not utils.current_user_owns_process(tid):
+                continue
             try:
                 key = thread_identity(pid, tid, rule.rule_id, self._priority_state.boot_id)
                 keyed[tid] = key
@@ -582,9 +596,18 @@ class RuleEngine:
         self, rule: Rule, pid: int, tids: list[int], proc_name: str,
         original_nice_hint: int | None = None,
     ) -> list[str]:
+        """Apply one offset policy to eligible threads and report its actions.
+
+        R1 filters each supplied TID by current-UID ownership before identity,
+        baseline and nice reads, then checks again before grouped writes. Existing
+        per-thread baselines determine offset targets, clamped to the rule bounds;
+        returned messages describe groups with at least one successful write.
+        """
         groups: dict[int, list[tuple[int, str]]] = {}
         pending: dict[str, dict] = {}
         for tid in tids:
+            if not utils.current_user_owns_process(tid):
+                continue
             try:
                 key = thread_identity(pid, tid, rule.rule_id, self._priority_state.boot_id)
                 entry = self._priority_state.get(key)
@@ -667,7 +690,8 @@ class RuleEngine:
         self._priority_state.set_pending_many(pending)
         actions = []
         for target, keyed in groups.items():
-            succeeded = utils.set_nice_threads([tid for tid, _ in keyed], target)
+            eligible = [tid for tid, _ in keyed if utils.current_user_owns_process(tid)]
+            succeeded = utils.set_nice_threads(eligible, target) if eligible else set()
             for tid, key in keyed:
                 if tid in succeeded:
                     self._priority_state.set_applied(key, target)
@@ -682,7 +706,13 @@ class RuleEngine:
     def apply_to_process(
         self, pid: int, proc_name: str, original_nice_hint: int | None = None
     ) -> list[str]:
-        """Apply all matching rules to a process. Returns list of action strings."""
+        """Apply matching rules and return action messages for a process.
+
+        R1 keeps process observation intact while preparing and writing automatic
+        policy only for eligible threads; process-level I/O-priority writes also
+        require caller ownership. ``original_nice_hint`` supplies a startup
+        baseline where one is available.
+        """
         actions = self._apply_affinity_policy(pid, proc_name)
         nice_rule = self._effective_nice_rule(proc_name)
         for rule in self._rules:
@@ -701,7 +731,7 @@ class RuleEngine:
                 keyed = self._prepare_absolute_threads(
                     rule, pid, utils.get_process_tids(pid), original_nice_hint
                 )
-                applied = utils.set_nice(pid, rule.nice)
+                applied = utils.set_nice(pid, rule.nice, owned_only=True)
                 self._finish_absolute_threads(keyed, rule.nice, applied)
                 if applied:
                     msg = f"[Rule:{rule.name}] Set nice={rule.nice} on {proc_name}({pid})"
@@ -717,7 +747,8 @@ class RuleEngine:
                     rule, pid, "ionice_class"
                 ))
             ):
-                if utils.set_ionice(pid, rule.ionice_class, rule.ionice_level):
+                if (utils.current_user_owns_process(pid)
+                        and utils.set_ionice(pid, rule.ionice_class, rule.ionice_level)):
                     msg = f"[Rule:{rule.name}] Set ionice class={rule.ionice_class} level={rule.ionice_level} on {proc_name}({pid})"
                     self._log(msg)
                     actions.append(msg)
@@ -737,7 +768,13 @@ class RuleEngine:
         return actions
 
     def apply_to_thread(self, pid: int, tid: int, proc_name: str) -> list[str]:
-        """Apply non-forced matching rules once to a newly observed thread."""
+        """Apply matching non-forced rules to a newly observed owned thread.
+
+        R1 checks the TID's current-UID ownership before reading per-thread state
+        and before writes. The returned messages describe successful rule actions.
+        """
+        if not utils.current_user_owns_process(tid):
+            return []
         actions = self._apply_affinity_policy(pid, proc_name, [tid])
         nice_rule = self._effective_nice_rule(proc_name)
         for rule in self._rules:
@@ -756,7 +793,8 @@ class RuleEngine:
                 and not self._is_suppressed(rule, pid, "nice")
             ):
                 keyed = self._prepare_absolute_threads(rule, pid, [tid])
-                applied = utils.set_thread_nice(tid, rule.nice)
+                applied = (utils.current_user_owns_process(tid)
+                           and utils.set_thread_nice(tid, rule.nice))
                 self._finish_absolute_threads(keyed, rule.nice, applied)
                 if applied:
                     msg = (
@@ -771,7 +809,8 @@ class RuleEngine:
                     rule, pid, "ionice_class"
                 ))
             ):
-                if utils.set_ionice(tid, rule.ionice_class, rule.ionice_level):
+                if (utils.current_user_owns_process(tid)
+                        and utils.set_ionice(tid, rule.ionice_class, rule.ionice_level)):
                     msg = (
                         f"[Rule:{rule.name}] Set ionice class="
                         f"{rule.ionice_class} level={rule.ionice_level} on "

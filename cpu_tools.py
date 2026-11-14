@@ -68,23 +68,87 @@ case "$1" in
         [[ -n "$mode_file" ]] || { echo "AMD X3D mode control not found" >&2; exit 1; }
         echo "$2" > "$mode_file"
         ;;
-    renice-pid)
-        # renice-pid <nice_value> <pid>   (nice_value may be negative)
-        [[ "$2" =~ ^-?[0-9]+$ ]] || exit 1
-        [[ "$3" =~ ^[0-9]+$ ]]   || exit 1
-        (( $2 >= -20 && $2 <= 19 )) || exit 1
-        renice -n "$2" -p "$3"
-        ;;
-    renice-pids)
-        # renice-pids <nice_value> <tid>... — one renice invocation.
-        (( $# >= 3 )) || exit 1
-        [[ "$2" =~ ^-?[0-9]+$ ]] || exit 1
-        (( $2 >= -20 && $2 <= 19 )) || exit 1
-        nice="$2"; shift 2
-        for tid in "$@"; do
-            [[ "$tid" =~ ^[0-9]+$ ]] || exit 1
-        done
-        renice -n "$nice" -p "$@"
+    renice-pid|renice-pids)
+        # M3: isolated stdlib code checks caller, numeric targets and the whole
+        # batch before writes; each target is checked again immediately before use.
+        exec /usr/bin/python3 -I -S - "$@" <<'PY_RENICE'
+import os
+import re
+import sys
+
+
+def decimal(value):
+    '''Parse ASCII unsigned decimal input for caller UIDs and target IDs.
+
+    M3 avoids shell arithmetic parsing differences and rejects signs or other
+    characters before converting a token to an integer.
+    '''
+    if not re.fullmatch(r"[0-9]+", value, flags=re.ASCII):
+        raise ValueError("invalid unsigned integer")
+    return int(value)
+
+
+def identity(tid, caller):
+    '''Validate one target's caller ownership and return its Linux starttime.
+
+    M3 compares all four procfs UIDs with the trusted caller UID and reads
+    starttime around that credential check, detecting a changed target before
+    the caller can use its numeric PID/TID.
+    '''
+    def starttime():
+        '''Read stat field 22 after the final parenthesis in the comm field.'''
+        # comm may contain spaces and closing parentheses; fields follow the last ).
+        with open(f"/proc/{tid}/stat") as source:
+            return int(source.read().rsplit(")", 1)[1].split()[19])
+
+    before = starttime()
+    with open(f"/proc/{tid}/status") as source:
+        rows = [line.split()[1:] for line in source if line.startswith("Uid:")]
+    if len(rows) != 1 or len(rows[0]) != 4:
+        raise ValueError("missing target credentials")
+    if any(decimal(uid) != caller for uid in rows[0]) or before != starttime():
+        raise ValueError("target ownership or identity changed")
+    return before
+
+
+def main():
+    '''Validate the renice request and apply it to caller-owned targets.
+
+    M3 requires sudo's caller UID, or UID 0 for direct root execution, checks
+    the command, nice range and every target, then rechecks each saved identity
+    before its numeric setpriority call. A later failure can follow earlier
+    successful writes, and Linux provides no atomic PID-based operation here.
+    '''
+    command, *args = sys.argv[1:]
+    if command not in ("renice-pid", "renice-pids") or len(args) < 2:
+        raise ValueError("invalid command arity")
+    if command == "renice-pid" and len(args) != 2:
+        raise ValueError("invalid command arity")
+    if not re.fullmatch(r"-?[0-9]+", args[0], flags=re.ASCII):
+        raise ValueError("invalid niceness")
+    nice = int(args[0])
+    if not -20 <= nice <= 19:
+        raise ValueError("niceness out of range")
+    caller = decimal(os.environ["SUDO_UID"]) if "SUDO_UID" in os.environ else os.getuid()
+    if not 0 <= caller < 2**32 - 1 or ("SUDO_UID" not in os.environ and caller != 0):
+        raise ValueError("invalid caller UID")
+    tids = [decimal(arg) for arg in args[1:]]
+    if any(not 0 < tid <= 2**31 - 1 for tid in tids):
+        raise ValueError("invalid target ID")
+    targets = [(tid, identity(tid, caller)) for tid in tids]
+    for tid, expected in targets:
+        if identity(tid, caller) != expected:
+            raise ValueError("target identity changed")
+        # Linux setpriority accepts numeric IDs; a narrow race remains after this read.
+        os.setpriority(os.PRIO_PROCESS, tid, nice)
+
+
+try:
+    main()
+except (OSError, ValueError, IndexError) as exc:
+    print(f"renice rejected: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY_RENICE
         ;;
     *)
         echo "Unknown command: $1" >&2; exit 1 ;;

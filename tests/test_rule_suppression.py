@@ -12,6 +12,14 @@ from thread_priority_state import ThreadPriorityState
 
 class RuleSuppressionTests(unittest.TestCase):
     def setUp(self):
+        """Treat synthetic thread fixtures as caller-owned for policy tests.
+
+        The tests in this class cover rule bookkeeping, so the scoped ownership
+        patch keeps synthetic TIDs eligible without consulting host credentials.
+        """
+        ownership = mock.patch("utils.current_user_owns_process", return_value=True)
+        ownership.start()
+        self.addCleanup(ownership.stop)
         self.temp = tempfile.TemporaryDirectory()
         state = ThreadPriorityState(
             pathlib.Path(self.temp.name) / "priority-state.json"
@@ -126,7 +134,7 @@ class RuleSuppressionTests(unittest.TestCase):
         self.engine.apply_to_process(100, "game.exe", original_nice_hint=0)
 
         set_affinity.assert_called_once_with(100, "0-3")
-        set_nice.assert_called_once_with(100, -8)
+        set_nice.assert_called_once_with(100, -8, owned_only=True)
         set_ionice.assert_called_once_with(100, 2, 4)
 
     @mock.patch("rules.thread_identity", return_value="boot:100:1:100:2:policy")

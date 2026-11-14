@@ -16,6 +16,14 @@ from thread_priority_state import ThreadPriorityState
 
 class RuleAttemptTests(unittest.TestCase):
     def setUp(self):
+        """Treat synthetic thread fixtures as caller-owned for policy tests.
+
+        The tests in this class cover rule bookkeeping, so the scoped ownership
+        patch keeps synthetic TIDs eligible without consulting host credentials.
+        """
+        ownership = mock.patch("utils.current_user_owns_process", return_value=True)
+        ownership.start()
+        self.addCleanup(ownership.stop)
         self.temp = tempfile.TemporaryDirectory()
         priority_state = ThreadPriorityState(
             pathlib.Path(self.temp.name) / "priority-state.json"

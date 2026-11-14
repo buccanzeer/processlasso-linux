@@ -35,6 +35,14 @@ class RuleModelOffsetTests(unittest.TestCase):
 
 class OffsetApplicationTests(unittest.TestCase):
     def setUp(self):
+        """Treat synthetic thread fixtures as caller-owned for policy tests.
+
+        The tests in this class cover rule bookkeeping, so the scoped ownership
+        patch keeps synthetic TIDs eligible without consulting host credentials.
+        """
+        ownership = mock.patch("utils.current_user_owns_process", return_value=True)
+        ownership.start()
+        self.addCleanup(ownership.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.path = pathlib.Path(self.temp.name) / "state.json"
         self.state = ThreadPriorityState(self.path, debounce_seconds=0.5)

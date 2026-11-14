@@ -15,6 +15,16 @@ from rules import RuleEngine
 
 
 class ResetAllTests(unittest.TestCase):
+    def setUp(self):
+        """Mark synthetic PID fixtures as caller-owned for M1/M2 tests.
+
+        Most tests in these classes exercise sampling or state transitions rather
+        than OS credentials, so this scoped patch preserves their intended inputs.
+        """
+        ownership = mock.patch("utils.current_user_owns_process", return_value=True)
+        ownership.start()
+        self.addCleanup(ownership.stop)
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -26,7 +36,7 @@ class ResetAllTests(unittest.TestCase):
 
         monitor.reset_all_affinities()
 
-        set_affinity.assert_called_once_with(101, {0, 2})
+        set_affinity.assert_called_once_with(101, {0, 2}, owned_only=True)
         self.assertEqual(monitor._original_affinities, {})
 
     @mock.patch("monitor.utils.set_affinity")
