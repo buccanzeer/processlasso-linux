@@ -5,7 +5,30 @@ import os
 import subprocess
 import logging
 
+import psutil
+
 log = logging.getLogger(__name__)
+
+
+def current_user_owns_process(pid: int, create_time: float | None = None) -> bool:
+    """Check whether a live PID or TID belongs to the application's UID.
+
+    M1 applies the same boundary to process and thread policy targets. The
+    A known nonzero creation time ties a cached PID observation to its current
+    process. Missing or zero creation time means no cached timestamp is available.
+    Unreadable credentials, a missing target, or a mismatched known identity
+    returns ``False`` so callers can skip policy writes and restoration.
+    """
+    if pid <= 0:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        uids = proc.uids()
+        if any(uid != os.getuid() for uid in uids):
+            return False
+        return create_time in (None, 0.0) or proc.create_time() == create_time
+    except (psutil.Error, OSError, ValueError):
+        return False
 
 
 def get_process_tids(pid: int) -> list[int]:
@@ -17,6 +40,16 @@ def get_process_tids(pid: int) -> list[int]:
         return [int(t) for t in os.listdir(task_dir)]
     except OSError:
         return []
+
+
+def get_owned_process_tids(pid: int) -> list[int]:
+    """Return live process TIDs whose credentials match the current UID.
+
+    R1 uses this filtered list for automatic affinity work, where a process
+    leader's eligibility does not grant authority over each worker thread.
+    Unreadable or foreign thread credentials are omitted from the result.
+    """
+    return [tid for tid in get_process_tids(pid) if current_user_owns_process(tid)]
 
 
 def cpulist_to_set(cpulist: str) -> set[int]:
@@ -62,19 +95,23 @@ def get_thread_affinity_set(tid: int) -> set[int] | None:
         return None
 
 
-def set_process_affinity_set(pid: int, cpus: set[int]) -> bool:
-    """Apply and verify one exact online mask on every live process thread.
+def set_process_affinity_set(pid: int, cpus: set[int], *, owned_only: bool = False) -> bool:
+    """Apply and verify an exact online mask on selected process threads.
 
-    A second bounded pass catches threads created during the first pass.  TIDs
-    that disappear while the operation is in flight are not treated as live
-    failures, but every thread still present must read back the requested mask.
+    By default, all visible TIDs are considered to preserve existing callers.
+    With ``owned_only=True`` (R1), each enumeration includes only TIDs whose
+    credentials match the current UID, and ownership is checked again before
+    each write. A second bounded pass catches eligible threads created during
+    the first pass. Disappeared TIDs are skipped; every still-visible selected
+    TID must read back the requested mask for the operation to succeed.
     """
     cpuset = _online_affinity(cpus)
     if not cpuset:
         log.debug("set_process_affinity_set: no requested CPUs are currently online")
         return False
 
-    pending = set(get_process_tids(pid))
+    enumerate_tids = get_owned_process_tids if owned_only else get_process_tids
+    pending = set(enumerate_tids(pid))
     if not pending:
         return False
 
@@ -82,15 +119,17 @@ def set_process_affinity_set(pid: int, cpus: set[int]) -> bool:
     vanished: set[int] = set()
     for _attempt in range(2):
         for tid in sorted(pending):
+            if owned_only and not current_user_owns_process(tid):
+                continue
             if _set_thread_affinity_set(tid, cpuset):
                 successful_writes += 1
 
-        observed = set(get_process_tids(pid))
+        observed = set(enumerate_tids(pid))
         mismatched = {
             tid for tid in observed
             if get_thread_affinity_set(tid) != cpuset
         }
-        live_after_reads = set(get_process_tids(pid))
+        live_after_reads = set(enumerate_tids(pid))
         vanished.update(pending - live_after_reads)
         # Discard read failures for threads that vanished, and schedule threads
         # created during verification for the next bounded pass.
@@ -112,14 +151,19 @@ def set_process_affinity_set(pid: int, cpus: set[int]) -> bool:
     return False
 
 
-def set_affinity(pid: int, cpulist: str) -> bool:
-    """Parse, apply, and verify one exact mask on all live process threads."""
+def set_affinity(pid: int, cpulist: str, *, owned_only: bool = False) -> bool:
+    """Parse and apply an exact mask, optionally restricting targets by UID.
+
+    ``owned_only=False`` preserves the default all-visible-thread behavior.
+    R1 callers set it to ``True`` for automatic policies, which filters each
+    enumeration and rechecks ownership before affinity writes.
+    """
     try:
         cpuset = cpulist_to_set(cpulist)
     except ValueError as exc:
         log.warning("set_affinity: bad cpulist %r: %s", cpulist, exc)
         return False
-    return set_process_affinity_set(pid, cpuset)
+    return set_process_affinity_set(pid, cpuset, owned_only=owned_only)
 
 
 def set_thread_affinity_set(tid: int, cpus: set[int]) -> bool:
@@ -177,8 +221,14 @@ def _cpuset_to_cpulist(cpus: set[int]) -> str:
     return ",".join(ranges)
 
 
-def _set_thread_nice_batch(tids: list[int], nice: int) -> set[int]:
-    """Single low-level niceness write boundary for process and thread callers."""
+def _set_thread_nice_batch(tids: list[int], nice: int, *, owned_only: bool = False) -> set[int]:
+    """Apply one nice value and return IDs already matching or changed.
+
+    The default includes all supplied TIDs. ``owned_only=True`` (R1) filters
+    targets by current-UID ownership before reading priorities and checks again
+    before dispatching normal and privileged batches; targets failing ownership
+    checks are skipped.
+    """
     tids = sorted(set(tids))
     if not tids or any(tid <= 0 for tid in tids) or not -20 <= nice <= 19:
         log.debug("invalid niceness request tids=%s nice=%s", tids, nice)
@@ -188,6 +238,8 @@ def _set_thread_nice_batch(tids: list[int], nice: int) -> set[int]:
     privileged = []
     applied = set()
     for tid in tids:
+        if owned_only and not current_user_owns_process(tid):
+            continue
         try:
             current = get_thread_nice(tid)
         except OSError as exc:
@@ -201,6 +253,9 @@ def _set_thread_nice_batch(tids: list[int], nice: int) -> set[int]:
         else:
             applied.add(tid)
 
+    if owned_only:
+        normal = [tid for tid in normal if current_user_owns_process(tid)]
+        privileged = [tid for tid in privileged if current_user_owns_process(tid)]
     if normal:
         try:
             result = subprocess.run(
@@ -221,14 +276,22 @@ def _set_thread_nice_batch(tids: list[int], nice: int) -> set[int]:
     return applied
 
 
-def set_process_nice(pid: int, nice: int) -> bool:
-    """Apply one exact nice value to every currently visible process thread."""
-    return bool(_set_thread_nice_batch(get_process_tids(pid), nice))
+def set_process_nice(pid: int, nice: int, *, owned_only: bool = False) -> bool:
+    """Apply one nice value to process threads, optionally filtering by UID.
+
+    ``owned_only=False`` keeps the legacy all-visible-thread behavior. Automatic
+    policy callers use ``True`` to restrict the batch to caller-owned TIDs.
+    """
+    return bool(_set_thread_nice_batch(get_process_tids(pid), nice, owned_only=owned_only))
 
 
-def set_nice(pid: int, nice: int) -> bool:
-    """Compatibility adapter for applying process-wide niceness."""
-    return set_process_nice(pid, nice)
+def set_nice(pid: int, nice: int, *, owned_only: bool = False) -> bool:
+    """Compatibility adapter for process-wide niceness.
+
+    ``owned_only`` is forwarded to the shared process setter; its default keeps
+    existing manual and external callers targeting all visible process threads.
+    """
+    return set_process_nice(pid, nice, owned_only=owned_only)
 
 
 def set_thread_nice(tid: int, nice: int) -> bool:

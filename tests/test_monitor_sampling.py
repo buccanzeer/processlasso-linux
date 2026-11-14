@@ -19,6 +19,16 @@ from rules import Rule, RuleEngine
 
 
 class MonitorSamplingTests(unittest.TestCase):
+    def setUp(self):
+        """Mark synthetic PID fixtures as caller-owned for M1/M2 tests.
+
+        Most tests in these classes exercise sampling or state transitions rather
+        than OS credentials, so this scoped patch preserves their intended inputs.
+        """
+        ownership = mock.patch("utils.current_user_owns_process", return_value=True)
+        ownership.start()
+        self.addCleanup(ownership.stop)
+
     def test_global_monitor_interval_updates_and_wakes_worker_immediately(self):
         monitor = MonitorThread(RuleEngine(), ProBalance({}), {})
         updated = {"monitor": {"interval_ms": 750}}
@@ -250,7 +260,7 @@ class MonitorSamplingTests(unittest.TestCase):
             monitor._apply_new_pid({"pid": 200, "name": "worker"})
 
         apply_policy.assert_called_once_with(200, "worker")
-        set_affinity.assert_called_once_with(200, "0-3")
+        set_affinity.assert_called_once_with(200, "0-3", owned_only=True)
 
     def test_manual_priority_override_keeps_affinity_policy_active(self):
         engine = RuleEngine()

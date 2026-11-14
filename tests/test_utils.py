@@ -256,7 +256,7 @@ class SetNiceTests(unittest.TestCase):
     def test_process_nice_uses_shared_batch_setter(self, _get_tids, set_batch):
         self.assertTrue(utils.set_process_nice(1234, 5))
 
-        set_batch.assert_called_once_with([1234, 1235], 5)
+        set_batch.assert_called_once_with([1234, 1235], 5, owned_only=False)
 
     @mock.patch("utils._set_thread_nice_batch", return_value={1235})
     def test_thread_nice_uses_shared_batch_setter(self, set_batch):

@@ -27,3 +27,26 @@ Manual overrides are field-specific. Changing Current nice does not disable an
 Always affinity policy, and changing Current affinity does not disable Always
 nice or I/O priority. Their runtime bookkeeping is cleared on process exit or
 PID reuse; see [Runtime process-state ownership](runtime-state-ownership.md).
+
+Automatic saved policies, default affinity, new-thread enforcement, and ProBalance
+operate only on live processes whose real, effective, and saved UIDs all match
+the application's current UID (M1/M2). They also check each target thread's
+credentials: an eligible process leader does not authorize policy reads or writes
+for a foreign worker thread (R1). Unreadable ownership or a changed known creation
+time skips policy application and restoration. Process observation and the process
+table continue to include other accounts.
+
+The shared process-wide affinity and niceness setters retain their default
+behavior of targeting all visible process threads for existing manual and external
+callers. Automatic process-wide policy and restoration calls enable caller-owned
+thread filtering. Rule and ProBalance per-thread batches filter candidates and
+recheck ownership before dispatching writes.
+
+The privileged niceness helper (M3) accepts only positive PID/TID targets and
+nice values from -20 through 19. It uses sudo's caller UID, or UID 0 for direct
+root execution, and validates every target's real, effective, saved, and filesystem
+UID before any batch write. It checks ownership and Linux starttime again before
+each write. Rejected batches do not write during initial validation; later target
+changes or syscall failures can leave an earlier write applied. Linux numeric
+`setpriority` still has a narrow identity/credential race after the final read;
+these checks do not provide an atomic security guarantee.

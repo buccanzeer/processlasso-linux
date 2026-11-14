@@ -256,6 +256,9 @@ class MonitorThread(QThread):
         """
         default = self._default_affinity()
         for pid in list(self._known_pids):
+            info = self._process_cache.get(pid, {"pid": pid, "name": ""})
+            if not self._policies_ready(info):
+                continue
             try:
                 comm = open(f"/proc/{pid}/comm").read().strip()
                 try:
@@ -270,7 +273,7 @@ class MonitorThread(QThread):
                 if default and policy.affinity is None:
                     if (self._game_sessions and self._game_sessions.session_for_pid(pid)):
                         continue
-                    if utils.set_affinity(pid, default):
+                    if utils.set_affinity(pid, default, owned_only=True):
                         self._emit_log(f"[Default] affinity={default} → {name}({pid})")
             except OSError:
                 pass
@@ -312,9 +315,13 @@ class MonitorThread(QThread):
         all_cpus = utils.get_online_cpus()
         count = 0
         for pid, orig in list(self._original_affinities.items()):
+            if not utils.current_user_owns_process(
+                pid, self._process_cache.get(pid, {}).get("create_time")
+            ):
+                continue
             # Restore to captured original; fall back to all online CPUs.
             mask = set(orig) if orig else all_cpus
-            if utils.set_process_affinity_set(pid, mask):
+            if utils.set_process_affinity_set(pid, mask, owned_only=True):
                 count += 1
         self._original_affinities.clear()
         self._emit_log(f"[Reset] Restored affinity on {count} processes to original state.")
@@ -363,6 +370,8 @@ class MonitorThread(QThread):
 
     def _apply_new_pid(self, info: ProcessInfo):
         """Apply saved fields, plus default affinity when no affinity rule wins."""
+        if not self._policies_ready(info):
+            return
         pid = info["pid"]
         name = info["name"]
         self._known_tids_by_pid.setdefault(pid, set(utils.get_process_tids(pid)))
@@ -378,10 +387,20 @@ class MonitorThread(QThread):
         if policy.affinity is None and not game_session:
             default = self._default_affinity()
             if default:
-                if utils.set_affinity(pid, default):
+                if utils.set_affinity(pid, default, owned_only=True):
                     self._emit_log(f"[Default] affinity={default} → {name}({pid})")
 
     def _policies_ready(self, info) -> bool:
+        """Check M1 ownership/identity and Game Mode launch eligibility.
+
+        ``info`` is the cached process record. Policies proceed only while its
+        PID still belongs to the caller and matches the observed creation time;
+        an applicable Game Mode session must also have reached its launch phase.
+        """
+        if not utils.current_user_owns_process(
+            int(info["pid"]), info.get("create_time")
+        ):
+            return False
         if not self._game_sessions:
             return True
         session = self._game_sessions.session_for_pid(
@@ -390,9 +409,15 @@ class MonitorThread(QThread):
             session, int(info["pid"]), str(info["name"]))
 
     def _sync_new_threads(self):
-        """Apply saved fields and eligible default affinity to newly seen TIDs."""
+        """Apply saved fields and eligible default affinity to new threads.
+
+        Process eligibility is checked before thread enumeration, then each new
+        TID is checked for current-UID ownership before its policy can run (R1).
+        """
         default = self._default_affinity()
         for pid, info in list(self._process_cache.items()):
+            if not self._policies_ready(info):
+                continue
             matched = self._rule_engine.matches_process(info["name"])
             policy = self._rule_engine.effective_policy(info["name"])
             if not matched and not default:
@@ -403,7 +428,8 @@ class MonitorThread(QThread):
             known_tids = self._known_tids_by_pid.setdefault(pid, set())
             new_tids = current_tids - known_tids
             for tid in sorted(new_tids):
-                if not self._policies_ready(info):
+                if (not self._policies_ready(info)
+                        or not utils.current_user_owns_process(tid)):
                     continue
                 if matched:
                     self._rule_engine.apply_to_thread(pid, tid, info["name"])

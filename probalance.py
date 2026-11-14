@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 import os
-import psutil
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -45,14 +44,12 @@ class ProBalance:
 
     @staticmethod
     def _identity_is_current(identity: ProcessIdentity) -> bool:
-        """Return whether PID still names the process that owns this state."""
-        # Zero is retained only for legacy/test mappings that lack create_time.
-        if identity.create_time == 0.0:
-            return True
-        try:
-            return psutil.Process(identity.pid).create_time() == identity.create_time
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            return False
+        """Check M2 caller ownership and cached identity before state changes.
+
+        The identity supplies both PID and creation time. Ownership or identity
+        reads that fail cause ProBalance to discard stale state without a write.
+        """
+        return utils.current_user_owns_process(identity.pid, identity.create_time)
 
     def _restore_all_throttled(self):
         """Restore every process currently throttled by ProBalance."""
@@ -66,7 +63,7 @@ class ProBalance:
             original_nice = state.original_nice
             if original_nice is None:
                 original_nice = 0
-            if utils.set_nice(identity.pid, original_nice):
+            if utils.set_nice(identity.pid, original_nice, owned_only=True):
                 self._log(
                     f"[ProBalance] RESTORE pid={identity.pid} nice→{original_nice} "
                     "(ProBalance disabled)"
@@ -86,7 +83,7 @@ class ProBalance:
                 self._states.pop(identity, None)
                 continue
             original_nice = state.original_nice if state.original_nice is not None else 0
-            if utils.set_nice(identity.pid, original_nice):
+            if utils.set_nice(identity.pid, original_nice, owned_only=True):
                 self._log(
                     f"[ProBalance] RESTORE {state.process_name}({identity.pid}) "
                     f"nice→{original_nice} (process exempted)"
@@ -157,7 +154,8 @@ class ProBalance:
             cpu = proc.get("cpu_percent", 0.0)
             current_nice = proc.get("nice", 0)
 
-            if pid == os.getpid():
+            if pid == os.getpid() or not self._identity_is_current(identity):
+                self._states.pop(identity, None)
                 continue
 
             if self._is_exempt(name):
@@ -184,7 +182,7 @@ class ProBalance:
                         # Throttle
                         new_nice = min(current_nice + adjustment, nice_floor)
                         state.original_nice = current_nice
-                        if utils.set_nice(pid, new_nice):
+                        if utils.set_nice(pid, new_nice, owned_only=True):
                             state.state = "THROTTLED"
                             state.throttle_nice = new_nice
                             state.consecutive_high = 0.0
@@ -202,7 +200,7 @@ class ProBalance:
                     if state.consecutive_low >= restore_hysteresis:
                         # Restore
                         orig = state.original_nice if state.original_nice is not None else 0
-                        if utils.set_nice(pid, orig):
+                        if utils.set_nice(pid, orig, owned_only=True):
                             self._log(
                                 f"[ProBalance] RESTORE {name}({pid}) "
                                 f"cpu={cpu:.1f}% nice {current_nice}→{orig}"

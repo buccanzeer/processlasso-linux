@@ -16,6 +16,16 @@ from process_info import ProcessIdentity
 
 
 class ProBalanceTests(unittest.TestCase):
+    def setUp(self):
+        """Mark synthetic PID fixtures as caller-owned for M1/M2 tests.
+
+        Most tests in these classes exercise sampling or state transitions rather
+        than OS credentials, so this scoped patch preserves their intended inputs.
+        """
+        ownership = mock.patch("utils.current_user_owns_process", return_value=True)
+        ownership.start()
+        self.addCleanup(ownership.stop)
+
     @mock.patch("probalance.utils.set_nice", return_value=True)
     def test_adding_exemption_immediately_restores_throttled_process(self, set_nice):
         config = {
@@ -36,7 +46,7 @@ class ProBalanceTests(unittest.TestCase):
 
         self.assertEqual(
             set_nice.call_args_list,
-            [mock.call(101, 10), mock.call(101, 0)],
+            [mock.call(101, 10, owned_only=True), mock.call(101, 0, owned_only=True)],
         )
         self.assertEqual(probalance.get_throttled_pids(), set())
 
@@ -78,12 +88,12 @@ class ProBalanceTests(unittest.TestCase):
         set_nice.assert_not_called()
         self.assertEqual(probalance._states, {})
 
-    @mock.patch("probalance.psutil.Process")
+    @mock.patch("probalance.utils.current_user_owns_process", return_value=False)
     @mock.patch("probalance.utils.set_nice", return_value=True)
     def test_disabling_drops_stale_identity_before_immediate_restore(
         self, set_nice, process
     ):
-        process.return_value.create_time.return_value = 2.0
+        """Skip restoration and discard saved state when ownership is stale."""
         probalance = ProBalance({"enabled": True})
         probalance._states[ProcessIdentity(101, 1.0)] = _ProcState(
             state="THROTTLED", original_nice=0, throttle_nice=10
@@ -156,10 +166,10 @@ class ProBalanceTests(unittest.TestCase):
         self.assertEqual(
             set_nice.call_args_list,
             [
-                mock.call(101, 10),
-                mock.call(202, 15),
-                mock.call(101, 0),
-                mock.call(202, 5),
+                mock.call(101, 10, owned_only=True),
+                mock.call(202, 15, owned_only=True),
+                mock.call(101, 0, owned_only=True),
+                mock.call(202, 5, owned_only=True),
             ],
         )
         self.assertEqual(probalance.get_throttled_pids(), set())
@@ -186,7 +196,7 @@ class ProBalanceTests(unittest.TestCase):
         self.assertEqual(probalance.get_throttled_pids(), set())
         self.assertEqual(
             set_nice.call_args_list,
-            [mock.call(101, 10), mock.call(101, 0), mock.call(101, 0)],
+            [mock.call(101, 10, owned_only=True), mock.call(101, 0, owned_only=True), mock.call(101, 0, owned_only=True)],
         )
 
     @mock.patch("probalance.utils.set_nice", side_effect=[True, False, True])
@@ -219,16 +229,26 @@ class ProBalanceTests(unittest.TestCase):
         self.assertEqual(probalance.get_throttled_pids(), set())
         self.assertEqual(
             set_nice.call_args_list,
-            [mock.call(101, 10), mock.call(101, 0), mock.call(101, 0)],
+            [mock.call(101, 10, owned_only=True), mock.call(101, 0, owned_only=True), mock.call(101, 0, owned_only=True)],
         )
 
 
 class ProBalancePrivilegedRestoreTests(unittest.TestCase):
-    """Exercise the real ProBalance -> utils -> nice_helper call chain.
+    """Exercise restoration through ProBalance, utils and the nice helper.
 
-    Only OS reads and subprocess execution are faked. The fake kernel rejects
-    unprivileged negative deltas, including a restore to nonnegative niceness.
+    OS reads and subprocess execution are faked. The simulated kernel rejects
+    unprivileged negative deltas, including restores to nonnegative niceness.
     """
+
+    def setUp(self):
+        """Mark synthetic PID fixtures as caller-owned for M1/M2 tests.
+
+        Most tests in these classes exercise sampling or state transitions rather
+        than OS credentials, so this scoped patch preserves their intended inputs.
+        """
+        ownership = mock.patch("utils.current_user_owns_process", return_value=True)
+        ownership.start()
+        self.addCleanup(ownership.stop)
 
     def _exercise_restore(self, reason, original_nice, fail_first=False):
         pid, worker_tid = 101, 102
