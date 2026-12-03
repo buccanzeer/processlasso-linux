@@ -1,0 +1,387 @@
+//! Provides a read-only Linux `/proc` sampler for PLL-STATUS-001 process snapshots.
+//!
+//! The API returns owned process identities, ownership IDs, command names, CPU percentages, nice
+//! values, and resident memory. Launch arguments and environment values are outside this data.
+//!
+//! # Boundaries
+//!
+//! The sampler reads `/proc` and host accounting units, keeps CPU baselines between calls, and
+//! limits its effects to reads and in-memory state. Its caller chooses the sampling cadence; daemon
+//! integration remains pending.
+
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const MAX_PROC_FILE_BYTES: u64 = 65_536;
+
+/// PID and kernel start ticks distinguish a process lifetime within one boot (PLL-STATUS-001).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_time_ticks: u64,
+}
+
+/// Detached process metrics; UIDs are real, effective, saved, then filesystem (Linux order).
+#[derive(Clone, Debug, Serialize)]
+pub struct ProcessSample {
+    #[serde(flatten)]
+    pub identity: ProcessIdentity,
+    pub parent_pid: u32,
+    pub comm: String,
+    pub uids: [u32; 4],
+    pub nice: i32,
+    /// Resident bytes from stat RSS pages and the host page size.
+    pub mem_rss: u64,
+    /// One fully occupied core is 100%; a new identity starts at zero.
+    pub cpu_percent: f64,
+}
+
+/// Owns CPU baselines; callers schedule calls at the configured monitor cadence.
+pub struct LinuxProcessSampler {
+    proc_root: PathBuf,
+    ticks_per_second: u64,
+    page_size: u64,
+    previous: HashMap<ProcessIdentity, (u64, Instant)>,
+}
+
+/// Parsed stat fields needed for identity, metrics, and cross-read validation.
+struct ProcessStat {
+    identity: ProcessIdentity,
+    parent_pid: u32,
+    comm: String,
+    cpu_ticks: u64,
+    nice: i32,
+    rss_pages: u64,
+}
+
+impl LinuxProcessSampler {
+    /// Initialize `/proc` sampling from the host's clock-tick and page-size units.
+    pub fn system() -> io::Result<Self> {
+        // sysconf has no pointer arguments or process state mutation.
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ticks <= 0 || page_size <= 0 {
+            return Err(io::Error::other("invalid host process accounting units"));
+        }
+        Ok(Self {
+            proc_root: PathBuf::from("/proc"),
+            ticks_per_second: ticks as u64,
+            page_size: page_size as u64,
+            previous: HashMap::new(),
+        })
+    }
+
+    /// Enumerate `/proc` once and return owned records; enumeration failure retains prior baselines.
+    pub fn sample(&mut self) -> io::Result<Vec<ProcessSample>> {
+        self.sample_at(Instant::now())
+    }
+
+    /// Use an injected monotonic instant for deterministic CPU-delta fixture checks.
+    fn sample_at(&mut self, now: Instant) -> io::Result<Vec<ProcessSample>> {
+        let entries = fs::read_dir(&self.proc_root)?;
+        let mut samples = Vec::new();
+        let mut next = HashMap::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 {
+                continue;
+            }
+            let Some((stat, uids)) = read_process(&entry.path(), pid) else {
+                continue;
+            };
+            let Some(mem_rss) = stat.rss_pages.checked_mul(self.page_size) else {
+                continue;
+            };
+            let cpu_percent = self
+                .previous
+                .get(&stat.identity)
+                .map_or(0.0, |&(ticks, at)| {
+                    let elapsed = now
+                        .checked_duration_since(at)
+                        .map_or(0.0, |d| d.as_secs_f64());
+                    match stat.cpu_ticks.checked_sub(ticks) {
+                        Some(delta) if elapsed > 0.0 => {
+                            delta as f64 / self.ticks_per_second as f64 / elapsed * 100.0
+                        }
+                        _ => 0.0,
+                    }
+                });
+            next.insert(stat.identity, (stat.cpu_ticks, now));
+            samples.push(ProcessSample {
+                identity: stat.identity,
+                parent_pid: stat.parent_pid,
+                comm: stat.comm,
+                uids,
+                nice: stat.nice,
+                mem_rss,
+                cpu_percent,
+            });
+        }
+        samples.sort_unstable_by_key(|sample| sample.identity.pid);
+        self.previous = next;
+        Ok(samples)
+    }
+}
+
+/// Bound pseudo-file reads; oversized or unreadable per-process data is skipped by the caller.
+fn read_proc_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_PROC_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PROC_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized proc record",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Bracket ownership reads with stat identities to reject exits, PID reuse, and malformed records.
+fn read_process(directory: &Path, pid: u32) -> Option<(ProcessStat, [u32; 4])> {
+    let before = parse_stat(&read_proc_file(&directory.join("stat")).ok()?, pid)?;
+    let uids = parse_status(&read_proc_file(&directory.join("status")).ok()?, pid)?;
+    let after = parse_stat(&read_proc_file(&directory.join("stat")).ok()?, pid)?;
+    if before.identity != after.identity || after.cpu_ticks < before.cpu_ticks {
+        return None;
+    }
+    Some((after, uids))
+}
+
+/// Parse Linux stat fields after the final ')' because comm may contain spaces and parentheses.
+fn parse_stat(bytes: &[u8], pid: u32) -> Option<ProcessStat> {
+    let text = String::from_utf8_lossy(bytes);
+    let (prefix, fields) = text.rsplit_once(')')?;
+    let (observed_pid, comm) = prefix.split_once(" (")?;
+    if observed_pid.parse::<u32>().ok()? != pid {
+        return None;
+    }
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    let cpu_ticks = fields
+        .get(11)?
+        .parse::<u64>()
+        .ok()?
+        .checked_add(fields.get(12)?.parse::<u64>().ok()?)?;
+    Some(ProcessStat {
+        identity: ProcessIdentity {
+            pid,
+            start_time_ticks: fields.get(19)?.parse().ok()?,
+        },
+        parent_pid: fields.get(1)?.parse().ok()?,
+        comm: comm.to_owned(),
+        cpu_ticks,
+        nice: fields.get(16)?.parse().ok()?,
+        rss_pages: fields.get(21)?.parse().ok()?,
+    })
+}
+
+/// Require exactly four Linux status UIDs and a matching process ID before exposing ownership.
+fn parse_status(bytes: &[u8], pid: u32) -> Option<[u32; 4]> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut uids = None;
+    let mut observed_pid = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("Uid:") {
+            if uids.is_some() {
+                return None;
+            }
+            let values: Vec<u32> = value
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<Result<_, _>>()
+                .ok()?;
+            uids = Some(values.try_into().ok()?);
+        } else if let Some(value) = line.strip_prefix("Pid:") {
+            if observed_pid.is_some() {
+                return None;
+            }
+            observed_pid = Some(value.trim().parse::<u32>().ok()?);
+        }
+    }
+    (observed_pid == Some(pid)).then_some(uids?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+
+    /// Own a unique fixture tree and remove it even when an assertion unwinds.
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        /// Create a fixture sampler with explicit accounting units and an empty CPU baseline.
+        fn new() -> (Self, LinuxProcessSampler) {
+            let path = std::env::temp_dir().join(format!(
+                "pll-proc-{}-{}",
+                std::process::id(),
+                FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            let sampler = LinuxProcessSampler {
+                proc_root: path.clone(),
+                ticks_per_second: 100,
+                page_size: 4096,
+                previous: HashMap::new(),
+            };
+            (Self(path), sampler)
+        }
+
+        /// Write the exact kernel-field positions used by sampler fixtures, including tricky comm.
+        fn process(&self, pid: u32, start: u64, ticks: u64) {
+            let directory = self.0.join(pid.to_string());
+            fs::create_dir_all(&directory).unwrap();
+            let mut fields = vec!["0".to_owned(); 22];
+            fields[0] = "S".into();
+            fields[1] = "1".into();
+            fields[11] = ticks.to_string();
+            fields[12] = "10".into();
+            fields[16] = "-5".into();
+            fields[19] = start.to_string();
+            fields[21] = "7".into();
+            fs::write(
+                directory.join("stat"),
+                format!("{pid} (game (worker)) {}\n", fields.join(" ")),
+            )
+            .unwrap();
+            fs::write(
+                directory.join("status"),
+                format!("Name:\tgame\nPid:\t{pid}\nUid:\t1000\t1001\t1002\t1003\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        /// Remove only this test's unique fixture directory.
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Validate public metrics, ownership, detached records, and multicore CPU accounting.
+    #[test]
+    fn samples_cpu_deltas_and_detached_records() {
+        let (fixture, mut sampler) = Fixture::new();
+        fixture.process(42, 100, 20);
+        let now = Instant::now();
+        let first = sampler.sample_at(now).unwrap();
+        assert_eq!(
+            first[0].identity,
+            ProcessIdentity {
+                pid: 42,
+                start_time_ticks: 100
+            }
+        );
+        assert_eq!(first[0].parent_pid, 1);
+        assert_eq!(first[0].comm, "game (worker)");
+        assert_eq!(first[0].uids, [1000, 1001, 1002, 1003]);
+        assert_eq!(first[0].nice, -5);
+        assert_eq!(first[0].mem_rss, 7 * 4096);
+        assert_eq!(first[0].cpu_percent, 0.0);
+        fixture.process(42, 100, 320);
+        let second = sampler.sample_at(now + Duration::from_secs(2)).unwrap();
+        assert_eq!(second[0].cpu_percent, 150.0);
+        assert_eq!(first[0].cpu_percent, 0.0);
+        let serialized = serde_json::to_value(&second[0]).unwrap();
+        assert_eq!(serialized["pid"], 42);
+        assert!(serialized.get("cmdline").is_none());
+    }
+
+    /// PID reuse, missed generations, counter rollback, and zero elapsed time reset CPU safely.
+    #[test]
+    fn identity_and_missing_records_reset_baselines() {
+        let (fixture, mut sampler) = Fixture::new();
+        let now = Instant::now();
+        fixture.process(42, 100, 20);
+        sampler.sample_at(now).unwrap();
+        fixture.process(42, 101, 900);
+        assert_eq!(
+            sampler.sample_at(now + Duration::from_secs(1)).unwrap()[0].cpu_percent,
+            0.0
+        );
+        fixture.process(42, 101, 10);
+        assert_eq!(
+            sampler.sample_at(now + Duration::from_secs(2)).unwrap()[0].cpu_percent,
+            0.0
+        );
+        fixture.process(42, 101, 20);
+        assert_eq!(
+            sampler.sample_at(now + Duration::from_secs(2)).unwrap()[0].cpu_percent,
+            0.0
+        );
+        fs::remove_file(fixture.0.join("42/status")).unwrap();
+        assert!(sampler
+            .sample_at(now + Duration::from_secs(3))
+            .unwrap()
+            .is_empty());
+        fixture.process(42, 101, 500);
+        assert_eq!(
+            sampler.sample_at(now + Duration::from_secs(4)).unwrap()[0].cpu_percent,
+            0.0
+        );
+    }
+
+    /// Invalid per-PID data is skipped; failed global enumeration is distinct from an empty tree.
+    #[test]
+    fn distinguishes_global_failure_and_skips_bad_entries() {
+        let (fixture, mut sampler) = Fixture::new();
+        let now = Instant::now();
+        assert!(sampler.sample_at(now).unwrap().is_empty());
+        fixture.process(42, 100, 20);
+        fixture.process(43, 100, 20);
+        fs::write(fixture.0.join("43/status"), "Pid:\t43\nUid:\t1 2 3\n").unwrap();
+        fs::create_dir(fixture.0.join("self")).unwrap();
+        assert_eq!(sampler.sample_at(now).unwrap().len(), 1);
+        sampler.proc_root = fixture.0.join("missing");
+        assert!(sampler.sample_at(now + Duration::from_secs(1)).is_err());
+        sampler.proc_root = fixture.0.clone();
+        fixture.process(42, 100, 220);
+        assert_eq!(
+            sampler.sample_at(now + Duration::from_secs(2)).unwrap()[0].cpu_percent,
+            100.0
+        );
+    }
+
+    /// Malformed identity, unsigned counters, memory, and ownership cannot become public samples.
+    #[test]
+    fn rejects_malformed_kernel_records() {
+        let (fixture, mut sampler) = Fixture::new();
+        fixture.process(42, 100, 20);
+        let directory = fixture.0.join("42");
+        let stat = fs::read_to_string(directory.join("stat")).unwrap();
+        assert!(parse_stat(stat.as_bytes(), 43).is_none());
+        assert!(parse_stat(b"42 (truncated) S 1", 42).is_none());
+        assert!(parse_status(b"Pid: 43\nUid: 1 2 3 4\n", 42).is_none());
+        assert!(parse_status(b"Pid: 42\nUid: 1 2 3 4 5\n", 42).is_none());
+        fs::write(
+            directory.join("stat"),
+            stat.trim_end().strip_suffix('7').unwrap().to_owned() + "-1\n",
+        )
+        .unwrap();
+        assert!(sampler.sample().unwrap().is_empty());
+        fixture.process(42, 100, 20);
+        fs::write(
+            directory.join("status"),
+            vec![b'x'; MAX_PROC_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(sampler.sample().unwrap().is_empty());
+    }
+}
