@@ -1,15 +1,15 @@
 //! Provides a read-only Linux `/proc` sampler for PLL-STATUS-001 process snapshots.
 //!
 //! The API returns owned process identities, ownership IDs, command names, CPU percentages, nice
-//! values, and resident memory. Launch arguments and environment values are outside this data.
+//! values, and resident memory. Session recovery can read one bounded inherited game marker after
+//! rechecking process identity and ownership; other environment entries stay outside the API data.
 //!
 //! # Boundaries
 //!
 //! The sampler reads `/proc` and host accounting units, keeps CPU baselines between calls, and
-//! limits its effects to reads and in-memory state. Its caller chooses the sampling cadence; daemon
-//! integration remains pending.
+//! limits its effects to reads and in-memory state. The daemon controls the sampling cadence.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -17,9 +17,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MAX_PROC_FILE_BYTES: u64 = 65_536;
+const MAX_ENVIRONMENT_BYTES: u64 = 1024 * 1024;
+const GAME_MARKER: &[u8] = b"PROCESS_LASSO_GAME_SESSION=";
 
 /// PID and kernel start ticks distinguish a process lifetime within one boot (PLL-STATUS-001).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
     pub start_time_ticks: u64,
@@ -33,6 +35,9 @@ pub struct ProcessSample {
     pub parent_pid: u32,
     pub comm: String,
     pub uids: [u32; 4],
+    /// Internal process state used to exclude zombies from session membership; omitted on the wire.
+    #[serde(skip)]
+    pub is_zombie: bool,
     pub nice: i32,
     /// Resident bytes from stat RSS pages and the host page size.
     pub mem_rss: u64,
@@ -56,6 +61,7 @@ struct ProcessStat {
     cpu_ticks: u64,
     nice: i32,
     rss_pages: u64,
+    is_zombie: bool,
 }
 
 impl LinuxProcessSampler {
@@ -78,6 +84,46 @@ impl LinuxProcessSampler {
     /// Enumerate `/proc` once and return owned records; enumeration failure retains prior baselines.
     pub fn sample(&mut self) -> io::Result<Vec<ProcessSample>> {
         self.sample_at(Instant::now())
+    }
+
+    /// Read a live PID identity only when all four Linux UIDs match the requested owner.
+    pub fn owned_live_identity(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
+        let (stat, uids) = read_process(&self.proc_root.join(pid.to_string()), pid)?;
+        (uids == [uid; 4] && !stat.is_zombie).then_some(stat.identity)
+    }
+
+    /// Preserve a known lifetime when one scan omitted it and its exit cannot be confirmed.
+    pub fn may_still_be_live(&self, identity: ProcessIdentity, uid: u32) -> bool {
+        let path = self.proc_root.join(identity.pid.to_string());
+        match read_process(&path, identity.pid) {
+            Some((stat, uids)) => stat.identity == identity && uids == [uid; 4] && !stat.is_zombie,
+            None => {
+                !matches!(fs::metadata(path), Err(err) if err.kind() == io::ErrorKind::NotFound)
+            }
+        }
+    }
+
+    /// Read the bounded inherited game marker after checking owner and lifetime before and after.
+    ///
+    /// The result is only the marker value; unrelated environment entries are not returned.
+    pub fn game_marker(&self, sample: &ProcessSample) -> Option<String> {
+        let ProcessIdentity { pid, .. } = sample.identity;
+        let owner = sample.uids[0];
+        if sample.is_zombie || self.owned_live_identity(pid, owner) != Some(sample.identity) {
+            return None;
+        }
+        let environ = self.proc_root.join(pid.to_string()).join("environ");
+        let bytes = read_proc_bytes(&environ, MAX_ENVIRONMENT_BYTES).ok()?;
+        if self.owned_live_identity(pid, owner) != Some(sample.identity) {
+            return None;
+        }
+        let suffix = bytes
+            .split(|&byte| byte == 0)
+            .find_map(|entry| entry.strip_prefix(GAME_MARKER))?;
+        if suffix.is_empty() || suffix.len() > 128 {
+            return None;
+        }
+        std::str::from_utf8(suffix).ok().map(str::to_owned)
     }
 
     /// Use an injected monotonic instant for deterministic CPU-delta fixture checks.
@@ -124,6 +170,7 @@ impl LinuxProcessSampler {
                 parent_pid: stat.parent_pid,
                 comm: stat.comm,
                 uids,
+                is_zombie: stat.is_zombie,
                 nice: stat.nice,
                 mem_rss,
                 cpu_percent,
@@ -135,13 +182,15 @@ impl LinuxProcessSampler {
     }
 }
 
-/// Bound pseudo-file reads; oversized or unreadable per-process data is skipped by the caller.
+/// Bound `/proc` pseudo-file reads; oversized or unreadable per-process data is skipped by callers.
 fn read_proc_file(path: &Path) -> io::Result<Vec<u8>> {
+    read_proc_bytes(path, MAX_PROC_FILE_BYTES)
+}
+
+fn read_proc_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_PROC_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PROC_FILE_BYTES {
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "oversized proc record",
@@ -185,6 +234,7 @@ fn parse_stat(bytes: &[u8], pid: u32) -> Option<ProcessStat> {
         cpu_ticks,
         nice: fields.get(16)?.parse().ok()?,
         rss_pages: fields.get(21)?.parse().ok()?,
+        is_zombie: matches!(*fields.first()?, "Z" | "X" | "x"),
     })
 }
 
@@ -221,6 +271,30 @@ mod tests {
     use std::time::Duration;
 
     static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn game_probe_extracts_only_marker_and_distinguishes_unreadable_proc_record() {
+        let (fixture, mut sampler) = Fixture::new();
+        fixture.process(31, 120, 15);
+        let directory = fixture.0.join("31");
+        fs::write(
+            directory.join("status"),
+            b"Pid:\t31\nUid:\t1000\t1000\t1000\t1000\n",
+        )
+        .unwrap();
+        fs::write(
+            directory.join("environ"),
+            b"PRIVATE=account-data\0PROCESS_LASSO_GAME_SESSION=game-token\0",
+        )
+        .unwrap();
+        let sample = sampler.sample().unwrap().pop().unwrap();
+        assert_eq!(sampler.game_marker(&sample).as_deref(), Some("game-token"));
+        fs::remove_file(directory.join("status")).unwrap();
+        assert!(sampler.may_still_be_live(sample.identity, 1000));
+        assert!(sampler.game_marker(&sample).is_none());
+        fs::remove_dir_all(directory).unwrap();
+        assert!(!sampler.may_still_be_live(sample.identity, 1000));
+    }
 
     /// Own a unique fixture tree and remove it even when an assertion unwinds.
     struct Fixture(PathBuf);

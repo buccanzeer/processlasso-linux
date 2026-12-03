@@ -1,13 +1,14 @@
 # Shared settings and runtime
 
-PLL-STATUS-001 provides a Rust settings daemon with one process and hardware polling owner. The
-Python protocol client can read those samples. Desktop and launcher cutover is pending. Sampling
-continues while all clients are disconnected.
+PLL-STATUS-001 provides a Rust settings daemon with one process, hardware, and game-session polling
+owner. The Python protocol client can read shared samples and register launched games. Desktop and
+launcher cutover is pending. Sampling continues while all clients are disconnected.
 
 ## Settings protocol
 
 The daemon accepts newline-delimited JSON version 1 on a local Unix socket. Each request is one
-JSON object followed by `\n`, with `version: 1` and a `type` of `get`, `subscribe`, or `patch`.
+JSON object followed by `\n`, with `version: 1` and a `type` of `get`, `subscribe`, `patch`, or
+`register_game`.
 Requests are limited to 1 MiB excluding the newline. Responses are newline-delimited JSON and
 include a version and response type. Unsupported versions, malformed requests, oversized input,
 and unauthorized peers receive protocol errors.
@@ -56,10 +57,11 @@ Reconnecting starts with the daemon's current frame. A generation that exceeds t
 limit returns `runtime_too_large`.
 
 Each frame includes a random daemon `instance` identifier, a `generation` starting at 1 for that
-instance, the settings revision used for the polling attempt, `processes`, and `hardware`. The daemon
+instance, the settings revision used for the polling attempt, `processes`, `hardware`, and public
+`games`. The daemon
 creates the initial frame before accepting connections. It publishes another generation per monitor
 polling interval, including when a source is unavailable. A new daemon start uses a new instance ID.
-clients use the pair of instance and generation to distinguish restarts from skipped samples.
+Clients use the pair of instance and generation to distinguish restarts from skipped samples.
 
 The process sampler returns `processes: null` when global `/proc` enumeration fails and an empty
 array when enumeration succeeds but no process records are readable. It skips unreadable or invalid
@@ -89,9 +91,54 @@ records. `get_settings()`, `patch_settings()`, and `subscribe_settings()` provid
 settings operations. The client validates server UID (root by default), protocol versions, frame
 sizes, and payload types before exposing values.
 
+## Game registration and recovery
+
+`register_game` accepts a launcher-supplied name and returns `game_registered` with a random session
+ID and 256-bit marker token. The reply is private to the calling launcher. Keep the token within
+that account for its inherited `PROCESS_LASSO_GAME_SESSION` environment marker. The token and
+process membership list are not included in runtime frames. `DaemonClient.register_game(name)`
+returns a `GameRegistration` containing the ID and token. Public `games` entries expose only `id`,
+`owner_uid`, `root_pid`, and `name`. Repeated registration of the same process lifetime returns
+its existing ID and token.
+
+The daemon binds each request to the UID and PID reported by `SO_PEERCRED`. Registration also needs
+`SO_PEERPIDFD`, available on Linux 6.5 and newer, to hold the original connection peer while the
+single runtime owner verifies its live process identity. Registration requires this descriptor and
+returns an error when it is unavailable. The runtime admits up to 16 pending registration commands.
+Each request has a two-second deadline. [Linux networking maintainer overview](https://people.kernel.org/kuba/netdev-in-2023)
+
+The socket handler validates framing and credentials, while the polling owner performs process
+checks and persists the registry change before delivering the private reply.
+
+Session state is stored beside the configured settings path with the `.sessions` suffix. Its
+versioned ledger is private and boot-scoped. A restart on the same kernel boot loads recorded root
+and member identities, removes owners no longer enrolled, then reconciles from a process scan before
+publishing the initial runtime frame. A different boot ID starts with empty session membership.
+Failure of the global process scan preserves saved membership for a later scan. The daemon checks
+known PIDs omitted by a scan before removing them. When an exit remains unconfirmed, the daemon
+retains the session and reports `games_verified: false`. A failed registry save also makes game
+status unverified. If a file replacement succeeds and directory synchronization fails, the daemon
+freezes registry mutations and reloads the available recovery data at restart.
+
+Process identity uses PID plus kernel start-time ticks. All four real, effective, saved, and
+filesystem UIDs must match the session owner. A zombie contributes no active membership, though a
+known zombie parent can link a surviving child. An exact root identity or a live same-owner process
+carrying the marker can seed recovery. The traversal checks parent IDs and start times. Previously
+established members can remain tracked through reparenting. The marker probe reads only the inherited marker from
+`/proc/PID/environ`, with a bounded read and lifetime/UID checks before and after access. Marker data
+and unrelated environment entries remain private.
+
+## Scheduler reconciliation core
+
+`scheduler.rs` defines typed `cache` and `frequency` preferences, a reconciliation core, and a
+`SchedulerBackend` interface. The core saves boot-local restoration intent before applying a target,
+keeps Game Mode active while any eligible game is active, and retains intent for retry after backend
+failures. Its fixture tests use an in-memory backend. The daemon runtime has no concrete hardware
+backend wired to this core yet, so these tests do not perform scheduler writes on the host.
+
 Steam, Proton, MFG preparation, launch commands, and desktop focus run in the account that launches
-the game. The daemon reads shared runtime data and stores shared settings. Policy enforcement and
-production activation are pending.
+the game. The daemon reads shared runtime data and stores shared settings. The scheduler core has no
+production hardware backend wired; policy enforcement and production activation are pending.
 
 ## Developer checks
 
@@ -101,9 +148,10 @@ Build with `cargo build --locked --manifest-path daemon/Cargo.toml`. Run the Rus
 
 The optional multi-account smoke test uses a disposable user namespace with subordinate UID and
 GID mappings. Three distinct kernel-authenticated UIDs save revisions, receive live updates, and
-observe an identical process and hardware generation. A fourth UID is denied. Restart checks retain
-the committed settings revision and expose a new runtime instance identifier. Run as a regular user
-from the repository root.
+observe an identical process and hardware generation. A fourth UID is denied. Two overlapping games
+owned by different accounts survive a daemon restart while their processes stay live. Each exit is
+then published. Restart retains the committed revision and exposes a new runtime instance identifier.
+Run as a regular user from the repository root.
 
 ```sh
 PYTHONPATH=. unshare --map-root-user --map-subids python tests/daemon_multi_uid_smoke.py \

@@ -2,7 +2,7 @@
 //!
 //! These tests launch an explicitly UID-enrolled daemon with temporary state and exercise
 //! settings snapshots, shared subscription admission, revision conflicts, runtime generations,
-//! client-independent polling, and request validation.
+//! client-independent polling, live game registration, and public/private session projection.
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -265,4 +265,52 @@ fn runtime_cadence_changes_only_from_committed_settings() {
     let updated = receive(&mut subscriber);
     assert_eq!(updated["settings_revision"], 2);
     assert!(updated["generation"].as_u64().unwrap() > latest["generation"].as_u64().unwrap());
+}
+
+#[test]
+/// Verify registration authenticates the live launcher and keeps its token out of shared frames.
+fn game_registration_uses_the_live_peer_and_publishes_only_public_fields() {
+    let daemon = Daemon::start();
+    let mut launcher = daemon.client();
+    assert_eq!(
+        request(
+            &mut launcher,
+            json!({"version":1,"type":"register_game","name":"Game","pid":1})
+        )["code"],
+        "invalid_request"
+    );
+    let registration = request(
+        &mut launcher,
+        json!({"version":1,"type":"register_game","name":"Game"}),
+    );
+    assert_eq!(registration["type"], "game_registered");
+    let token = registration["token"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    assert_eq!(
+        request(
+            &mut launcher,
+            json!({"version":1,"type":"register_game","name":"Game"})
+        ),
+        registration,
+    );
+    drop(launcher);
+
+    let mut observer = daemon.client();
+    let mut frame = request(
+        &mut observer,
+        json!({"version":1,"type":"subscribe_runtime"}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while frame["games"].as_array().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "registered game did not appear");
+        frame = receive(&mut observer);
+    }
+    assert_eq!(
+        frame["games"][0],
+        json!({
+            "id": registration["id"], "owner_uid": unsafe { libc::getuid() },
+            "root_pid": std::process::id(), "name": "Game"
+        })
+    );
+    assert!(!frame.to_string().contains(token));
 }

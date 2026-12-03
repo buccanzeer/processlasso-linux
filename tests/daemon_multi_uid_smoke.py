@@ -23,7 +23,8 @@ def serve_client(uid, socket_path, channel, enrolled):
     client = DaemonClient(socket_path)
     try:
         if not enrolled:
-            for query in (client.get_settings, client.get_runtime):
+            for query in (client.get_settings, client.get_runtime,
+                          lambda: client.register_game("Unenrolled launch")):
                 try:
                     query()
                 except SettingsRejected as exc:
@@ -41,6 +42,9 @@ def serve_client(uid, socket_path, channel, enrolled):
                     channel.send(("update", next(updates)))
                 elif operation == "runtime":
                     channel.send(("runtime", client.get_runtime()))
+                elif operation[0] == "register":
+                    reply = client.register_game(operation[1])
+                    channel.send(("game", (reply.id, os.getuid(), os.getpid())))
                 else:
                     revision, changes = operation
                     channel.send(("committed", client.patch_settings(revision, changes)))
@@ -82,14 +86,16 @@ def run_daemon(command, socket_path):
                 server.wait(timeout=2)
 
 
-def verify_shared_generation(clients, revision):
+def verify_shared_generation(clients, revision, games=()):
     deadline = time.monotonic() + 4
     while time.monotonic() < deadline:
         for client in clients:
             client.send("runtime")
         first, *others = [receive(client, "runtime") for client in clients]
+        active = {(game.id, game.owner_uid, game.root_pid) for game in first.games}
         if (first.settings_revision == revision and first.processes
                 and first.hardware is not None and first.hardware.ram is not None
+                and first.games_verified and active == set(games)
                 and all(snapshot == first for snapshot in others)):
             return first
         time.sleep(0.05)
@@ -133,7 +139,7 @@ def namespace_test_uids():
 def check_shared_runtime(binary):
     client_uids, unenrolled_uid = namespace_test_uids()
     context = multiprocessing.get_context("fork")
-    with tempfile.TemporaryDirectory(prefix="pll-uids-") as temp:
+    with tempfile.TemporaryDirectory(prefix="pll-uids-") as temp, ExitStack() as clients_stack:
         temp_path = Path(temp)
         temp_path.chmod(0o750)
         socket_path = temp_path / "daemon.sock"
@@ -141,7 +147,7 @@ def check_shared_runtime(binary):
         for uid in client_uids:
             command.extend(("--allow-uid", str(uid)))
         with run_daemon(command, socket_path), ExitStack() as stack:
-            clients = [start_client(context, uid, socket_path, stack) for uid in client_uids]
+            clients = [start_client(context, uid, socket_path, clients_stack) for uid in client_uids]
             initial = [receive(client, "snapshot") for client in clients]
             if any(snapshot.revision != 0 for snapshot in initial):
                 raise AssertionError("expected every client to start at revision zero")
@@ -152,13 +158,14 @@ def check_shared_runtime(binary):
                     client.send("next")
                     if receive(client, "update") != saved:
                         raise AssertionError("client did not receive the committed revision")
-            previous = verify_shared_generation(clients, saved.revision)
+            for index, client in enumerate(clients[:2]):
+                client.send(("register", f"Example game {index + 1}"))
+            games = [receive(client, "game") for client in clients[:2]]
+            previous = verify_shared_generation(clients, saved.revision, games)
             foreign = start_client(context, unenrolled_uid, socket_path, stack, enrolled=False)
-            for _ in range(2):
+            for _ in range(3):
                 if receive(foreign, "rejected") != "unauthorized":
                     raise AssertionError("unenrolled account was not rejected")
-            for client in clients:
-                client.send("stop")
 
         # The development daemon leaves its socket in this private test directory.
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
@@ -173,12 +180,17 @@ def check_shared_runtime(binary):
             returning = start_client(context, client_uids[0], socket_path, stack)
             if receive(returning, "snapshot") != saved:
                 raise AssertionError("restarted daemon lost a committed revision")
-            restarted = verify_shared_generation([returning], saved.revision)
+            restarted = verify_shared_generation([returning], saved.revision, games)
             if restarted.instance == previous.instance:
                 raise AssertionError("runtime instance identifier survived daemon restart")
+            clients[0].send("stop")
+            verify_shared_generation([returning], saved.revision, games[1:])
+            clients[1].send("stop")
+            verify_shared_generation([returning], saved.revision)
+            clients[2].send("stop")
             returning.send("stop")
     print("Three authenticated UIDs shared settings and a runtime generation. Fourth UID denied. "
-          "Restart retained settings and supplied a new runtime identity.")
+          "Restart retained settings and two live games, and each game exit was published.")
 
 
 if __name__ == "__main__":

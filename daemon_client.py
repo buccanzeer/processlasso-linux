@@ -126,6 +126,33 @@ class DaemonHardware:
 
 
 @dataclass(frozen=True)
+class DaemonGame:
+    """Public fields of one daemon-owned game session."""
+
+    id: str
+    owner_uid: int
+    root_pid: int
+    name: str
+
+    @classmethod
+    def from_wire(cls, row):
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                or not isinstance(row.get("name"), str) or type(row.get("owner_uid")) is not int
+                or not 0 <= row["owner_uid"] < 2**32 or type(row.get("root_pid")) is not int
+                or not 0 < row["root_pid"] < 2**32):
+            raise DaemonProtocolError("Invalid daemon game session")
+        return cls(row["id"], row["owner_uid"], row["root_pid"], row["name"])
+
+
+@dataclass(frozen=True)
+class GameRegistration:
+    """A private reply for the launcher and its descendants."""
+
+    id: str
+    token: str
+
+
+@dataclass(frozen=True)
 class RuntimeSnapshot:
     """One polling attempt, with None for a process sample that was unavailable."""
 
@@ -134,6 +161,8 @@ class RuntimeSnapshot:
     settings_revision: int
     processes: tuple[DaemonProcess, ...] | None
     hardware: DaemonHardware | None = None
+    games: tuple[DaemonGame, ...] = ()
+    games_verified: bool = False
 
 
 class DaemonProtocolError(Exception):
@@ -225,8 +254,13 @@ class DaemonClient:
             raise DaemonProtocolError("Invalid daemon runtime snapshot")
         records = None if processes is None else tuple(DaemonProcess.from_wire(row) for row in processes)
         hardware = message.get("hardware")
+        games = message.get("games", [])
+        games_verified = message.get("games_verified", False)
+        if not isinstance(games, list) or type(games_verified) is not bool:
+            raise DaemonProtocolError("Invalid daemon game list")
         return RuntimeSnapshot(instance, generation, revision, records,
-                               None if hardware is None else DaemonHardware.from_wire(hardware))
+                               None if hardware is None else DaemonHardware.from_wire(hardware),
+                               tuple(DaemonGame.from_wire(game) for game in games), games_verified)
 
     @staticmethod
     def _interrupt(connection):
@@ -277,6 +311,16 @@ class DaemonClient:
         """Read the most recent polling attempt from the single runtime owner."""
         with self._connect("get_runtime") as (_, reader):
             return self._receive_runtime(reader)
+
+    def register_game(self, name):
+        """Register the calling process and return its private descendant marker."""
+        with self._connect("register_game", name=name) as (_, reader):
+            message = self._receive(reader, ("game_registered",))
+        game_id, token = message.get("id"), message.get("token")
+        if (not isinstance(game_id, str) or not game_id or not isinstance(token, str)
+                or not token or len(token) > 128 or "\0" in token):
+            raise DaemonProtocolError("Invalid daemon game registration")
+        return GameRegistration(game_id, token)
 
     @contextmanager
     def subscribe_runtime(self):

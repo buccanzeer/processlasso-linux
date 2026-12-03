@@ -6,8 +6,9 @@
 //!
 //! # Boundaries
 //!
-//! The service accepts explicitly enrolled UIDs and owns the settings state and socket protocol.
-//! Launch commands run in the invoking account; runtime polling reads process and device metrics.
+//! The service accepts explicitly enrolled UIDs, persists settings and game membership, and owns
+//! the socket protocol plus its bounded registration ingress. Launch commands run in the invoking
+//! account; runtime polling publishes process, game, and device status.
 //! Development startup binds the requested socket path as-is; an operator verifies and removes a
 //! stale development socket before restarting.
 mod runtime;
@@ -20,7 +21,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             fs::{OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -109,8 +110,14 @@ impl Options {
     }
 }
 
-/// Read Linux peer credentials; failure denies access without a fallback.
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+#[derive(Clone, Copy)]
+struct Peer {
+    uid: u32,
+    pid: u32,
+}
+
+/// Read the kernel-authenticated peer UID and PID for this Unix connection.
+fn peer_credentials(stream: &UnixStream) -> io::Result<Peer> {
     let mut creds: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let result = unsafe {
@@ -125,13 +132,46 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    if len as usize != std::mem::size_of::<libc::ucred>() {
+    if len as usize != std::mem::size_of::<libc::ucred>() || creds.pid <= 0 {
         return Err(io::Error::other("invalid peer credentials"));
     }
-    Ok(creds.uid)
+    Ok(Peer {
+        uid: creds.uid,
+        pid: creds.pid as u32,
+    })
 }
 
-/// Strict request envelope; sections themselves retain typed extension fields.
+/// Obtain a kernel-pinned pidfd with `SO_PEERPIDFD` (Linux 6.5+) for game registration.
+///
+/// The runtime checks the live connection peer around its `/proc` identity reads, so PID reuse
+/// cannot transfer a registration to a different process. The operation requires kernel support.
+fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
+    let mut fd: libc::c_int = -1;
+    let mut len = std::mem::size_of_val(&fd) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&mut fd as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if fd < 0 {
+        return Err(io::Error::other("invalid peer pidfd"));
+    }
+    // A successful SO_PEERPIDFD call transfers a new descriptor to this process.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if len as usize != std::mem::size_of::<libc::c_int>() {
+        return Err(io::Error::other("invalid peer pidfd reply"));
+    }
+    Ok(fd)
+}
+
+/// Strict version-1 request envelope; unknown fields and request types are rejected.
 #[derive(Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 enum Request {
@@ -143,6 +183,8 @@ enum Request {
     GetRuntime { version: u32 },
     #[serde(rename = "subscribe_runtime")]
     SubscribeRuntime { version: u32 },
+    #[serde(rename = "register_game")]
+    RegisterGame { version: u32, name: String },
     #[serde(rename = "patch")]
     Patch {
         version: u32,
@@ -151,9 +193,12 @@ enum Request {
     },
 }
 
-/// Serve bounded newline-delimited version-1 JSON and current settings or runtime snapshots.
+/// Serve bounded version-1 requests for settings, runtime snapshots, and private game registration.
+///
+/// A successful `register_game` reply returns its session ID and marker token only to that caller.
 fn connection(
     mut stream: UnixStream,
+    peer: Peer,
     store: Arc<Mutex<Store>>,
     runtime: Arc<runtime::Runtime>,
     budget: Arc<AtomicUsize>,
@@ -186,10 +231,22 @@ fn connection(
             | Request::Subscribe { version }
             | Request::Patch { version, .. }
             | Request::GetRuntime { version }
-            | Request::SubscribeRuntime { version } => *version,
+            | Request::SubscribeRuntime { version }
+            | Request::RegisterGame { version, .. } => *version,
         };
         if version != 1 {
             stream.write_all(&error("unsupported_version", "protocol version must be 1"))?;
+            continue;
+        }
+        if let Request::RegisterGame { name, .. } = request {
+            let response = match peer_pidfd(&stream) {
+                Ok(fd) => runtime.register_game(peer.uid, peer.pid, fd, name),
+                Err(_) => error(
+                    "game_peer_unavailable",
+                    "could not obtain a live game registration peer",
+                ),
+            };
+            stream.write_all(&response)?;
             continue;
         }
         if matches!(
@@ -262,7 +319,9 @@ fn connection(
                 drop(alive);
                 return Ok(());
             }
-            Request::GetRuntime { .. } | Request::SubscribeRuntime { .. } => unreachable!(),
+            Request::GetRuntime { .. }
+            | Request::SubscribeRuntime { .. }
+            | Request::RegisterGame { .. } => unreachable!(),
         }
     }
 }
@@ -281,12 +340,19 @@ fn lock_state(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Start the single PLL-STATUS-001 polling owner, then bind the socket for enrolled peer UIDs.
+/// Start the polling/session owner with boot-scoped state, then bind for enrolled peer UIDs.
 fn run(options: Options) -> Result<(), String> {
     let _lock = lock_state(&options.state).map_err(|e| e.to_string())?;
+    let mut registry_path = options.state.as_os_str().to_owned();
+    registry_path.push(".sessions");
     let store = Store::open(options.state)?;
-    let runtime = runtime::Runtime::start(store.saved.revision, runtime::interval(&store))
-        .map_err(|e| e.to_string())?;
+    let runtime = runtime::Runtime::start(
+        store.saved.revision,
+        runtime::interval(&store),
+        registry_path.into(),
+        &options.allowed,
+    )
+    .map_err(|e| e.to_string())?;
     let store = Arc::new(Mutex::new(store));
     let budget = Arc::new(AtomicUsize::new(0));
     let listener = UnixListener::bind(&options.socket).map_err(|e| e.to_string())?;
@@ -295,10 +361,16 @@ fn run(options: Options) -> Result<(), String> {
     let active = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         let mut stream = incoming.map_err(|e| e.to_string())?;
-        if !peer_uid(&stream).is_ok_and(|uid| options.allowed.contains(&uid)) {
+        let Ok(peer) = peer_credentials(&stream).and_then(|peer| {
+            if options.allowed.contains(&peer.uid) {
+                Ok(peer)
+            } else {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+        }) else {
             let _ = stream.write_all(&error("unauthorized", "peer UID is not enrolled"));
             continue;
-        }
+        };
         if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
             let _ = stream.write_all(&error("busy", "connection limit reached"));
             continue;
@@ -311,7 +383,7 @@ fn run(options: Options) -> Result<(), String> {
             budget.clone(),
         );
         thread::spawn(move || {
-            let _ = connection(stream, store, runtime, budget);
+            let _ = connection(stream, peer, store, runtime, budget);
             active.fetch_sub(1, Ordering::SeqCst);
         });
     }

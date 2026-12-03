@@ -6,9 +6,9 @@
 //!
 //! # Boundaries
 //!
-//! This module owns sampler lifetimes, cadence, and one latest complete frame. Client connections
-//! read replaceable publications, so subscriber lifetimes do not control sampling or retain a
-//! queue of intermediate generations.
+//! This module owns sampler and session-registry lifetimes, cadence, bounded game-registration
+//! commands, and one latest complete frame. Client connections read replaceable publications, so
+//! subscriber lifetimes do not control sampling or retain intermediate generations.
 use crate::{
     settings::{error, Store},
     MAX_JSON,
@@ -16,21 +16,28 @@ use crate::{
 use processlasso_daemon::{
     hardware::{HardwareSample, LinuxHardwareSampler},
     process_sampler::{LinuxProcessSampler, ProcessSample},
+    sessions::{PublicSession, SessionRegistry, MAX_SESSION_NAME_BYTES},
 };
 use serde::Serialize;
 use std::{
-    fs::File,
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, File},
     io::{self, Read, Write},
-    sync::{Arc, Condvar, Mutex},
+    os::fd::{AsRawFd, OwnedFd},
+    path::PathBuf,
+    sync::{mpsc, Arc, Condvar, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const MAX_PENDING_REGISTRATIONS: usize = 16;
+const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Latest immutable publication and effective cadence for the single sampler owner.
 pub(crate) struct Runtime {
     latest: Mutex<(u64, Arc<Vec<u8>>)>,
     published: Condvar,
-    settings: Mutex<PollingSettings>,
+    inputs: Mutex<RuntimeInputs>,
     changed: Condvar,
 }
 
@@ -38,6 +45,99 @@ pub(crate) struct Runtime {
 struct PollingSettings {
     revision: u64,
     interval: Duration,
+}
+
+struct RuntimeInputs {
+    settings: PollingSettings,
+    registrations: VecDeque<RegisterGame>,
+}
+
+struct RegisterGame {
+    uid: u32,
+    pid: u32,
+    peer_fd: OwnedFd,
+    name: String,
+    deadline: Instant,
+    reply: mpsc::SyncSender<Arc<Vec<u8>>>,
+}
+
+impl RegisterGame {
+    /// Resolve the kernel-authenticated, still-live connection peer and persist its session registration.
+    ///
+    /// The pidfd, UID, and PID identify the original peer; the process sampler confirms all four UIDs
+    /// and the same non-zombie PID lifetime before the registry stores its private token.
+    fn register(
+        &self,
+        sampler: &LinuxProcessSampler,
+        sessions: &mut SessionRegistry,
+    ) -> Arc<Vec<u8>> {
+        let mut event = libc::pollfd {
+            fd: self.peer_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if Instant::now() >= self.deadline || unsafe { libc::poll(&mut event, 1, 0) } != 0 {
+            return error(
+                "game_peer_unavailable",
+                "game registration peer is no longer available",
+            );
+        }
+        let Some(root) = sampler.owned_live_identity(self.pid, self.uid) else {
+            return error(
+                "game_peer_unavailable",
+                "could not verify the game registration peer",
+            );
+        };
+        if unsafe { libc::poll(&mut event, 1, 0) } != 0 {
+            return error(
+                "game_peer_unavailable",
+                "could not verify the game registration peer",
+            );
+        }
+        match sessions.register(self.uid, root, self.name.clone()) {
+            Ok(registration) => {
+                let mut frame = serde_json::to_vec(&serde_json::json!({
+                    "version":1,"type":"game_registered","id":registration.id,"token":registration.token
+                })).expect("registration response is serializable");
+                frame.push(b'\n');
+                Arc::new(frame)
+            }
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                error("invalid_game", "invalid game registration")
+            }
+            Err(_) => error(
+                "game_registration_failed",
+                "could not save game registration",
+            ),
+        }
+    }
+}
+
+/// Reconcile registry membership from the latest complete process scan and private marker reads.
+///
+/// An unavailable scan preserves the registry state; marker results are memoized per process
+/// identity for this scan and never enter the public runtime frame.
+fn reconcile_sessions(
+    sessions: &mut SessionRegistry,
+    sampler: &LinuxProcessSampler,
+    processes: Option<&[ProcessSample]>,
+) -> bool {
+    let mut markers = HashMap::new();
+    let result = sessions.reconcile_with_probes(
+        processes,
+        |row, token| {
+            markers
+                .entry(row.identity)
+                .or_insert_with(|| sampler.game_marker(row))
+                .as_deref()
+                == Some(token)
+        },
+        |identity, uid| sampler.may_still_be_live(identity, uid),
+    );
+    result.unwrap_or_else(|err| {
+        eprintln!("processlasso-daemon: game session reconciliation failed: {err}");
+        false
+    })
 }
 
 /// Serialize directly into a bounded buffer, rejecting complete oversized snapshots.
@@ -68,6 +168,8 @@ struct Frame<'a> {
     settings_revision: u64,
     processes: Option<&'a [ProcessSample]>,
     hardware: &'a HardwareSample,
+    games: &'a [PublicSession],
+    games_verified: bool,
 }
 
 /// Encode one complete generation or a bounded explicit error (PLL-STATUS-001).
@@ -77,6 +179,8 @@ fn encode(
     revision: u64,
     processes: Option<&[ProcessSample]>,
     hardware: &HardwareSample,
+    games: &[PublicSession],
+    games_verified: bool,
 ) -> Arc<Vec<u8>> {
     let mut output = Bounded(Vec::new());
     let frame = Frame {
@@ -87,6 +191,8 @@ fn encode(
         settings_revision: revision,
         processes,
         hardware,
+        games,
+        games_verified,
     };
     if serde_json::to_writer(&mut output, &frame).is_err() {
         return error(
@@ -132,13 +238,22 @@ impl Runtime {
     ///
     /// A random instance identifier distinguishes daemon restarts. The background owner publishes
     /// later generations at the effective monitor cadence and continues independently of clients.
-    pub(crate) fn start(revision: u64, interval: Duration) -> io::Result<Arc<Self>> {
+    pub(crate) fn start(
+        revision: u64,
+        interval: Duration,
+        session_path: PathBuf,
+        allowed: &HashSet<u32>,
+    ) -> io::Result<Arc<Self>> {
         let mut random = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let instance: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let mut sampler = LinuxProcessSampler::system()?;
         let mut hardware = LinuxHardwareSampler::system();
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        let mut sessions = SessionRegistry::open(session_path, boot_id.trim().to_owned())?;
+        sessions.retain_enrolled(allowed)?;
         let samples = sampler.sample().ok();
+        let games_verified = reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
         let runtime = Arc::new(Self {
             latest: Mutex::new((
                 1,
@@ -148,10 +263,15 @@ impl Runtime {
                     revision,
                     samples.as_deref(),
                     &hardware.sample(),
+                    &sessions.public(),
+                    games_verified,
                 ),
             )),
             published: Condvar::new(),
-            settings: Mutex::new(PollingSettings { revision, interval }),
+            inputs: Mutex::new(RuntimeInputs {
+                settings: PollingSettings { revision, interval },
+                registrations: VecDeque::new(),
+            }),
             changed: Condvar::new(),
         });
         let worker = runtime.clone();
@@ -160,19 +280,34 @@ impl Runtime {
             .spawn(move || {
                 let mut generation = 1u64;
                 let mut last_interval = interval;
+                let mut next_poll = Instant::now() + last_interval;
                 loop {
-                    let settings = {
-                        let current = worker.settings.lock().unwrap();
-                        let (current, _) = worker
+                    let (settings, pending) = {
+                        let current = worker.inputs.lock().unwrap();
+                        let (mut current, _) = worker
                             .changed
-                            .wait_timeout_while(current, last_interval, |current| {
-                                current.interval == last_interval
-                            })
+                            .wait_timeout_while(
+                                current,
+                                next_poll.saturating_duration_since(Instant::now()),
+                                |current| {
+                                    current.settings.interval == last_interval
+                                        && current.registrations.is_empty()
+                                },
+                            )
                             .unwrap();
-                        *current
+                        (current.settings, std::mem::take(&mut current.registrations))
                     };
+                    for registration in pending {
+                        let frame = registration.register(&sampler, &mut sessions);
+                        let _ = registration.reply.send(frame);
+                    }
+                    if settings.interval == last_interval && Instant::now() < next_poll {
+                        continue;
+                    }
                     last_interval = settings.interval;
                     let samples = sampler.sample().ok();
+                    let games_verified =
+                        reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
                     // Preserve generation ordering rather than wrap to an identifier clients have seen.
                     let Some(next) = generation.checked_add(1) else {
                         return;
@@ -184,9 +319,12 @@ impl Runtime {
                         settings.revision,
                         samples.as_deref(),
                         &hardware.sample(),
+                        &sessions.public(),
+                        games_verified,
                     );
                     *worker.latest.lock().unwrap() = (generation, frame);
                     worker.published.notify_all();
+                    next_poll = Instant::now() + last_interval;
                 }
             })?;
         Ok(runtime)
@@ -197,12 +335,53 @@ impl Runtime {
     /// The caller holds the store lock to preserve commit order. The polling thread uses this
     /// copy of the settings so a slow disk save cannot block sampling.
     pub(crate) fn update_settings(&self, revision: u64, interval: Duration) {
-        let mut settings = self.settings.lock().unwrap();
-        let interval_changed = settings.interval != interval;
-        *settings = PollingSettings { revision, interval };
+        let mut inputs = self.inputs.lock().unwrap();
+        let interval_changed = inputs.settings.interval != interval;
+        inputs.settings = PollingSettings { revision, interval };
         if interval_changed {
             self.changed.notify_one();
         }
+    }
+
+    /// Enqueue a bounded registration command for the single polling owner and await its reply.
+    ///
+    /// At most 16 commands wait in the queue, and each request has a two-second deadline. The
+    /// socket handler transfers the live-peer pidfd and does no process or persistence work.
+    pub(crate) fn register_game(
+        &self,
+        uid: u32,
+        pid: u32,
+        peer_fd: OwnedFd,
+        name: String,
+    ) -> Arc<Vec<u8>> {
+        if name.len() > MAX_SESSION_NAME_BYTES {
+            return error("invalid_game", "game name exceeds limit");
+        }
+        let deadline = Instant::now() + REGISTRATION_TIMEOUT;
+        let (reply, result) = mpsc::sync_channel(1);
+        {
+            let mut inputs = self.inputs.lock().unwrap();
+            if inputs.registrations.len() >= MAX_PENDING_REGISTRATIONS {
+                return error("busy", "game registration queue is full");
+            }
+            inputs.registrations.push_back(RegisterGame {
+                uid,
+                pid,
+                peer_fd,
+                name,
+                deadline,
+                reply,
+            });
+            self.changed.notify_one();
+        }
+        result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| {
+                error(
+                    "game_registration_timeout",
+                    "game registration result unavailable",
+                )
+            })
     }
 
     /// Return the current shared frame, waiting up to one second when `after` is still current.
@@ -260,10 +439,11 @@ mod tests {
             gpus: None,
         };
         let failed: serde_json::Value =
-            serde_json::from_slice(&encode("instance", 1, 0, None, &hardware)).unwrap();
+            serde_json::from_slice(&encode("instance", 1, 0, None, &hardware, &[], false)).unwrap();
         assert!(failed["processes"].is_null());
         assert!(failed["hardware"].is_object());
         assert!(failed["hardware"]["ram"].is_null());
+        assert_eq!(failed["games_verified"], false);
         let sample = ProcessSample {
             identity: ProcessIdentity {
                 pid: 1,
@@ -272,11 +452,12 @@ mod tests {
             parent_pid: 0,
             comm: "x".repeat(MAX_JSON),
             uids: [0; 4],
+            is_zombie: false,
             nice: 0,
             mem_rss: 0,
             cpu_percent: 0.0,
         };
-        let oversized = encode("instance", 2, 0, Some(&[sample]), &hardware);
+        let oversized = encode("instance", 2, 0, Some(&[sample]), &hardware, &[], true);
         assert!(oversized.len() <= MAX_JSON + 1);
         let failed: serde_json::Value = serde_json::from_slice(&oversized).unwrap();
         assert_eq!(failed["code"], "runtime_too_large");

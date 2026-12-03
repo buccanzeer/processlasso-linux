@@ -9,11 +9,13 @@ import unittest
 
 from daemon_client import (
     DaemonClient,
+    DaemonGame,
     DaemonGpu,
     DaemonHardware,
     DaemonProcess,
     DaemonRam,
     DaemonProtocolError,
+    GameRegistration,
     RuntimeSnapshot,
     SettingsConflict,
     SettingsRejected,
@@ -186,6 +188,20 @@ class DaemonClientTests(unittest.TestCase):
         expected = DaemonHardware((32.0, None, 0.0), DaemonRam(64, 256, 25.0),
                                   (DaemonGpu("pci:001", "GPU", None, None, 1024),))
         self.assertEqual(self.client.get_runtime().hardware, expected)
+
+    def test_game_registration_sends_only_the_name_and_parses_private_reply(self):
+        received = self.serve(response("game_registered", id="game-id", token="marker"))
+        self.assertEqual(self.client.register_game("Game"), GameRegistration("game-id", "marker"))
+        self.assertEqual(received.get(timeout=2), {"version": 1, "type": "register_game", "name": "Game"})
+
+    def test_runtime_decodes_only_public_game_fields(self):
+        self.serve(response("runtime", instance="daemon-instance", generation=2,
+                            settings_revision=2, processes=[], games_verified=True, games=[{
+                                "id": "game-id", "owner_uid": 1000, "root_pid": 457, "name": "Game",
+                            }]))
+        runtime = self.client.get_runtime()
+        self.assertEqual(runtime.games, (DaemonGame("game-id", 1000, 457, "Game"),))
+        self.assertTrue(runtime.games_verified)
 
 
 if __name__ == "__main__":
