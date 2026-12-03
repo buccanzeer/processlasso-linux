@@ -5,10 +5,11 @@ Run from the repository root as a regular user with subordinate UID mappings:
         tests/daemon_multi_uid_smoke.py PATH_TO_BUILT_DAEMON
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import multiprocessing
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,12 +23,13 @@ def serve_client(uid, socket_path, channel, enrolled):
     client = DaemonClient(socket_path)
     try:
         if not enrolled:
-            try:
-                client.get_settings()
-            except SettingsRejected as exc:
-                channel.send(("rejected", exc.code))
-            else:
-                channel.send(("error", "unenrolled account read settings"))
+            for query in (client.get_settings, client.get_runtime):
+                try:
+                    query()
+                except SettingsRejected as exc:
+                    channel.send(("rejected", exc.code))
+                else:
+                    channel.send(("error", "unenrolled account read daemon data"))
             return
         with client.subscribe_settings() as (updates, _):
             channel.send(("snapshot", next(updates)))
@@ -37,6 +39,8 @@ def serve_client(uid, socket_path, channel, enrolled):
                     break
                 if operation == "next":
                     channel.send(("update", next(updates)))
+                elif operation == "runtime":
+                    channel.send(("runtime", client.get_runtime()))
                 else:
                     revision, changes = operation
                     channel.send(("committed", client.patch_settings(revision, changes)))
@@ -61,6 +65,35 @@ def wait_for_socket(socket_path, server):
         if server.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError("daemon did not start")
         time.sleep(0.02)
+
+
+@contextmanager
+def run_daemon(command, socket_path):
+    with subprocess.Popen(command) as server:
+        try:
+            wait_for_socket(socket_path, server)
+            yield
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=2)
+
+
+def verify_shared_generation(clients, revision):
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        for client in clients:
+            client.send("runtime")
+        first, *others = [receive(client, "runtime") for client in clients]
+        if (first.settings_revision == revision and first.processes
+                and first.hardware is not None and first.hardware.ram is not None
+                and all(snapshot == first for snapshot in others)):
+            return first
+        time.sleep(0.05)
+    raise AssertionError("clients did not observe the same current runtime generation")
 
 
 def start_client(context, uid, socket_path, stack, *, enrolled=True):
@@ -97,7 +130,7 @@ def namespace_test_uids():
     return uids[:3], uids[3]
 
 
-def check_live_settings(binary):
+def check_shared_runtime(binary):
     client_uids, unenrolled_uid = namespace_test_uids()
     context = multiprocessing.get_context("fork")
     with tempfile.TemporaryDirectory(prefix="pll-uids-") as temp:
@@ -107,35 +140,46 @@ def check_live_settings(binary):
         command = [str(binary), "--socket", str(socket_path), "--state", str(temp_path / "settings.json")]
         for uid in client_uids:
             command.extend(("--allow-uid", str(uid)))
-        with subprocess.Popen(command) as server:
+        with run_daemon(command, socket_path), ExitStack() as stack:
+            clients = [start_client(context, uid, socket_path, stack) for uid in client_uids]
+            initial = [receive(client, "snapshot") for client in clients]
+            if any(snapshot.revision != 0 for snapshot in initial):
+                raise AssertionError("expected every client to start at revision zero")
+            for index, editor in enumerate(clients):
+                editor.send((index, {"monitor": {"interval_ms": 1000 + index}}))
+                saved = receive(editor, "committed")
+                for client in clients:
+                    client.send("next")
+                    if receive(client, "update") != saved:
+                        raise AssertionError("client did not receive the committed revision")
+            previous = verify_shared_generation(clients, saved.revision)
+            foreign = start_client(context, unenrolled_uid, socket_path, stack, enrolled=False)
+            for _ in range(2):
+                if receive(foreign, "rejected") != "unauthorized":
+                    raise AssertionError("unenrolled account was not rejected")
+            for client in clients:
+                client.send("stop")
+
+        # The development daemon leaves its socket in this private test directory.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
             try:
-                wait_for_socket(socket_path, server)
-                with ExitStack() as stack:
-                    clients = [start_client(context, uid, socket_path, stack) for uid in client_uids]
-                    initial = [receive(client, "snapshot") for client in clients]
-                    if any(snapshot.revision != 0 for snapshot in initial):
-                        raise AssertionError("expected every client to start at revision zero")
-                    for index, editor in enumerate(clients):
-                        editor.send((index, {"monitor": {"interval_ms": 1000 + index}}))
-                        saved = receive(editor, "committed")
-                        for client in clients:
-                            client.send("next")
-                            if receive(client, "update") != saved:
-                                raise AssertionError("client did not receive the committed revision")
-                    foreign = start_client(context, unenrolled_uid, socket_path, stack, enrolled=False)
-                    if receive(foreign, "rejected") != "unauthorized":
-                        raise AssertionError("unenrolled account was not rejected")
-                    for client in clients:
-                        client.send("stop")
-            finally:
-                server.terminate()
-                try:
-                    server.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait(timeout=2)
-    print("Settings propagated across three authenticated UIDs; fourth UID denied.")
+                probe.connect(str(socket_path))
+            except ConnectionRefusedError:
+                socket_path.unlink()
+            else:
+                raise AssertionError("a listener survived daemon shutdown")
+
+        with run_daemon(command, socket_path), ExitStack() as stack:
+            returning = start_client(context, client_uids[0], socket_path, stack)
+            if receive(returning, "snapshot") != saved:
+                raise AssertionError("restarted daemon lost a committed revision")
+            restarted = verify_shared_generation([returning], saved.revision)
+            if restarted.instance == previous.instance:
+                raise AssertionError("runtime instance identifier survived daemon restart")
+            returning.send("stop")
+    print("Three authenticated UIDs shared settings and a runtime generation. Fourth UID denied. "
+          "Restart retained settings and supplied a new runtime identity.")
 
 
 if __name__ == "__main__":
-    check_live_settings(Path(sys.argv[1]).resolve(strict=True))
+    check_shared_runtime(Path(sys.argv[1]).resolve(strict=True))

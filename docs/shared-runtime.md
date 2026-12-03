@@ -1,7 +1,8 @@
-# Shared runtime first slice
+# Shared settings and runtime
 
-The first implementation of PLL-STATUS-001 provides a Rust settings daemon and a Linux process
-sampler API. Integration of the sampler with the daemon loop is pending.
+PLL-STATUS-001 provides a Rust settings daemon with one process and hardware polling owner. The
+Python protocol client can read those samples. Desktop and launcher cutover is pending. Sampling
+continues while all clients are disconnected.
 
 ## Settings protocol
 
@@ -16,13 +17,14 @@ repeated `--allow-uid UID` options. Startup also requires `--socket PATH` and `-
 daemon sets the socket mode to `0660`. Production service installation and group enrollment are
 pending.
 
-`get` returns the current snapshot. `subscribe` first registers a bounded event queue and then
-returns a snapshot taken under the settings lock. Later successful patches are delivered in
-revision order while the subscriber remains connected. The daemon allows at most 24 subscribers,
-uses queues of 16 events, and limits open connections to 32. If a subscriber queue fills, that
-subscriber is disconnected to keep settings commits responsive. The client reconnects and requests
-a fresh snapshot to catch up. Subscription connections carry events, and a client sends a new
-request on another connection.
+`get` returns the current settings snapshot. `subscribe` first registers a bounded event queue and
+then returns a snapshot taken under the settings lock. Later successful patches are delivered in
+revision order while the subscriber remains connected. Settings and runtime subscriptions share a
+limit of 24. The daemon admits at most 32 active connections, leaving eight simultaneous
+connections for ordinary requests. Each settings queue holds 16 events. If it fills, that subscriber
+is disconnected to keep commits responsive. The client reconnects and requests a fresh snapshot to
+catch up. Subscription connections send events, and a client sends a new request on another
+connection.
 
 A `patch` supplies `base_revision` and a map of top-level `changes`. The daemon validates supplied
 sections and replaces each supplied top-level section. A matching revision is persisted before the
@@ -44,20 +46,52 @@ an operator must inspect and remove a verified stale socket before starting agai
 socket activation, installation paths, service hardening, and administrator enrollment remain
 undecided.
 
-## Execution and sampling boundaries
+## Runtime protocol and Python client
+
+The `get_runtime` request returns the current complete runtime frame immediately. The
+`subscribe_runtime` request returns the current frame and then later publications. Runtime and
+settings streams use the same 24-slot subscription budget. Runtime frames are latest-only: each
+client observes the most recently published complete generation and can skip intervening ones.
+Reconnecting starts with the daemon's current frame. A generation that exceeds the 1 MiB frame
+limit returns `runtime_too_large`.
+
+Each frame includes a random daemon `instance` identifier, a `generation` starting at 1 for that
+instance, the settings revision used for the polling attempt, `processes`, and `hardware`. The daemon
+creates the initial frame before accepting connections. It publishes another generation per monitor
+polling interval, including when a source is unavailable. A new daemon start uses a new instance ID.
+clients use the pair of instance and generation to distinguish restarts from skipped samples.
+
+The process sampler returns `processes: null` when global `/proc` enumeration fails and an empty
+array when enumeration succeeds but no process records are readable. It skips unreadable or invalid
+per-process records and uses PID plus kernel start-time ticks as process identity. Records include
+parent PID, `comm`, the four Linux UID values, nice value, RSS bytes, and CPU percentage. A new
+identity starts with zero CPU. Successful samples replace the CPU baseline map.
+
+The `hardware` object reports per-CPU percentages, system RAM, and device-level DRM GPU metrics.
+These sources are independent: unavailable CPU, RAM, or GPU data is `null` while available siblings
+remain present. CPU percentages use Linux CPU IDs as vector indices, with null entries for CPUs that
+lack a delta baseline. RAM usage is `MemTotal - MemAvailable`, in bytes. GPU entries identify DRM
+devices and may have null utilization or memory counters when a driver attribute is unavailable.
+GPU readings use device-level DRM sysfs attributes. NVML and per-process GPU metrics are pending.
+
+The monitor interval uses the first configured key from `interval_ms`,
+`process_scan_interval_ms`, `display_refresh_interval_ms`, and `rule_enforce_interval_ms`. Values are
+interpreted as milliseconds, clamped to 500–10000 ms, and default to 1000 ms. A committed settings
+edit that changes the effective interval wakes the polling owner so the new cadence applies without
+waiting for the previous interval to expire. The polling owner receives each accepted revision and
+its effective cadence together. Polling continues during settings disk I/O.
+
+`DaemonClient.get_runtime()` returns a `RuntimeSnapshot`. `DaemonClient.subscribe_runtime()` is a
+context manager yielding an iterator and an interrupt callback. Its iterator starts with the current
+snapshot and yields later available frames, while the callback unblocks an idle read. The data types
+`DaemonProcess`, `DaemonHardware`, `DaemonRam`, and `DaemonGpu` represent process and hardware
+records. `get_settings()`, `patch_settings()`, and `subscribe_settings()` provide the corresponding
+settings operations. The client validates server UID (root by default), protocol versions, frame
+sizes, and payload types before exposing values.
 
 Steam, Proton, MFG preparation, launch commands, and desktop focus run in the account that launches
-the game. The current daemon implements settings access and updates. Sampler integration and policy
-writes are pending.
-
-The separate `LinuxProcessSampler` API reads Linux `/proc` process `stat` and `status` records. It
-identifies a process by PID and start-time ticks, reports the four Linux UID values, parent PID,
-`comm`, nice value, RSS bytes, and CPU percentage since that identity's prior successful sample.
-New identities start at zero CPU. It brackets ownership reads with stat reads to reject exit or PID
-reuse during collection, skips malformed or unreadable per-process records, and retains previous
-baselines when global `/proc` enumeration fails. A successful sample replaces its baseline map. A
-process missed in one successful sample starts at zero if it appears in the next sample. The caller
-supplies the sampling cadence.
+the game. The daemon reads shared runtime data and stores shared settings. Policy enforcement and
+production activation are pending.
 
 ## Developer checks
 
@@ -66,8 +100,10 @@ Build with `cargo build --locked --manifest-path daemon/Cargo.toml`. Run the Rus
 `python -m unittest discover -s tests -p test_daemon_client.py`.
 
 The optional multi-account smoke test uses a disposable user namespace with subordinate UID and
-GID mappings. Three distinct kernel-authenticated UIDs each save a revision and receive live updates.
-A fourth UID is denied. Run as a regular user from the repository root.
+GID mappings. Three distinct kernel-authenticated UIDs save revisions, receive live updates, and
+observe an identical process and hardware generation. A fourth UID is denied. Restart checks retain
+the committed settings revision and expose a new runtime instance identifier. Run as a regular user
+from the repository root.
 
 ```sh
 PYTHONPATH=. unshare --map-root-user --map-subids python tests/daemon_multi_uid_smoke.py \

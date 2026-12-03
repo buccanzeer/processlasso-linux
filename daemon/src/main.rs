@@ -1,14 +1,16 @@
-//! Provides the PLL-STATUS-001 version-1 local settings service.
+//! Provides the PLL-STATUS-001 version-1 local settings and read-only runtime service.
 //!
 //! The service authenticates Unix-socket peers by UID, serves bounded newline-delimited JSON,
-//! and serializes durable settings revisions with subscriber notification.
+//! serializes durable settings revisions, and publishes one daemon-owned process and hardware
+//! sampling loop through latest-value runtime frames.
 //!
 //! # Boundaries
 //!
 //! The service accepts explicitly enrolled UIDs and owns the settings state and socket protocol.
-//! Launch commands run in the invoking account, and this slice covers settings service behavior.
+//! Launch commands run in the invoking account; runtime polling reads process and device metrics.
 //! Development startup binds the requested socket path as-is; an operator verifies and removes a
 //! stale development socket before restarting.
+mod runtime;
 mod settings;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -36,6 +38,41 @@ const MAX_JSON: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const QUEUE_DEPTH: usize = 16;
 const MAX_SUBSCRIBERS: usize = 24;
+
+/// Shared stream admission caps settings and runtime subscriptions at 24, preserving eight
+/// connection slots under the 32-connection limit for non-stream requests (PLL-STATUS-001).
+struct Subscription(Arc<AtomicUsize>);
+impl Subscription {
+    /// Atomically reserve a settings or runtime stream slot.
+    fn acquire(budget: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut count = budget.load(Ordering::SeqCst);
+        loop {
+            if count >= MAX_SUBSCRIBERS {
+                return None;
+            }
+            match budget.compare_exchange(count, count + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(budget.clone())),
+                Err(current) => count = current,
+            }
+        }
+    }
+}
+impl Drop for Subscription {
+    /// Release stream admission on disconnect, timeout, or write error.
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Subscription sockets send events only; closure or client data ends the stream.
+fn subscription_closed(stream: &UnixStream) -> bool {
+    let mut event = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut event, 1, 0) != 0 }
+}
 
 /// CLI paths and kernel-authenticated UID enrollment (PLL-STATUS-001).
 struct Options {
@@ -102,6 +139,10 @@ enum Request {
     Get { version: u32 },
     #[serde(rename = "subscribe")]
     Subscribe { version: u32 },
+    #[serde(rename = "get_runtime")]
+    GetRuntime { version: u32 },
+    #[serde(rename = "subscribe_runtime")]
+    SubscribeRuntime { version: u32 },
     #[serde(rename = "patch")]
     Patch {
         version: u32,
@@ -110,8 +151,13 @@ enum Request {
     },
 }
 
-/// Serve bounded newline-delimited version-1 JSON; register before returning a subscription snapshot.
-fn connection(mut stream: UnixStream, store: Arc<Mutex<Store>>) -> io::Result<()> {
+/// Serve bounded newline-delimited version-1 JSON and current settings or runtime snapshots.
+fn connection(
+    mut stream: UnixStream,
+    store: Arc<Mutex<Store>>,
+    runtime: Arc<runtime::Runtime>,
+    budget: Arc<AtomicUsize>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -138,11 +184,38 @@ fn connection(mut stream: UnixStream, store: Arc<Mutex<Store>>) -> io::Result<()
         let version = match &request {
             Request::Get { version }
             | Request::Subscribe { version }
-            | Request::Patch { version, .. } => *version,
+            | Request::Patch { version, .. }
+            | Request::GetRuntime { version }
+            | Request::SubscribeRuntime { version } => *version,
         };
         if version != 1 {
             stream.write_all(&error("unsupported_version", "protocol version must be 1"))?;
             continue;
+        }
+        if matches!(
+            request,
+            Request::GetRuntime { .. } | Request::SubscribeRuntime { .. }
+        ) {
+            if matches!(request, Request::GetRuntime { .. }) {
+                stream.write_all(&runtime.latest(None).1)?;
+                continue;
+            }
+            let Some(_slot) = Subscription::acquire(&budget) else {
+                stream.write_all(&error("busy", "subscriber limit reached"))?;
+                return Ok(());
+            };
+            let (mut generation, frame) = runtime.latest(None);
+            stream.write_all(&frame)?;
+            loop {
+                let (next, frame) = runtime.latest(Some(generation));
+                if next != generation {
+                    stream.write_all(&frame)?;
+                    generation = next;
+                }
+                if subscription_closed(&stream) {
+                    return Ok(());
+                }
+            }
         }
         let mut locked = store.lock().unwrap();
         match request {
@@ -157,21 +230,22 @@ fn connection(mut stream: UnixStream, store: Arc<Mutex<Store>>) -> io::Result<()
                 ..
             } => {
                 let response = locked.patch(base_revision, &changes);
+                runtime.update_settings(locked.saved.revision, runtime::interval(&locked));
                 drop(locked);
                 stream.write_all(&response)?;
             }
             Request::Subscribe { .. } => {
+                let Some(_slot) = Subscription::acquire(&budget) else {
+                    drop(locked);
+                    stream.write_all(&error("busy", "subscriber limit reached"))?;
+                    return Ok(());
+                };
                 let (tx, rx) = mpsc::sync_channel(QUEUE_DEPTH);
                 let snapshot = wire(&locked.saved, "snapshot").unwrap();
                 let alive = Arc::new(());
                 locked
                     .subscribers
                     .retain(|(_, alive)| alive.strong_count() > 0);
-                if locked.subscribers.len() >= MAX_SUBSCRIBERS {
-                    drop(locked);
-                    stream.write_all(&error("busy", "subscriber limit reached"))?;
-                    return Ok(());
-                }
                 locked.subscribers.push((tx, Arc::downgrade(&alive)));
                 drop(locked);
                 stream.write_all(&snapshot)?;
@@ -181,19 +255,14 @@ fn connection(mut stream: UnixStream, store: Arc<Mutex<Store>>) -> io::Result<()
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
-                    let mut event = libc::pollfd {
-                        fd: stream.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    // Subscription connections carry events only; data or closure requires reconnect.
-                    if unsafe { libc::poll(&mut event, 1, 0) } != 0 {
+                    if subscription_closed(&stream) {
                         break;
                     }
                 }
                 drop(alive);
                 return Ok(());
             }
+            Request::GetRuntime { .. } | Request::SubscribeRuntime { .. } => unreachable!(),
         }
     }
 }
@@ -212,10 +281,14 @@ fn lock_state(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Bind the requested path without removing an existing socket; admit configured peer UIDs only.
+/// Start the single PLL-STATUS-001 polling owner, then bind the socket for enrolled peer UIDs.
 fn run(options: Options) -> Result<(), String> {
     let _lock = lock_state(&options.state).map_err(|e| e.to_string())?;
-    let store = Arc::new(Mutex::new(Store::open(options.state)?));
+    let store = Store::open(options.state)?;
+    let runtime = runtime::Runtime::start(store.saved.revision, runtime::interval(&store))
+        .map_err(|e| e.to_string())?;
+    let store = Arc::new(Mutex::new(store));
+    let budget = Arc::new(AtomicUsize::new(0));
     let listener = UnixListener::bind(&options.socket).map_err(|e| e.to_string())?;
     fs::set_permissions(&options.socket, fs::Permissions::from_mode(0o660))
         .map_err(|e| e.to_string())?;
@@ -231,9 +304,14 @@ fn run(options: Options) -> Result<(), String> {
             continue;
         }
         active.fetch_add(1, Ordering::SeqCst);
-        let (store, active) = (store.clone(), active.clone());
+        let (store, active, runtime, budget) = (
+            store.clone(),
+            active.clone(),
+            runtime.clone(),
+            budget.clone(),
+        );
         thread::spawn(move || {
-            let _ = connection(stream, store);
+            let _ = connection(stream, store, runtime, budget);
             active.fetch_sub(1, Ordering::SeqCst);
         });
     }

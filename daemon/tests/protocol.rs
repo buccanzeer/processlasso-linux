@@ -1,7 +1,8 @@
-//! Checks the PLL-STATUS-001 daemon's versioned local settings protocol over Unix sockets.
+//! Checks the PLL-STATUS-001 settings and latest-value runtime protocols over Unix sockets.
 //!
 //! These tests launch an explicitly UID-enrolled daemon with temporary state and exercise
-//! snapshots, bounded subscriptions, revision conflicts, and request validation.
+//! settings snapshots, shared subscription admission, revision conflicts, runtime generations,
+//! client-independent polling, and request validation.
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -9,9 +10,12 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Own a disposable daemon, its socket, and state; shutdown precedes cleanup.
 struct Daemon {
@@ -21,7 +25,11 @@ struct Daemon {
 impl Daemon {
     /// Start an explicitly enrolled current-UID service under transient storage.
     fn start() -> Self {
-        let dir = std::env::temp_dir().join(format!("pll-protocol-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "pll-protocol-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&dir).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_processlasso-daemon"))
             .args([
@@ -125,4 +133,136 @@ fn subscriber_capacity_and_commits() {
         request(&mut editor, json!({"version":1,"type":"get","extra":true}))["code"],
         "invalid_request"
     );
+}
+
+/// Check that all clients read shared generations and polling continues while every client is away.
+#[test]
+fn runtime_is_shared_and_survives_client_lifetimes() {
+    let daemon = Daemon::start();
+    let mut editor = daemon.client();
+    assert_eq!(
+        request(
+            &mut editor,
+            json!({"version":1,"type":"patch","base_revision":0,"changes":{"monitor":{"interval_ms":500}}})
+        )["type"],
+        "committed"
+    );
+    let mut clients: Vec<_> = (0..3).map(|_| daemon.client()).collect();
+    let first: Vec<_> = clients
+        .iter_mut()
+        .map(|client| request(client, json!({"version":1,"type":"subscribe_runtime"})))
+        .collect();
+    let instance = first[0]["instance"].clone();
+    let mut frames = first;
+    // Compare only an owner publication that includes the settings revision accepted by the edit.
+    for (client, frame) in clients.iter_mut().zip(&mut frames) {
+        while frame["settings_revision"].as_u64().unwrap() < 1 {
+            *frame = receive(client);
+        }
+    }
+    // Wait until every stream reaches the same latest generation, regardless of its connect time.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let target = frames
+            .iter()
+            .map(|frame| frame["generation"].as_u64().unwrap())
+            .max()
+            .unwrap();
+        for (client, frame) in clients.iter_mut().zip(&mut frames) {
+            while frame["generation"].as_u64().unwrap() < target {
+                *frame = receive(client);
+            }
+        }
+        if frames
+            .iter()
+            .all(|frame| frame["generation"] == frames[0]["generation"])
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "runtime streams failed to align");
+    }
+    for frame in &frames {
+        assert_eq!(frame["type"], "runtime");
+        assert_eq!(frame["instance"], instance);
+        assert_eq!(frame["settings_revision"], 1);
+        assert!(frame["processes"].is_array());
+    }
+    let generation = frames[0]["generation"].as_u64().unwrap();
+    drop(clients);
+    drop(editor);
+    thread::sleep(Duration::from_millis(1250));
+    let mut reconnected = daemon.client();
+    let current = request(&mut reconnected, json!({"version":1,"type":"get_runtime"}));
+    assert_eq!(current["instance"], instance);
+    assert!(current["generation"].as_u64().unwrap() > generation);
+}
+
+/// Check that 24 shared subscriptions leave eight of the 32 connection slots for ordinary requests.
+#[test]
+fn runtime_and_settings_share_subscription_budget() {
+    let daemon = Daemon::start();
+    let mut subscribers = Vec::new();
+    for i in 0..24 {
+        let mut client = daemon.client();
+        let kind = if i % 2 == 0 {
+            "subscribe"
+        } else {
+            "subscribe_runtime"
+        };
+        assert_ne!(
+            request(&mut client, json!({"version":1,"type":kind}))["type"],
+            "error"
+        );
+        subscribers.push(client);
+    }
+    let mut editors: Vec<_> = (0..8).map(|_| daemon.client()).collect();
+    for editor in &mut editors {
+        assert_eq!(
+            request(editor, json!({"version":1,"type":"subscribe_runtime"}))["code"],
+            "busy"
+        );
+    }
+    // Release rejected subscription connections before occupying the remaining slots with reads.
+    drop(editors);
+    thread::sleep(Duration::from_millis(100));
+    let mut editors: Vec<_> = (0..8).map(|_| daemon.client()).collect();
+    for editor in &mut editors {
+        assert_eq!(
+            request(editor, json!({"version":1,"type":"get"}))["type"],
+            "snapshot"
+        );
+    }
+}
+
+/// The monitor follows a committed interval change and reads leave cadence alone.
+#[test]
+fn runtime_cadence_changes_only_from_committed_settings() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let edit = |base, millis| {
+        json!({"version":1,"type":"patch","base_revision":base,
+               "changes":{"monitor":{"interval_ms":millis}}})
+    };
+    assert_eq!(request(&mut client, edit(0, 10000))["revision"], 1);
+
+    let mut subscriber = daemon.client();
+    let mut latest = request(
+        &mut subscriber,
+        json!({"version":1,"type":"subscribe_runtime"}),
+    );
+    while latest["settings_revision"] == 0 {
+        latest = receive(&mut subscriber);
+    }
+    assert_eq!(latest["settings_revision"], 1);
+
+    assert_eq!(request(&mut client, edit(0, 500))["type"], "conflict");
+    for _ in 0..12 {
+        let snapshot = request(&mut client, json!({"version":1,"type":"get_runtime"}));
+        assert_eq!(snapshot["generation"], latest["generation"]);
+    }
+
+    assert_eq!(request(&mut client, edit(1, 500))["revision"], 2);
+    let updated = receive(&mut subscriber);
+    assert_eq!(updated["settings_revision"], 2);
+    assert!(updated["generation"].as_u64().unwrap() > latest["generation"].as_u64().unwrap());
 }

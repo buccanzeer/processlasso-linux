@@ -9,7 +9,12 @@ import unittest
 
 from daemon_client import (
     DaemonClient,
+    DaemonGpu,
+    DaemonHardware,
+    DaemonProcess,
+    DaemonRam,
     DaemonProtocolError,
+    RuntimeSnapshot,
     SettingsConflict,
     SettingsRejected,
     SettingsSnapshot,
@@ -18,6 +23,11 @@ from daemon_client import (
 
 def response(kind, **fields):
     return json.dumps({"type": kind, "version": 1, **fields}).encode() + b"\n"
+
+
+def runtime_response(generation, processes, instance="daemon-instance"):
+    return response("runtime", instance=instance, generation=generation,
+                    settings_revision=2, processes=processes)
 
 
 class DaemonClientTests(unittest.TestCase):
@@ -127,6 +137,55 @@ class DaemonClientTests(unittest.TestCase):
         self.serve(b'{"version":1, "type":"snapshot"}')
         with self.assertRaises(DaemonProtocolError):
             self.client.get_settings()
+
+    def test_runtime_get_parses_process_identity_and_metrics(self):
+        row = {"pid": 17, "parent_pid": 1, "start_time_ticks": 237, "comm": "demo",
+               "uids": [1000, 1000, 1000, 1000], "nice": -1, "mem_rss": 4096,
+               "cpu_percent": 12.5}
+        received = self.serve(runtime_response(4, [row]))
+        process = DaemonProcess(17, 237, 1, "demo", (1000, 1000, 1000, 1000), -1, 4096, 12.5)
+        self.assertEqual(self.client.get_runtime(), RuntimeSnapshot("daemon-instance", 4, 2, (process,)))
+        self.assertEqual(received.get(timeout=2), {"version": 1, "type": "get_runtime"})
+
+    def test_runtime_subscription_distinguishes_unavailable_and_empty(self):
+        received = self.serve(runtime_response(1, None), runtime_response(4, []))
+        with self.client.subscribe_runtime() as (snapshots, _):
+            unavailable, empty = next(snapshots), next(snapshots)
+            self.assertIsNone(unavailable.processes)
+            self.assertEqual(empty.processes, ())
+            self.assertEqual((unavailable.generation, empty.generation), (1, 4))
+        self.assertEqual(received.get(timeout=2), {"version": 1, "type": "subscribe_runtime"})
+
+    def test_runtime_stream_rejects_instance_change(self):
+        self.serve(runtime_response(1, None), runtime_response(2, [], instance="other-daemon"))
+        with self.client.subscribe_runtime() as (snapshots, _):
+            next(snapshots)
+            with self.assertRaises(DaemonProtocolError):
+                next(snapshots)
+
+    def test_runtime_stream_rejects_nonadvancing_generation(self):
+        self.serve(runtime_response(4, []), runtime_response(4, []))
+        with self.client.subscribe_runtime() as (snapshots, _):
+            next(snapshots)
+            with self.assertRaises(DaemonProtocolError):
+                next(snapshots)
+
+    def test_runtime_rejects_malformed_process(self):
+        self.serve(runtime_response(4, [{"pid": 13}]))
+        with self.assertRaises(DaemonProtocolError):
+            self.client.get_runtime()
+
+    def test_runtime_parses_hardware_with_independently_unavailable_counters(self):
+        self.serve(response("runtime", instance="daemon-instance", generation=2,
+                            settings_revision=2, processes=[], hardware={
+                                "cpu_percent": [32, None, 0.0],
+                                "ram": {"used": 64, "total": 256, "percent": 25},
+                                "gpus": [{"id": "pci:001", "name": "GPU", "utilization": None,
+                                          "memory_used": None, "memory_total": 1024}],
+                            }))
+        expected = DaemonHardware((32.0, None, 0.0), DaemonRam(64, 256, 25.0),
+                                  (DaemonGpu("pci:001", "GPU", None, None, 1024),))
+        self.assertEqual(self.client.get_runtime().hardware, expected)
 
 
 if __name__ == "__main__":

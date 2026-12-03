@@ -1,4 +1,4 @@
-"""Client for the local processlasso-linux daemon settings protocol."""
+"""Client for local Process Lasso settings and shared runtime samples."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,12 +14,126 @@ MAX_MESSAGE_BYTES = 1024 * 1024
 _PEER_CREDENTIALS = struct.Struct("3i")
 
 
+def _nonnegative_number(value):
+    return type(value) in (int, float) and 0 <= value < float("inf")
+
+
+def _byte_count(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
 @dataclass(frozen=True)
 class SettingsSnapshot:
     """A committed settings document and its revision."""
 
     revision: int
     settings: dict
+
+
+@dataclass(frozen=True)
+class DaemonProcess:
+    """Public process metrics identified by PID and its kernel start time."""
+
+    pid: int
+    start_time_ticks: int
+    parent_pid: int
+    comm: str
+    uids: tuple[int, int, int, int]
+    nice: int
+    mem_rss: int
+    cpu_percent: float
+
+    @classmethod
+    def from_wire(cls, row):
+        if not isinstance(row, dict):
+            raise DaemonProtocolError("Invalid daemon process record")
+        for field, low, high in (
+            ("pid", 1, 2**32 - 1), ("parent_pid", 0, 2**32 - 1),
+            ("start_time_ticks", 0, 2**64 - 1), ("mem_rss", 0, 2**64 - 1),
+            ("nice", -20, 19),
+        ):
+            value = row.get(field)
+            if type(value) is not int or not low <= value <= high:
+                raise DaemonProtocolError(f"Invalid daemon process field {field}")
+        comm, uids, cpu = row.get("comm"), row.get("uids"), row.get("cpu_percent")
+        if (not isinstance(comm, str) or not isinstance(uids, list) or len(uids) != 4
+                or any(type(uid) is not int or not 0 <= uid < 2**32 for uid in uids)
+                or not _nonnegative_number(cpu)):
+            raise DaemonProtocolError("Invalid daemon process metrics")
+        return cls(row["pid"], row["start_time_ticks"], row["parent_pid"], comm, tuple(uids),
+                   row["nice"], row["mem_rss"], float(cpu))
+
+
+@dataclass(frozen=True)
+class DaemonRam:
+    """System memory usage, in bytes and percent."""
+
+    used: int
+    total: int
+    percent: float
+
+    @classmethod
+    def from_wire(cls, row):
+        if (not isinstance(row, dict) or not _byte_count(row.get("used"))
+                or not _byte_count(row.get("total")) or not _nonnegative_number(row.get("percent"))):
+            raise DaemonProtocolError("Invalid daemon RAM sample")
+        return cls(row["used"], row["total"], float(row["percent"]))
+
+
+@dataclass(frozen=True)
+class DaemonGpu:
+    """Device-level GPU metrics with optional readings."""
+
+    id: str
+    name: str
+    utilization: float | None
+    memory_used: int | None
+    memory_total: int | None
+
+    @classmethod
+    def from_wire(cls, row):
+        if not isinstance(row, dict) or not all(isinstance(row.get(key), str) for key in ("id", "name")):
+            raise DaemonProtocolError("Invalid daemon GPU sample")
+        utilization, used, total = row.get("utilization"), row.get("memory_used"), row.get("memory_total")
+        if ((utilization is not None and not _nonnegative_number(utilization))
+                or any(value is not None and not _byte_count(value) for value in (used, total))):
+            raise DaemonProtocolError("Invalid daemon GPU metrics")
+        return cls(row["id"], row["name"], None if utilization is None else float(utilization), used, total)
+
+
+@dataclass(frozen=True)
+class DaemonHardware:
+    """One system hardware sample indexed by Linux CPU ID and GPU device."""
+
+    cpu_percent: tuple[float | None, ...] | None
+    ram: DaemonRam | None
+    gpus: tuple[DaemonGpu, ...] | None
+
+    @classmethod
+    def from_wire(cls, row):
+        if not isinstance(row, dict):
+            raise DaemonProtocolError("Invalid daemon hardware sample")
+        cpu, ram, gpus = row.get("cpu_percent"), row.get("ram"), row.get("gpus")
+        if cpu is not None and (not isinstance(cpu, list) or any(
+            value is not None and not _nonnegative_number(value) for value in cpu
+        )):
+            raise DaemonProtocolError("Invalid daemon CPU sample")
+        if gpus is not None and not isinstance(gpus, list):
+            raise DaemonProtocolError("Invalid daemon GPU list")
+        return cls(None if cpu is None else tuple(None if value is None else float(value) for value in cpu),
+                   None if ram is None else DaemonRam.from_wire(ram),
+                   None if gpus is None else tuple(DaemonGpu.from_wire(gpu) for gpu in gpus))
+
+
+@dataclass(frozen=True)
+class RuntimeSnapshot:
+    """One polling attempt, with None for a process sample that was unavailable."""
+
+    instance: str
+    generation: int
+    settings_revision: int
+    processes: tuple[DaemonProcess, ...] | None
+    hardware: DaemonHardware | None = None
 
 
 class DaemonProtocolError(Exception):
@@ -90,20 +204,47 @@ class DaemonClient:
                 raise SettingsRejected(code, description)
         if response_type not in allowed_types:
             raise DaemonProtocolError("Unexpected daemon response type")
+        return message
+
+    @classmethod
+    def _receive_settings(cls, reader, allowed_types):
+        message = cls._receive(reader, allowed_types)
         revision, settings = message.get("revision"), message.get("settings")
         if type(revision) is not int or revision < 0 or not isinstance(settings, dict):
             raise DaemonProtocolError("Invalid daemon settings snapshot")
-        return response_type, SettingsSnapshot(revision, settings)
+        return message["type"], SettingsSnapshot(revision, settings)
+
+    @classmethod
+    def _receive_runtime(cls, reader):
+        message = cls._receive(reader, ("runtime",))
+        instance, generation = message.get("instance"), message.get("generation")
+        revision, processes = message.get("settings_revision"), message.get("processes")
+        if (not isinstance(instance, str) or not instance or type(generation) is not int
+                or generation < 1 or type(revision) is not int or revision < 0
+                or "processes" not in message or (processes is not None and not isinstance(processes, list))):
+            raise DaemonProtocolError("Invalid daemon runtime snapshot")
+        records = None if processes is None else tuple(DaemonProcess.from_wire(row) for row in processes)
+        hardware = message.get("hardware")
+        return RuntimeSnapshot(instance, generation, revision, records,
+                               None if hardware is None else DaemonHardware.from_wire(hardware))
+
+    @staticmethod
+    def _interrupt(connection):
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            # A concurrent disconnect or context exit already unblocked it.
+            pass
 
     def get_settings(self):
         """Read the latest committed settings."""
         with self._connect("get") as (_, reader):
-            return self._receive(reader, ("snapshot",))[1]
+            return self._receive_settings(reader, ("snapshot",))[1]
 
     def patch_settings(self, base_revision, changes):
         """Commit new values for the supplied settings sections."""
         with self._connect("patch", base_revision=base_revision, changes=changes) as (_, reader):
-            response_type, current = self._receive(reader, ("committed", "conflict"))
+            response_type, current = self._receive_settings(reader, ("committed", "conflict"))
             if response_type == "conflict":
                 raise SettingsConflict(current)
             return current
@@ -117,24 +258,45 @@ class DaemonClient:
         through the second yielded value and then leave the context.
         """
         with self._connect("subscribe") as (connection, reader):
-            initial = self._receive(reader, ("snapshot",))[1]
+            initial = self._receive_settings(reader, ("snapshot",))[1]
             connection.settimeout(None)
 
             def snapshots():
                 yield initial
                 previous = initial.revision
                 while True:
-                    current = self._receive(reader, ("committed",))[1]
+                    current = self._receive_settings(reader, ("committed",))[1]
                     if current.revision <= previous:
                         raise DaemonProtocolError("Daemon settings revision did not advance")
                     previous = current.revision
                     yield current
 
-            def interrupt():
-                try:
-                    connection.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    # A concurrent disconnect or context exit already unblocked it.
-                    pass
+            yield snapshots(), lambda: self._interrupt(connection)
 
-            yield snapshots(), interrupt
+    def get_runtime(self):
+        """Read the most recent polling attempt from the single runtime owner."""
+        with self._connect("get_runtime") as (_, reader):
+            return self._receive_runtime(reader)
+
+    @contextmanager
+    def subscribe_runtime(self):
+        """Yield runtime samples and a callback to interrupt an idle read.
+
+        A slow reader can miss intervening generations. Reopening the connection
+        starts from the daemon's latest generation and instance identifier.
+        """
+        with self._connect("subscribe_runtime") as (connection, reader):
+            initial = self._receive_runtime(reader)
+            connection.settimeout(None)
+
+            def snapshots():
+                yield initial
+                previous = initial.generation
+                while True:
+                    current = self._receive_runtime(reader)
+                    if current.instance != initial.instance or current.generation <= previous:
+                        raise DaemonProtocolError("Invalid daemon runtime stream sequence")
+                    previous = current.generation
+                    yield current
+
+            yield snapshots(), lambda: self._interrupt(connection)
