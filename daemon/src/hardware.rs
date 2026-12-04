@@ -50,6 +50,13 @@ pub struct GpuSample {
     pub memory_total: Option<u64>,
 }
 
+/// Optional GPU counters for one driver-reported PID before procfs lifetime verification.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuProcessSample {
+    pub utilization: Option<f64>,
+    pub memory_used: Option<u64>,
+}
+
 /// Own Linux source paths and CPU counters used to calculate per-call percentages.
 pub struct LinuxHardwareSampler {
     stat: PathBuf,
@@ -73,19 +80,34 @@ impl LinuxHardwareSampler {
 
     /// Read independent samples and merge GPU metrics under stable PCI identities.
     pub fn sample(&mut self) -> HardwareSample {
+        self.sample_with_process_metrics(None).0
+    }
+
+    /// Sample device counters and capture one set of raw PID metrics for the polling owner.
+    ///
+    /// `utilization_since` is the previous successful process scan's completion time in UNIX
+    /// microseconds. An absent reference excludes historical utilization records.
+    pub fn sample_with_process_metrics(
+        &mut self,
+        utilization_since: Option<u64>,
+    ) -> (HardwareSample, BTreeMap<u32, GpuProcessSample>) {
         let counters = read_text(&self.stat, MAX_STAT_BYTES).and_then(|text| parse_cpu(&text));
         let cpu_percent = self.cpu_percent(counters);
-        HardwareSample {
+        let (nvml, gpu_processes) = match self
+            .nvml
+            .get_or_init(Nvml::open)
+            .as_ref()
+            .and_then(|source| source.sample(utilization_since))
+        {
+            Some((devices, processes)) => (Some(devices), processes),
+            None => (None, BTreeMap::new()),
+        };
+        let hardware = HardwareSample {
             cpu_percent,
             ram: read_text(&self.meminfo, MAX_MEMINFO_BYTES).and_then(|text| parse_ram(&text)),
-            gpus: merge_gpus(
-                sample_drm(&self.drm),
-                self.nvml
-                    .get_or_init(Nvml::open)
-                    .as_ref()
-                    .and_then(Nvml::sample),
-            ),
-        }
+            gpus: merge_gpus(sample_drm(&self.drm), nvml),
+        };
+        (hardware, gpu_processes)
     }
 
     /// Convert counter deltas to percentages; absent/reset/new CPUs require a new baseline.

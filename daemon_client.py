@@ -42,6 +42,8 @@ class DaemonProcess:
     nice: int
     mem_rss: int
     cpu_percent: float
+    gpu_percent: float | None = None
+    gpu_memory_used: int | None = None
 
     @classmethod
     def from_wire(cls, row):
@@ -60,8 +62,16 @@ class DaemonProcess:
                 or any(type(uid) is not int or not 0 <= uid < 2**32 for uid in uids)
                 or not _nonnegative_number(cpu)):
             raise DaemonProtocolError("Invalid daemon process metrics")
-        return cls(row["pid"], row["start_time_ticks"], row["parent_pid"], comm, tuple(uids),
-                   row["nice"], row["mem_rss"], float(cpu))
+        gpu_percent, gpu_memory_used = row.get("gpu_percent"), row.get("gpu_memory_used")
+        if gpu_percent is not None and (not _nonnegative_number(gpu_percent) or gpu_percent > 100):
+            raise DaemonProtocolError("Invalid daemon process GPU utilization")
+        if gpu_memory_used is not None and not _byte_count(gpu_memory_used):
+            raise DaemonProtocolError("Invalid daemon process GPU memory")
+        return cls(
+            row["pid"], row["start_time_ticks"], row["parent_pid"], comm, tuple(uids),
+            row["nice"], row["mem_rss"], float(cpu),
+            None if gpu_percent is None else float(gpu_percent), gpu_memory_used,
+        )
 
 
 @dataclass(frozen=True)

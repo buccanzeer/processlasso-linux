@@ -152,6 +152,19 @@ class DaemonClientTests(unittest.TestCase):
         self.assertEqual(self.client.get_runtime(), RuntimeSnapshot("daemon-instance", 4, 2, (process,)))
         self.assertEqual(received.get(timeout=2), {"version": 1, "type": "get_runtime"})
 
+    def test_process_gpu_metrics_preserve_zero_and_missing_counters(self):
+        row = {"pid": 17, "start_time_ticks": 237, "parent_pid": 1, "comm": "demo",
+               "uids": [1000] * 4, "nice": 0, "mem_rss": 4096, "cpu_percent": 0.0,
+               "gpu_percent": 0.0}
+        self.serve(runtime_response(1, [row]))
+        process = self.client.get_runtime().processes[0]
+        self.assertEqual(process.gpu_percent, 0.0)
+        self.assertIsNone(process.gpu_memory_used)
+        with self.assertRaises(DaemonProtocolError):
+            DaemonProcess.from_wire(dict(row, gpu_memory_used=True))
+        with self.assertRaises(DaemonProtocolError):
+            DaemonProcess.from_wire(dict(row, gpu_percent=200))
+
     def test_runtime_subscription_distinguishes_unavailable_and_empty(self):
         received = self.serve(runtime_response(1, None), runtime_response(4, []))
         with self.client.subscribe_runtime() as (snapshots, _):

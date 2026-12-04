@@ -261,6 +261,8 @@ mod tests {
             nice: 0,
             mem_rss: 0,
             cpu_percent: 0.0,
+            gpu_percent: None,
+            gpu_memory_used: None,
         }
     }
     /// Default committed hints use cache games with no permanent normal override.

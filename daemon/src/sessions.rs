@@ -431,6 +431,8 @@ mod tests {
             nice: 0,
             mem_rss: 0,
             cpu_percent: 0.0,
+            gpu_percent: None,
+            gpu_memory_used: None,
             is_zombie: false,
         }
     }

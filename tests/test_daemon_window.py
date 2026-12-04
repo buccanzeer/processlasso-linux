@@ -101,13 +101,15 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertTrue(self.bridge.stopped)
 
     def test_renders_daemon_frames_and_resets_cpu_on_restart(self):
-        process = DaemonProcess(54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5)
+        process = DaemonProcess(54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5, 0.0)
         game = DaemonGame("session", 1000, 54, "Test Game")
         self.bridge.runtime_received.emit(RuntimeSnapshot(
             "first", 1, 5, (process,), DaemonHardware((1.0, None), None, None), (game,),
             True, DaemonScheduler("applied", 5, "cache"),
         ))
         self.assertEqual(self.window.processes.item(0, 0).data(0), 54)
+        self.assertEqual(self.window.processes.item(0, 6).data(0), 0.0)
+        self.assertEqual(self.window.processes.item(0, 7).text(), "—")
         self.assertEqual(self.window.games.item(0, 0).text(), "Test Game")
         self.assertIn("cache", self.window.scheduler_status.text())
         self.assertEqual(self.window.cpu._history, [1.0])

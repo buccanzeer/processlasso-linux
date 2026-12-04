@@ -79,7 +79,13 @@ daemon loads NVML once. It uses the PCI address to merge the two sources, prefer
 readings for the same card, and keeps DRM values for missing counters. This also lets the daemon
 show NVIDIA cards without a DRM card entry. Missing driver access leaves the available DRM, CPU,
 and RAM samples intact. The desktop reads these device-level values from the shared frame.
-Per-process GPU metrics are pending. [NVIDIA NVML reference](https://docs.nvidia.com/deploy/nvml-api/latest/nvml-api-reference.html)
+[NVIDIA NVML reference](https://docs.nvidia.com/deploy/nvml-api/latest/nvml-api-reference.html)
+
+The daemon also reads NVIDIA framebuffer bytes and GPU shader utilization per process when
+the driver provides them. It joins driver PIDs only when the adjacent process scans report the
+same PID and kernel start time. Historical utilization is restricted to samples recorded after
+the preceding process scan. The process table leaves unavailable counters blank. DRM per-process
+metrics remain pending. [NVIDIA process queries](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceQueries.html)
 
 The monitor interval uses the first configured key from `interval_ms`,
 `process_scan_interval_ms`, `display_refresh_interval_ms`, and `rule_enforce_interval_ms`. Values are

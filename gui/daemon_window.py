@@ -36,7 +36,7 @@ class DaemonWindow(QMainWindow):
         self.scheduler_status = QLabel()
         self.cpu = CpuHistoryWidget()
         self.resources = ResourceSummaryWidget()
-        self.processes = self._table("PID", "Process", "UID", "CPU %", "RAM MiB", "Nice")
+        self.processes = self._table("PID", "Process", "UID", "CPU %", "RAM MiB", "Nice", "GPU %", "VRAM MiB")
         self.games = self._table("Game", "Owner UID", "Launcher PID")
         self.settings = SharedSettingsEditor(self._bridge)
         self.processes.setToolTip("Right-click a process owned by your account for actions.")
@@ -113,7 +113,11 @@ class DaemonWindow(QMainWindow):
         else:
             self.process_status.setText(f"{len(frame.processes)} processes")
         self._set_rows(self.processes, [
-            (p.pid, p.comm, str(p.uids[0]), round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1), p.nice)
+            (
+                p.pid, p.comm, str(p.uids[0]), round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1), p.nice,
+                "—" if p.gpu_percent is None else round(p.gpu_percent, 1),
+                "—" if p.gpu_memory_used is None else round(p.gpu_memory_used / 2**20, 1),
+            )
             for p in frame.processes or ()
         ])
         hardware = frame.hardware

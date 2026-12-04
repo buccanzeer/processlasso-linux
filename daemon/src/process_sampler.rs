@@ -9,8 +9,9 @@
 //! The sampler reads `/proc` and host accounting units, keeps CPU baselines between calls, and
 //! limits its effects to reads and in-memory state. The daemon controls the sampling cadence.
 
+use crate::hardware::GpuProcessSample;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,11 @@ pub struct ProcessSample {
     pub mem_rss: u64,
     /// One fully occupied core is 100%; a new identity starts at zero.
     pub cpu_percent: f64,
+    /// GPU shader utilization and framebuffer bytes are absent when no valid reading was available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_used: Option<u64>,
 }
 
 /// Owns CPU baselines; callers schedule calls at the configured monitor cadence.
@@ -83,7 +89,18 @@ impl LinuxProcessSampler {
 
     /// Enumerate `/proc` once and return owned records; enumeration failure retains prior baselines.
     pub fn sample(&mut self) -> io::Result<Vec<ProcessSample>> {
-        self.sample_at(Instant::now())
+        self.sample_at(Instant::now(), None)
+    }
+
+    /// Run the single process scan and join a driver sample taken after the previous scan.
+    ///
+    /// A PID must span both successful scans with the same kernel start time. Unmatched
+    /// or zombie processes retain absent GPU fields.
+    pub fn sample_with_gpu(
+        &mut self,
+        gpu: &BTreeMap<u32, GpuProcessSample>,
+    ) -> io::Result<Vec<ProcessSample>> {
+        self.sample_at(Instant::now(), Some(gpu))
     }
 
     /// Read a live PID identity only when all four Linux UIDs match the requested owner.
@@ -127,7 +144,11 @@ impl LinuxProcessSampler {
     }
 
     /// Use an injected monotonic instant for deterministic CPU-delta fixture checks.
-    fn sample_at(&mut self, now: Instant) -> io::Result<Vec<ProcessSample>> {
+    fn sample_at(
+        &mut self,
+        now: Instant,
+        gpu: Option<&BTreeMap<u32, GpuProcessSample>>,
+    ) -> io::Result<Vec<ProcessSample>> {
         let entries = fs::read_dir(&self.proc_root)?;
         let mut samples = Vec::new();
         let mut next = HashMap::new();
@@ -164,6 +185,11 @@ impl LinuxProcessSampler {
                         _ => 0.0,
                     }
                 });
+            let gpu = gpu
+                .and_then(|samples| samples.get(&pid))
+                .filter(|_| !stat.is_zombie && self.previous.contains_key(&stat.identity))
+                .copied()
+                .unwrap_or_default();
             next.insert(stat.identity, (stat.cpu_ticks, now));
             samples.push(ProcessSample {
                 identity: stat.identity,
@@ -174,6 +200,8 @@ impl LinuxProcessSampler {
                 nice: stat.nice,
                 mem_rss,
                 cpu_percent,
+                gpu_percent: gpu.utilization,
+                gpu_memory_used: gpu.memory_used,
             });
         }
         samples.sort_unstable_by_key(|sample| sample.identity.pid);
@@ -355,7 +383,7 @@ mod tests {
         let (fixture, mut sampler) = Fixture::new();
         fixture.process(42, 100, 20);
         let now = Instant::now();
-        let first = sampler.sample_at(now).unwrap();
+        let first = sampler.sample_at(now, None).unwrap();
         assert_eq!(
             first[0].identity,
             ProcessIdentity {
@@ -370,12 +398,45 @@ mod tests {
         assert_eq!(first[0].mem_rss, 7 * 4096);
         assert_eq!(first[0].cpu_percent, 0.0);
         fixture.process(42, 100, 320);
-        let second = sampler.sample_at(now + Duration::from_secs(2)).unwrap();
+        let second = sampler
+            .sample_at(now + Duration::from_secs(2), None)
+            .unwrap();
         assert_eq!(second[0].cpu_percent, 150.0);
         assert_eq!(first[0].cpu_percent, 0.0);
         let serialized = serde_json::to_value(&second[0]).unwrap();
         assert_eq!(serialized["pid"], 42);
         assert!(serialized.get("cmdline").is_none());
+    }
+
+    /// Current GPU observations require an identical predecessor, including after PID reuse.
+    #[test]
+    fn gpu_join_requires_the_previous_process_lifetime() {
+        let (fixture, mut sampler) = Fixture::new();
+        let now = Instant::now();
+        let gpu = BTreeMap::from([(
+            42,
+            GpuProcessSample {
+                utilization: Some(0.0),
+                memory_used: Some(4096),
+            },
+        )]);
+        fixture.process(42, 100, 20);
+        let first = sampler.sample_at(now, Some(&gpu)).unwrap().remove(0);
+        assert!(first.gpu_percent.is_none());
+        let stable = sampler
+            .sample_at(now + Duration::from_secs(1), Some(&gpu))
+            .unwrap()
+            .remove(0);
+        assert_eq!(stable.gpu_percent, Some(0.0));
+        assert_eq!(stable.gpu_memory_used, Some(4096));
+        fixture.process(42, 101, 20);
+        let replacement = sampler
+            .sample_at(now + Duration::from_secs(2), Some(&gpu))
+            .unwrap()
+            .remove(0);
+        assert!(replacement.gpu_memory_used.is_none());
+        let public = serde_json::to_value(replacement).unwrap();
+        assert!(public.get("gpu_memory_used").is_none());
     }
 
     /// PID reuse, missed generations, counter rollback, and zero elapsed time reset CPU safely.
@@ -384,30 +445,42 @@ mod tests {
         let (fixture, mut sampler) = Fixture::new();
         let now = Instant::now();
         fixture.process(42, 100, 20);
-        sampler.sample_at(now).unwrap();
+        sampler.sample_at(now, None).unwrap();
         fixture.process(42, 101, 900);
         assert_eq!(
-            sampler.sample_at(now + Duration::from_secs(1)).unwrap()[0].cpu_percent,
+            sampler
+                .sample_at(now + Duration::from_secs(1), None)
+                .unwrap()[0]
+                .cpu_percent,
             0.0
         );
         fixture.process(42, 101, 10);
         assert_eq!(
-            sampler.sample_at(now + Duration::from_secs(2)).unwrap()[0].cpu_percent,
+            sampler
+                .sample_at(now + Duration::from_secs(2), None)
+                .unwrap()[0]
+                .cpu_percent,
             0.0
         );
         fixture.process(42, 101, 20);
         assert_eq!(
-            sampler.sample_at(now + Duration::from_secs(2)).unwrap()[0].cpu_percent,
+            sampler
+                .sample_at(now + Duration::from_secs(2), None)
+                .unwrap()[0]
+                .cpu_percent,
             0.0
         );
         fs::remove_file(fixture.0.join("42/status")).unwrap();
         assert!(sampler
-            .sample_at(now + Duration::from_secs(3))
+            .sample_at(now + Duration::from_secs(3), None)
             .unwrap()
             .is_empty());
         fixture.process(42, 101, 500);
         assert_eq!(
-            sampler.sample_at(now + Duration::from_secs(4)).unwrap()[0].cpu_percent,
+            sampler
+                .sample_at(now + Duration::from_secs(4), None)
+                .unwrap()[0]
+                .cpu_percent,
             0.0
         );
     }
@@ -417,18 +490,23 @@ mod tests {
     fn distinguishes_global_failure_and_skips_bad_entries() {
         let (fixture, mut sampler) = Fixture::new();
         let now = Instant::now();
-        assert!(sampler.sample_at(now).unwrap().is_empty());
+        assert!(sampler.sample_at(now, None).unwrap().is_empty());
         fixture.process(42, 100, 20);
         fixture.process(43, 100, 20);
         fs::write(fixture.0.join("43/status"), "Pid:\t43\nUid:\t1 2 3\n").unwrap();
         fs::create_dir(fixture.0.join("self")).unwrap();
-        assert_eq!(sampler.sample_at(now).unwrap().len(), 1);
+        assert_eq!(sampler.sample_at(now, None).unwrap().len(), 1);
         sampler.proc_root = fixture.0.join("missing");
-        assert!(sampler.sample_at(now + Duration::from_secs(1)).is_err());
+        assert!(sampler
+            .sample_at(now + Duration::from_secs(1), None)
+            .is_err());
         sampler.proc_root = fixture.0.clone();
         fixture.process(42, 100, 220);
         assert_eq!(
-            sampler.sample_at(now + Duration::from_secs(2)).unwrap()[0].cpu_percent,
+            sampler
+                .sample_at(now + Duration::from_secs(2), None)
+                .unwrap()[0]
+                .cpu_percent,
             100.0
         );
     }

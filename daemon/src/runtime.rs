@@ -29,8 +29,18 @@ use std::{
     path::PathBuf,
     sync::{mpsc, Arc, Condvar, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
+
+/// NVML process utilization uses host UNIX time in microseconds.
+fn epoch_micros() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_micros()
+        .try_into()
+        .ok()
+}
 
 const MAX_PENDING_REGISTRATIONS: usize = 16;
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -262,7 +272,9 @@ impl Runtime {
             scheduler_path,
             boot_id.trim().to_owned(),
         );
+        let initial_hardware = hardware.sample();
         let samples = sampler.sample().ok();
+        let mut previous_scan = samples.as_ref().and_then(|_| epoch_micros());
         let games_verified = reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
         let runtime = Arc::new(Self {
             instance: instance.clone(),
@@ -275,7 +287,7 @@ impl Runtime {
                     generation: 1,
                     settings_revision: revision,
                     processes: samples.as_deref(),
-                    hardware: &hardware.sample(),
+                    hardware: &initial_hardware,
                     games: &sessions.public(),
                     games_verified,
                     scheduler: scheduler.reconcile(
@@ -346,7 +358,15 @@ impl Runtime {
                     }
                     last_interval = settings.interval;
                     last_scheduler = settings.scheduler;
-                    let samples = sampler.sample().ok();
+                    let (hardware_sample, gpu) =
+                        hardware.sample_with_process_metrics(previous_scan);
+                    let samples = if previous_scan.is_some() {
+                        sampler.sample_with_gpu(&gpu)
+                    } else {
+                        sampler.sample()
+                    }
+                    .ok();
+                    previous_scan = samples.as_ref().and_then(|_| epoch_micros());
                     let games_verified =
                         reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
                     // Preserve generation ordering rather than wrap to an identifier clients have seen.
@@ -361,7 +381,7 @@ impl Runtime {
                         generation,
                         settings_revision: settings.revision,
                         processes: samples.as_deref(),
-                        hardware: &hardware.sample(),
+                        hardware: &hardware_sample,
                         games: &sessions.public(),
                         games_verified,
                         scheduler: scheduler.reconcile(
@@ -549,6 +569,8 @@ mod tests {
             nice: 0,
             mem_rss: 0,
             cpu_percent: 0.0,
+            gpu_percent: None,
+            gpu_memory_used: None,
         };
         let oversized = encode(Frame {
             generation: 2,

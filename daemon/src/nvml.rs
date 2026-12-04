@@ -1,25 +1,34 @@
-//! Optional device-level NVIDIA readings for PLL-STATUS-001.
+//! Optional NVIDIA device summaries and per-process memory and utilization readings for
+//! PLL-STATUS-001.
 //!
 //! # Boundaries
 //!
-//! NVML is accessed only through dynamically resolved C entry points. The loaded library and its
-//! initialization stay owned by `Nvml`; each sample returns owned Rust values, and unavailable
-//! enumeration or device identity is represented as `None` while individual metrics stay optional.
-//! The owner may move between threads because NVML is thread-safe, but it is not shared concurrently.
+//! NVML is accessed only through dynamically resolved C entry points. `Nvml` owns the loaded
+//! library, successful initialization, and per-device utilization cursors; sampling returns owned
+//! Rust values. Device enumeration and PCI identity determine whether a sample is available, while
+//! each device and process metric remains independently optional. Process records are bounded and
+//! queried with a fixed retry limit. The owner may move between threads because NVML is thread-safe,
+//! but it is not shared concurrently.
 //!
 //! ABI: NVIDIA's `nvml.h` (verified against CUDA's installed header), with public contracts at
 //! <https://docs.nvidia.com/deploy/nvml-api/api/group__nvmlDeviceQueries.html> and
 //! <https://docs.nvidia.com/deploy/nvml-api/api/group__nvmlInitializationAndCleanup.html>.
-//! The system loader resolves only `libnvidia-ml.so.1`; no executable or subprocess is used.
-//! Devices without a valid PCI identity are skipped to keep identities stable across enumeration.
+//! The system loader resolves `libnvidia-ml.so.1`. Devices without a valid PCI identity are
+//! skipped to keep identities stable across enumeration.
 
-use crate::hardware::GpuSample;
+use crate::hardware::{GpuProcessSample, GpuSample};
 use libc::{c_char, c_int, c_uint, c_void};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ptr;
 
 /// Display label when the driver does not return a device name.
 pub(crate) const FALLBACK_NAME: &str = "NVIDIA GPU";
 const SUCCESS: c_int = 0;
+const INSUFFICIENT_SIZE: c_int = 7;
+// PLL-STATUS-001: cap per-query allocations and bound retries when process lists grow during reads.
+const MAX_PROCESS_RECORDS: c_uint = 65_536;
+const PROCESS_QUERY_ATTEMPTS: usize = 3;
 // Bound enumeration independently of the count reported by the driver.
 const MAX_DEVICES: c_uint = 1024;
 type Device = *mut c_void;
@@ -31,6 +40,32 @@ type Name = unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int;
 type Pci = unsafe extern "C" fn(Device, *mut PciInfo) -> c_int;
 type Utilization = unsafe extern "C" fn(Device, *mut UtilizationInfo) -> c_int;
 type Memory = unsafe extern "C" fn(Device, *mut MemoryInfo) -> c_int;
+
+type RunningProcesses = unsafe extern "C" fn(Device, *mut c_uint, *mut ProcessInfo) -> c_int;
+type ProcessUtilization =
+    unsafe extern "C" fn(Device, *mut ProcessUtilizationInfo, *mut c_uint, u64) -> c_int;
+
+/// `nvmlProcessInfo_t` layout used by the explicit compute/graphics v3 entry points.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessInfo {
+    pid: c_uint,
+    used_gpu_memory: u64,
+    gpu_instance_id: c_uint,
+    compute_instance_id: c_uint,
+}
+
+/// `nvmlProcessUtilizationSample_t`; timestamps are host CPU microseconds per NVML.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessUtilizationInfo {
+    pid: c_uint,
+    timestamp: u64,
+    sm_util: c_uint,
+    mem_util: c_uint,
+    enc_util: c_uint,
+    dec_util: c_uint,
+}
 
 /// `nvmlPciInfo_t` output layout for the explicitly selected v3 PCI query.
 #[repr(C)]
@@ -73,7 +108,7 @@ impl Drop for Library {
     }
 }
 
-/// Typed query entry points; absent metric symbols leave just that metric unavailable.
+/// Typed query entry points; absent metric symbols leave their corresponding readings unavailable.
 struct Api {
     shutdown: Shutdown,
     count: Count,
@@ -82,12 +117,16 @@ struct Api {
     pci: Option<Pci>,
     utilization: Option<Utilization>,
     memory: Option<Memory>,
+    compute_processes: Option<RunningProcesses>,
+    graphics_processes: Option<RunningProcesses>,
+    process_utilization: Option<ProcessUtilization>,
 }
 
-/// Own initialized NVML and its loaded library for PLL-STATUS-001 device sampling.
+/// Own initialized NVML, its loaded library, and process-utilization cursors for sampling.
 pub(crate) struct Nvml {
     api: Api,
     _library: Library,
+    utilization_cursors: RefCell<BTreeMap<String, u64>>,
 }
 
 // SAFETY: NVIDIA documents NVML as thread-safe. The dlopen reference and initialization move
@@ -138,6 +177,12 @@ impl Nvml {
                     .map(|p| std::mem::transmute::<*mut c_void, Utilization>(p)),
                 memory: symbol(&library, c"nvmlDeviceGetMemoryInfo")
                     .map(|p| std::mem::transmute::<*mut c_void, Memory>(p)),
+                compute_processes: symbol(&library, c"nvmlDeviceGetComputeRunningProcesses_v3")
+                    .map(|p| std::mem::transmute::<*mut c_void, RunningProcesses>(p)),
+                graphics_processes: symbol(&library, c"nvmlDeviceGetGraphicsRunningProcesses_v3")
+                    .map(|p| std::mem::transmute::<*mut c_void, RunningProcesses>(p)),
+                process_utilization: symbol(&library, c"nvmlDeviceGetProcessUtilization")
+                    .map(|p| std::mem::transmute::<*mut c_void, ProcessUtilization>(p)),
             };
             (init, api)
         };
@@ -148,16 +193,27 @@ impl Nvml {
         Some(Self {
             api,
             _library: library,
+            utilization_cursors: RefCell::new(BTreeMap::new()),
         })
     }
 
-    /// Read bounded device summaries through the resolved NVML C functions.
+    /// Read bounded device summaries and per-process metrics through resolved NVML functions.
     ///
     /// Returns `None` when enumeration fails or reports devices but none has a usable PCI
-    /// identity. A zero-device enumeration returns an empty vector; metric query failures leave
-    /// only their corresponding metric unavailable.
-    pub(crate) fn sample(&self) -> Option<Vec<GpuSample>> {
-        sample_devices(&self.api)
+    /// identity. The returned process map is keyed by PID and combines readings across devices.
+    /// `utilization_since` is the UNIX-epoch microsecond boundary from the preceding host process
+    /// scan; `None` disables utilization attribution while process memory queries remain enabled.
+    /// Driver query failures and unsupported symbols leave only their corresponding metrics
+    /// unavailable.
+    pub(crate) fn sample(
+        &self,
+        utilization_since: Option<u64>,
+    ) -> Option<(Vec<GpuSample>, BTreeMap<u32, GpuProcessSample>)> {
+        sample_devices(
+            &self.api,
+            &mut self.utilization_cursors.borrow_mut(),
+            utilization_since,
+        )
     }
 }
 
@@ -176,14 +232,23 @@ fn symbol(library: &Library, name: &std::ffi::CStr) -> Option<*mut c_void> {
     (!value.is_null()).then_some(value)
 }
 
-/// Query independent metrics through live NVML entry points, skipping inaccessible devices.
-fn sample_devices(api: &Api) -> Option<Vec<GpuSample>> {
+/// Query bounded device and process metrics through live NVML entry points.
+///
+/// Devices without a usable handle or PCI identity are skipped. Process rows from accessible
+/// devices are combined by PID, and utilization cursor state is retained only for devices in a
+/// successful enumeration.
+fn sample_devices(
+    api: &Api,
+    utilization_cursors: &mut BTreeMap<String, u64>,
+    utilization_since: Option<u64>,
+) -> Option<(Vec<GpuSample>, BTreeMap<u32, GpuProcessSample>)> {
     let mut count = 0;
     // SAFETY: Entry points are live and all output pointers refer to initialized C layouts.
     if unsafe { (api.count)(&mut count) } != SUCCESS || count > MAX_DEVICES {
         return None;
     }
     let mut samples = Vec::new();
+    let mut processes = BTreeMap::new();
     for index in 0..count {
         let mut device = ptr::null_mut();
         // SAFETY: handle writes one opaque device pointer; it is only passed back to NVML.
@@ -231,6 +296,13 @@ fn sample_devices(api: &Api) -> Option<Vec<GpuSample>> {
                 && memory.used <= memory.total)
                 .then_some((memory.used, memory.total))
         });
+        let process_metrics = sample_processes(
+            api,
+            device,
+            utilization_cursors.entry(id.clone()).or_default(),
+            utilization_since,
+        );
+        merge_processes(&mut processes, process_metrics);
         samples.push(GpuSample {
             id,
             name,
@@ -242,7 +314,124 @@ fn sample_devices(api: &Api) -> Option<Vec<GpuSample>> {
     if count > 0 && samples.is_empty() {
         None
     } else {
-        Some(samples)
+        // Drop cursor state for devices no longer present after a successful enumeration.
+        utilization_cursors.retain(|id, _| samples.iter().any(|sample| &sample.id == id));
+        Some((samples, processes))
+    }
+}
+
+/// Fetch a caller-owned NVML array using a count probe and bounded growth retries (PLL-STATUS-001).
+/// The closure supplies the exact typed entry point. The initial probe accepts success or
+/// insufficient-size status; each allocation is capped at `MAX_PROCESS_RECORDS`. A changing
+/// count can trigger at most `PROCESS_QUERY_ATTEMPTS` allocation attempts, after which the query
+/// is unavailable. Returned lengths must fit the allocated capacity.
+fn query_records<T: Default + Clone>(
+    mut query: impl FnMut(*mut T, &mut c_uint) -> c_int,
+) -> Option<Vec<T>> {
+    let mut count = 0;
+    let result = query(ptr::null_mut(), &mut count);
+    if result != SUCCESS && result != INSUFFICIENT_SIZE {
+        return None;
+    }
+    for _ in 0..PROCESS_QUERY_ATTEMPTS {
+        if count > MAX_PROCESS_RECORDS {
+            return None;
+        }
+        if count == 0 {
+            return (result == SUCCESS).then(Vec::new);
+        }
+        let capacity = count;
+        let mut records = vec![T::default(); capacity as usize];
+        let result = query(records.as_mut_ptr(), &mut count);
+        if result == SUCCESS && count <= capacity {
+            records.truncate(count as usize);
+            return Some(records);
+        }
+        if result != INSUFFICIENT_SIZE || count <= capacity {
+            return None;
+        }
+    }
+    None
+}
+
+/// Collect optional PID memory and fresh SM percentages for one device (PLL-STATUS-001).
+/// Compute and graphics queries are independent; duplicate per-device memory uses the greater
+/// reported value. Utilization records use the later of the caller's host-scan boundary and this
+/// device's cursor, discard future timestamps, and keep the latest eligible record per PID.
+/// Unknown memory sentinels and out-of-range percentages are omitted; a valid zero is retained.
+fn sample_processes(
+    api: &Api,
+    device: Device,
+    cursor: &mut u64,
+    utilization_since: Option<u64>,
+) -> BTreeMap<u32, GpuProcessSample> {
+    let mut samples: BTreeMap<u32, GpuProcessSample> = BTreeMap::new();
+    for query in [api.compute_processes, api.graphics_processes]
+        .into_iter()
+        .flatten()
+    {
+        let records = query_records(|records, count| {
+            // SAFETY: the typed query receives initialized nvmlProcessInfo_t output capacity.
+            unsafe { query(device, count, records) }
+        });
+        for record in records.into_iter().flatten() {
+            if record.pid == 0 || record.used_gpu_memory == u64::MAX {
+                continue;
+            }
+            let sample = samples.entry(record.pid).or_default();
+            sample.memory_used = Some(sample.memory_used.unwrap_or(0).max(record.used_gpu_memory));
+        }
+    }
+    if let (Some(query), Some(since)) = (api.process_utilization, utilization_since) {
+        let cutoff = (*cursor).max(since);
+        let records = query_records(|records, count| {
+            // SAFETY: the typed query receives initialized utilization outputs and capacity.
+            unsafe { query(device, records, count, cutoff) }
+        });
+        // NVML host CPU timestamps must fit the same UNIX-microsecond clock as the scan bound.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| u64::try_from(duration.as_micros()).ok());
+        let mut latest: BTreeMap<u32, ProcessUtilizationInfo> = BTreeMap::new();
+        for record in records.into_iter().flatten() {
+            if now.is_none_or(|now| record.timestamp > now) {
+                continue;
+            }
+            *cursor = (*cursor).max(record.timestamp);
+            if record.pid == 0 || record.timestamp <= cutoff {
+                continue;
+            }
+            let sample = latest.entry(record.pid).or_insert(record);
+            if record.timestamp > sample.timestamp {
+                *sample = record;
+            }
+        }
+        for (pid, record) in latest {
+            if record.sm_util <= 100 {
+                samples.entry(pid).or_default().utilization = Some(f64::from(record.sm_util));
+            }
+        }
+    }
+    samples
+}
+
+/// Combine per-device metrics by PID with capped utilization and saturating byte totals.
+/// PLL-STATUS-001 keeps unavailable metrics optional while preserving real zero readings.
+/// Memory is added only when a device supplied it, byte overflow saturates at `u64::MAX`, and
+/// utilization is added only when supplied and capped at 100 percent.
+fn merge_processes(
+    combined: &mut BTreeMap<u32, GpuProcessSample>,
+    device: BTreeMap<u32, GpuProcessSample>,
+) {
+    for (pid, sample) in device {
+        let target = combined.entry(pid).or_default();
+        if let Some(used) = sample.memory_used {
+            target.memory_used = Some(target.memory_used.unwrap_or(0).saturating_add(used));
+        }
+        if let Some(utilization) = sample.utilization {
+            target.utilization = Some((target.utilization.unwrap_or(0.0) + utilization).min(100.0));
+        }
     }
 }
 
@@ -346,13 +535,18 @@ mod tests {
             pci: Some(pci),
             utilization: Some(utilization),
             memory: Some(memory),
+            compute_processes: None,
+            graphics_processes: None,
+            process_utilization: None,
         }
     }
 
     /// Independent optional metrics preserve both devices when one query is unsupported.
     #[test]
     fn device_metrics_are_independent() {
-        let samples = sample_devices(&api()).unwrap();
+        let samples = sample_devices(&api(), &mut BTreeMap::new(), None)
+            .unwrap()
+            .0;
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].id, "pci:0000:01:00.0");
         assert_eq!(samples[0].name, "NVIDIA GPU");
@@ -381,14 +575,227 @@ mod tests {
         }
         let mut queries = api();
         queries.count = excessive;
-        assert!(sample_devices(&queries).is_none());
+        assert!(sample_devices(&queries, &mut BTreeMap::new(), None).is_none());
         queries.count = failed;
-        assert!(sample_devices(&queries).is_none());
+        assert!(sample_devices(&queries, &mut BTreeMap::new(), None).is_none());
         queries.count = empty;
-        assert!(sample_devices(&queries).unwrap().is_empty());
+        assert!(sample_devices(&queries, &mut BTreeMap::new(), None)
+            .unwrap()
+            .0
+            .is_empty());
         queries.count = count;
         queries.pci = None;
-        assert!(sample_devices(&queries).is_none());
+        assert!(sample_devices(&queries, &mut BTreeMap::new(), None).is_none());
+    }
+
+    /// Injected C arrays obey NVML count/probe semantics without device access.
+    unsafe fn write_records<T: Copy>(records: &[T], output: *mut T, count: *mut c_uint) -> c_int {
+        let capacity = unsafe { *count };
+        unsafe { *count = records.len() as c_uint };
+        if output.is_null() || capacity < records.len() as c_uint {
+            return INSUFFICIENT_SIZE;
+        }
+        // SAFETY: callers supply initialized writable arrays of the reported capacity.
+        unsafe { ptr::copy_nonoverlapping(records.as_ptr(), output, records.len()) };
+        SUCCESS
+    }
+
+    /// Compute fixture includes a zero PID and unavailable memory sentinel.
+    unsafe extern "C" fn compute_processes(
+        _: Device,
+        count: *mut c_uint,
+        output: *mut ProcessInfo,
+    ) -> c_int {
+        let records = [
+            ProcessInfo {
+                pid: 42,
+                used_gpu_memory: 100,
+                ..Default::default()
+            },
+            ProcessInfo {
+                pid: 0,
+                used_gpu_memory: 100,
+                ..Default::default()
+            },
+            ProcessInfo {
+                pid: 43,
+                used_gpu_memory: u64::MAX,
+                ..Default::default()
+            },
+        ];
+        unsafe { write_records(&records, output, count) }
+    }
+
+    /// Graphics fixture overlaps compute ownership with a larger byte count.
+    unsafe extern "C" fn graphics_processes(
+        _: Device,
+        count: *mut c_uint,
+        output: *mut ProcessInfo,
+    ) -> c_int {
+        let records = [ProcessInfo {
+            pid: 42,
+            used_gpu_memory: 200,
+            ..Default::default()
+        }];
+        unsafe { write_records(&records, output, count) }
+    }
+
+    /// Unsorted utilization fixture covers historical, latest, invalid, and zero samples.
+    unsafe extern "C" fn process_utilization(
+        _: Device,
+        output: *mut ProcessUtilizationInfo,
+        count: *mut c_uint,
+        _: u64,
+    ) -> c_int {
+        let records = [
+            ProcessUtilizationInfo {
+                pid: 42,
+                timestamp: 300,
+                sm_util: 60,
+                ..Default::default()
+            },
+            ProcessUtilizationInfo {
+                pid: 42,
+                timestamp: 200,
+                sm_util: 20,
+                ..Default::default()
+            },
+            ProcessUtilizationInfo {
+                pid: 44,
+                timestamp: 100,
+                sm_util: 80,
+                ..Default::default()
+            },
+            ProcessUtilizationInfo {
+                pid: 45,
+                timestamp: 300,
+                sm_util: 101,
+                ..Default::default()
+            },
+            ProcessUtilizationInfo {
+                pid: 46,
+                timestamp: 300,
+                sm_util: 0,
+                ..Default::default()
+            },
+            ProcessUtilizationInfo {
+                pid: 47,
+                timestamp: u64::MAX,
+                sm_util: 10,
+                ..Default::default()
+            },
+            ProcessUtilizationInfo {
+                pid: 0,
+                timestamp: 300,
+                sm_util: 10,
+                ..Default::default()
+            },
+        ];
+        unsafe { write_records(&records, output, count) }
+    }
+
+    /// Check per-device PID normalization and the lifetime of utilization readings.
+    /// Overlapping compute and graphics memory uses the greater per-device value before device
+    /// totals are added. The host boundary admits only newer utilization samples; a later stale
+    /// scan retains memory readings while omitting expired utilization.
+    #[test]
+    fn process_metrics_normalize_and_expire() {
+        let mut queries = api();
+        queries.compute_processes = Some(compute_processes);
+        queries.graphics_processes = Some(graphics_processes);
+        queries.process_utilization = Some(process_utilization);
+        let mut cursors = BTreeMap::new();
+        let (_, first) = sample_devices(&queries, &mut cursors, None).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[&42].memory_used, Some(400));
+        assert_eq!(first[&42].utilization, None);
+        assert!(cursors.values().all(|value| *value == 0));
+        let (_, current) = sample_devices(&queries, &mut cursors, Some(100)).unwrap();
+        assert_eq!(current.len(), 2);
+        assert_eq!(current[&42].utilization, Some(100.0));
+        assert_eq!(current[&46].utilization, Some(0.0));
+        assert_eq!(current[&46].memory_used, None);
+        assert!(cursors.values().all(|value| *value == 300));
+        let (_, stale) = sample_devices(&queries, &mut cursors, Some(100)).unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[&42].utilization, None);
+        assert_eq!(stale[&42].memory_used, Some(400));
+    }
+
+    /// Check process-list allocation bounds, growth retries, and returned-length validation.
+    /// The injected query reports oversized or growing lists, then a successful list whose count
+    /// fits its allocation. The test verifies the record cap and retry limit before accepting data.
+    #[test]
+    fn process_queries_bound_allocations_and_retries() {
+        let mut calls = 0;
+        let oversized = query_records::<ProcessInfo>(|_, count| {
+            calls += 1;
+            *count = MAX_PROCESS_RECORDS + 1;
+            INSUFFICIENT_SIZE
+        });
+        assert!(oversized.is_none());
+        assert_eq!(calls, 1);
+        calls = 0;
+        let growing = query_records::<ProcessInfo>(|_, count| {
+            calls += 1;
+            *count += 1;
+            INSUFFICIENT_SIZE
+        });
+        assert!(growing.is_none());
+        assert_eq!(calls, PROCESS_QUERY_ATTEMPTS + 1);
+        let invalid_length = query_records::<ProcessInfo>(|output, count| {
+            *count = if output.is_null() { 1 } else { 2 };
+            SUCCESS
+        });
+        assert!(invalid_length.is_none());
+        let mut calls = 0;
+        let records = query_records::<ProcessInfo>(|output, count| {
+            calls += 1;
+            *count = if calls <= 2 { calls } else { 2 };
+            if calls < 3 {
+                return INSUFFICIENT_SIZE;
+            }
+            assert!(!output.is_null());
+            SUCCESS
+        })
+        .unwrap();
+        assert_eq!(records.len(), 2);
+    }
+
+    /// Check multi-device memory overflow saturation and preservation of measured zero values.
+    /// The merged PID totals saturate at the byte limit, while zero memory and utilization remain
+    /// `Some(0)` to distinguish measured zeros from unavailable metrics.
+    #[test]
+    fn process_byte_totals_saturate() {
+        let mut total = BTreeMap::from([(
+            42,
+            GpuProcessSample {
+                utilization: None,
+                memory_used: Some(u64::MAX - 1),
+            },
+        )]);
+        merge_processes(
+            &mut total,
+            BTreeMap::from([
+                (
+                    42,
+                    GpuProcessSample {
+                        utilization: None,
+                        memory_used: Some(2),
+                    },
+                ),
+                (
+                    43,
+                    GpuProcessSample {
+                        utilization: Some(0.0),
+                        memory_used: Some(0),
+                    },
+                ),
+            ]),
+        );
+        assert_eq!(total[&42].memory_used, Some(u64::MAX));
+        assert_eq!(total[&43].memory_used, Some(0));
+        assert_eq!(total[&43].utilization, Some(0.0));
     }
 
     /// PCI parsing normalizes domains and rejects malformed or out-of-range coordinates.
