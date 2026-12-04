@@ -43,6 +43,7 @@ class SharedRuntimePackageTests(unittest.TestCase):
         helper = (units / "processlasso-linux-scheduler.service").read_text()
         self.assertIn("User=processlasso-linux\n", daemon)
         self.assertIn("--daemon-user processlasso-linux\n", helper)
+        self.assertIn("CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n", helper)
         self.assertIn("\nu processlasso-linux ", accounts)
         self.assertIn("--enrollment-group processlasso-users ", daemon)
         self.assertIn("\ng processlasso-users ", accounts)

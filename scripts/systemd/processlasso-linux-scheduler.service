@@ -1,6 +1,6 @@
-# PLL-STATUS-001: socket-activated root helper performs fixed typed scheduler operations.
+# PLL-STATUS-001: socket-activated root helper performs fixed typed scheduler and process operations.
 [Unit]
-Description=ProcessLasso Linux privileged scheduler helper
+Description=ProcessLasso Linux privileged helper
 Requires=processlasso-linux-scheduler.socket
 After=processlasso-linux-scheduler.socket
 
@@ -12,7 +12,8 @@ Sockets=processlasso-linux-scheduler.socket
 ExecStart=/usr/local/libexec/processlasso-linux/processlasso-privileged --daemon-user processlasso-linux
 UMask=0077
 NoNewPrivileges=yes
-CapabilityBoundingSet=
+# Only needed to drop child credentials before signaling as the enrolled account.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
 AmbientCapabilities=
 ProtectSystem=strict
 # Canonical AMD driver attributes live beneath /sys/devices and must remain writable.

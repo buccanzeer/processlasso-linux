@@ -1,11 +1,12 @@
 """Qt desktop for daemon-owned process, hardware, game and settings state."""
 
 from dataclasses import asdict
+import os
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QLabel, QMainWindow, QTabWidget, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QLabel, QMainWindow, QMenu, QMessageBox, QTabWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from gui.cpu_bars import CpuHistoryWidget
@@ -23,8 +24,14 @@ class DaemonWindow(QMainWindow):
         self.resize(840, 600)
         self._bridge = bridge if bridge is not None else DaemonBridge(parent=self)
         self._runtime = None
+        self._own_uid = os.getuid()
+        self._selected_processes = {}
+        self._connected = False
         self.connection_status = QLabel()
         self.process_status = QLabel()
+        self.action_status = QLabel()
+        self.action_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.action_status.hide()
         self.game_status = QLabel()
         self.scheduler_status = QLabel()
         self.cpu = CpuHistoryWidget()
@@ -32,8 +39,11 @@ class DaemonWindow(QMainWindow):
         self.processes = self._table("PID", "Process", "UID", "CPU %", "RAM MiB", "Nice")
         self.games = self._table("Game", "Owner UID", "Launcher PID")
         self.settings = SharedSettingsEditor(self._bridge)
+        self.processes.setToolTip("Right-click a process owned by your account for actions.")
+        self.processes.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.processes.customContextMenuRequested.connect(self._process_menu)
         tabs = QTabWidget()
-        tabs.addTab(self._panel(self.cpu, self.resources, self.process_status, self.processes),
+        tabs.addTab(self._panel(self.cpu, self.resources, self.process_status, self.processes, self.action_status),
                     "Processes")
         tabs.addTab(self._panel(self.game_status, self.scheduler_status, self.games), "Games")
         tabs.addTab(self.settings, "Shared settings")
@@ -41,6 +51,7 @@ class DaemonWindow(QMainWindow):
 
         self._bridge.status_changed.connect(self._connection_changed)
         self._bridge.runtime_received.connect(self._show_runtime)
+        self._bridge.process_signal_result.connect(self._signal_result)
         self._connection_changed("connecting")
         self._bridge.start()
         if start_minimized:
@@ -82,6 +93,7 @@ class DaemonWindow(QMainWindow):
         table.setSortingEnabled(True)
 
     def _connection_changed(self, status):
+        self._connected = status == "connected"
         self.connection_status.setText({
             "connecting": "Connecting to the shared daemon…",
             "connected": "Connected to the shared daemon",
@@ -93,6 +105,9 @@ class DaemonWindow(QMainWindow):
         if self._runtime is not None and frame.instance != self._runtime:
             self.cpu.clear_history()
         self._runtime = frame.instance
+        self._selected_processes = {
+            p.pid: p for p in frame.processes or () if self._own_uid != 0 and p.uids == (self._own_uid,) * 4
+        }
         if frame.processes is None:
             self.process_status.setText("Process sample unavailable")
         else:
@@ -119,6 +134,44 @@ class DaemonWindow(QMainWindow):
         mode = frame.scheduler.observed_preference if frame.scheduler else None
         state = frame.scheduler.state.replace("_", " ") if frame.scheduler else "unavailable"
         self.scheduler_status.setText(f"Scheduler {state} · Observed preference {mode or 'unknown'}")
+
+    def _process_menu(self, point):
+        row = self.processes.rowAt(point.y())
+        item = self.processes.item(row, 0) if row >= 0 else None
+        process = self._selected_processes.get(item.data(Qt.ItemDataRole.DisplayRole)) if item else None
+        if process is None or not self._connected:
+            return
+        # Capture the identity before opening modal menus; the table can refresh while they are open.
+        instance = self._runtime
+        menu = QMenu(self)
+        terminate = menu.addAction("Terminate process…")
+        kill = menu.addAction("Force kill process…")
+        action = menu.exec(self.processes.viewport().mapToGlobal(point))
+        if action is terminate:
+            self._confirm_signal(instance, process, "terminate")
+        elif action is kill:
+            self._confirm_signal(instance, process, "kill")
+
+    def _confirm_signal(self, instance, process, signal):
+        title = "Terminate process" if signal == "terminate" else "Force kill process"
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle(title)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"{title} {process.comm} (PID {process.pid})?")
+        dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if dialog.exec() != QMessageBox.StandardButton.Yes:
+            return
+        if self._bridge.submit_process_signal(instance, process, signal):
+            self.action_status.setText(f"{title} requested for PID {process.pid}…")
+        else:
+            self.action_status.setText("The daemon is disconnected or handling another request.")
+        self.action_status.show()
+
+    def _signal_result(self, result):
+        message = f"Process signal could not be confirmed. {result}" if result is not None else "Process signal sent."
+        self.action_status.setText(message)
+        self.action_status.show()
 
     def closeEvent(self, event):
         self._bridge.stop()

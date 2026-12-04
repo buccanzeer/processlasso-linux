@@ -296,6 +296,16 @@ class DaemonClient:
             # A concurrent disconnect or context exit already unblocked it.
             pass
 
+    def signal_process(self, instance, process, signal):
+        """Ask the system daemon to signal an exact process lifetime owned by this account."""
+        if signal not in ("terminate", "kill"):
+            raise ValueError("Unsupported process signal")
+        with self._connect(
+            "signal_process", instance=instance, pid=process.pid,
+            start_time_ticks=process.start_time_ticks, signal=signal,
+        ) as (_, reader):
+            self._receive(reader, ("process_signaled",))
+
     def get_settings(self):
         """Read the latest committed settings."""
         with self._connect("get") as (_, reader):

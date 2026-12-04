@@ -14,12 +14,13 @@ import queue
 import threading
 import time
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
-from daemon_client import RuntimeSnapshot, SettingsConflict, SettingsSnapshot
+from daemon_client import DaemonProcess, RuntimeSnapshot, SettingsConflict, SettingsSnapshot
 from gui.daemon_bridge import DaemonBridge
 
 
@@ -34,6 +35,7 @@ class FakeClient:
         self.calls = {"settings": 0, "runtime": 0}
         self.thread_ids = []
         self.patches = []
+        self.process_signals = []
         self.patch_entered = threading.Event()
         self.patch_release = threading.Event()
         self.patch_release.set()
@@ -74,6 +76,11 @@ class FakeClient:
         if isinstance(self.patch_result, Exception):
             raise self.patch_result
         return self.patch_result
+
+
+    def signal_process(self, instance, process, signal):
+        self.thread_ids.append(threading.get_ident())
+        self.process_signals.append((instance, process, signal))
 
 
 class DaemonBridgeTests(unittest.TestCase):
@@ -169,6 +176,34 @@ class DaemonBridgeTests(unittest.TestCase):
         self.assertIs(results[0], conflict)
         self.assertEqual(self.client.patches, [(1, {"features": {"enabled": True}})])
         self.assertNotEqual(self.client.thread_ids[-1], threading.get_ident())
+
+    def test_process_actions_have_distinct_results_and_no_replay(self):
+        results, settings = [], []
+        self.bridge.process_signal_result.connect(results.append)
+        self.bridge.settings_result.connect(settings.append)
+        self.connected()
+        process = DaemonProcess(17, 655, 2, "test", (1000,) * 4, 0, 100, 0.0)
+        self.assertTrue(self.bridge.submit_process_signal("test", process, "terminate"))
+        self.wait_for(lambda: bool(results))
+        self.assertEqual(results, [None])
+        self.assertEqual(settings, [])
+        self.assertEqual(self.client.process_signals, [("test", process, "terminate")])
+        self.assertNotEqual(self.client.thread_ids[-1], threading.get_ident())
+
+    def test_disconnect_cancels_queued_process_without_changing_stream_kind(self):
+        results = []
+        self.bridge.process_signal_result.connect(results.append)
+        # Hold the request worker until shutdown to force a queued request at disconnect.
+        with mock.patch.object(self.bridge, "_perform_request", lambda: self.bridge._stop.wait()):
+            self.connected()
+        process = DaemonProcess(17, 655, 2, "test", (1000,) * 4, 0, 100, 0.0)
+        self.assertTrue(self.bridge.submit_process_signal("test", process, "terminate"))
+        self.client.queues["settings"].put(ConnectionError("lost daemon"))
+        self.wait_for(lambda: bool(results) and self.client.calls["settings"] == 2)
+        self.client.queues["settings"].put(SettingsSnapshot(1, {}))
+        self.wait_for(lambda: self.statuses[-1] == "connected")
+        self.assertIsInstance(results[0], ConnectionError)
+        self.assertEqual(self.client.process_signals, [])
 
     def test_success_result_and_stop_discards_unread_delivery(self):
         results = []

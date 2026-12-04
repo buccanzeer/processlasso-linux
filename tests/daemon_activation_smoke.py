@@ -2,10 +2,11 @@
 
 Run as a regular user with subordinate UID/GID mappings from the repository root:
     PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private \
-        python tests/daemon_activation_smoke.py PATH_TO_BUILT_DAEMON
+        python tests/daemon_activation_smoke.py PATH_TO_BUILT_DAEMON [PATH_TO_BUILT_HELPER]
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -15,11 +16,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from daemon_client import DaemonClient, SettingsRejected
 
 
 SOCKET = Path("/run/processlasso-linux/daemon.sock")
+HELPER_SOCKET = SOCKET.with_name("scheduler.sock")
 
 
 def fixture_ids(mapping, count):
@@ -88,6 +91,89 @@ def daemon_on_socket(binary, listener, service_uid, service_gid, state, runtime_
             os.waitpid(pid, 0)
 
 
+@contextmanager
+def helper_on_socket(binary, service_uid, service_gid):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(HELPER_SOCKET))
+        os.chown(HELPER_SOCKET, 0, service_gid)
+        HELPER_SOCKET.chmod(0o660)
+        listener.listen(8)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.dup2(listener.fileno(), 3, inheritable=True)
+                os.set_inheritable(3, True)
+                environment = dict(os.environ, LISTEN_PID=str(os.getpid()), LISTEN_FDS="1")
+                # Match the service's capabilities inside the disposable namespace.
+                os.execvpe("setpriv", [
+                    "setpriv", "--bounding-set=-all,+setuid,+setgid", "--no-new-privs",
+                    str(binary), "--daemon-uid", str(service_uid),
+                ], environment)
+            finally:
+                os._exit(125)
+        try:
+            yield pid
+        finally:
+            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                os.kill(pid, signal.SIGTERM)
+                os.waitpid(pid, 0)
+            HELPER_SOCKET.unlink()
+
+
+def select_process(client, pid):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        current = client.get_runtime()
+        for process in current.processes or ():
+            if process.pid == pid:
+                return current.instance, process
+        time.sleep(0.05)
+    raise AssertionError(f"Test process {pid} was not sampled")
+
+
+def signal_checks(alice, bob, service_gid, users_gid, directory):
+    with subprocess.Popen(["sleep", "30"], user=alice, group=service_gid, extra_groups=[]) as own, \
+         subprocess.Popen(["sleep", "30"], user=bob, group=users_gid, extra_groups=[]) as foreign:
+        rejected = {"rejected": "process_action_denied"}
+
+        def exercise_alice(client):
+            instance, process = select_process(client, own.pid)
+            for daemon_instance, identity in (
+                ("stale-instance", process),
+                (instance, replace(process, start_time_ticks=process.start_time_ticks + 1)),
+                select_process(client, foreign.pid),
+            ):
+                try:
+                    client.signal_process(daemon_instance, identity, "kill")
+                except SettingsRejected as err:
+                    assert {"rejected": err.code} == rejected
+                else:
+                    raise AssertionError("Signal request bypassed process authorization")
+            client.signal_process(instance, process, "terminate")
+            return True
+
+        assert perform_as(alice, service_gid, exercise_alice) is True
+        assert own.wait(timeout=3) == -signal.SIGTERM
+        assert foreign.poll() is None
+        group = directory / "group"
+        original = group.read_text()
+        group.write_text(original.replace(f":{users_gid}:alpha", f":{users_gid + 1}:alpha"))
+
+        def kill_as_bob(client):
+            instance, process = select_process(client, foreign.pid)
+            client.signal_process(instance, process, "kill")
+            return True
+
+        try:
+            # Bob is still in the daemon's startup UID snapshot. The helper rereads enrollment.
+            assert perform_as(bob, users_gid, kill_as_bob) == rejected
+            assert foreign.poll() is None
+        finally:
+            group.write_text(original)
+        assert perform_as(bob, users_gid, kill_as_bob) is True
+        assert foreign.wait(timeout=3) == -signal.SIGKILL
+
+
 def perform_as(uid, gid, operation):
     reader, writer = os.pipe()
     pid = os.fork()
@@ -119,7 +205,7 @@ def perform_as(uid, gid, operation):
     return result
 
 
-def run(binary):
+def run(binary, helper=None):
     if os.getuid() != 0:
         raise SystemExit("Use a mapped user and private mount namespace")
     service, alice, bob, outsider = fixture_ids("/proc/self/uid_map", 4)
@@ -129,6 +215,10 @@ def run(binary):
         executable = directory / "processlasso-daemon"
         shutil.copyfile(binary, executable)
         executable.chmod(0o755)
+        helper_executable = directory / "processlasso-privileged"
+        if helper is not None:
+            shutil.copyfile(helper, helper_executable)
+            helper_executable.chmod(0o755)
         with synthetic_accounts(directory, service, alice, bob, outsider, service_gid, users_gid):
             SOCKET.parent.mkdir(mode=0o755)
             state_dir = directory / "durable"
@@ -138,7 +228,10 @@ def run(binary):
                 private.mkdir(mode=0o700)
                 os.chown(private, service, service_gid)
             state = state_dir / "settings.json"
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            helper_context = (
+                helper_on_socket(helper_executable, service, service_gid) if helper else nullcontext()
+            )
+            with helper_context as helper_pid, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
                 listener.bind(str(SOCKET))
                 os.chown(SOCKET, 0, users_gid)
                 # Permit access to the listener in the fixture so daemon-side enrollment is tested independently.
@@ -163,14 +256,22 @@ def run(binary):
                         "denied_by_socket": True,
                     }
                     SOCKET.chmod(0o666)
+                    if helper:
+                        signal_checks(alice, bob, service_gid, users_gid, directory)
+                        status = Path(f"/proc/{helper_pid}/status").read_text()
+                        capability_line = next(line for line in status.splitlines() if line.startswith("CapEff:"))
+                        assert int(capability_line.split()[1], 16) == (1 << 6) | (1 << 7)
                 with daemon_on_socket(executable, listener, service, service_gid, state, runtime_dir):
                     after = perform_as(bob, users_gid, lambda client: [
                         client.get_runtime().instance, client.get_settings().revision,
                     ])
                     assert after[0] != initial and after[1] == 1
                     assert SOCKET.stat().st_ino == inode and SOCKET.stat().st_mode & 0o777 == 0o666
+    if helper:
+        print("Helper signaled owned processes and rejected stale, foreign, and unenrolled requests.")
     print("Root-owned listener survived daemon restart. Non-root runtime preserved settings and enforced local enrollment.")
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(strict=True))
+    helper = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
+    run(Path(sys.argv[1]).resolve(strict=True), helper)

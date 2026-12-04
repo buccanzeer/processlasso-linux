@@ -17,6 +17,12 @@ mod activation;
 mod runtime;
 mod scheduler_runtime;
 mod settings;
+use processlasso_daemon::{
+    local_accounts::{enrolled_accounts, ENROLLMENT_GROUP},
+    process_sampler::ProcessIdentity,
+    process_signal::ProcessSignal,
+    scheduler_helper::request_process_signal,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use settings::{error, wire, Store};
@@ -123,7 +129,7 @@ impl Options {
             match arg.as_str() {
                 "--socket" if socket.is_none() => socket = Some(PathBuf::from(value)),
                 "--enrollment-group" if !enrollment_group => {
-                    if value != activation::ENROLLMENT_GROUP {
+                    if value != ENROLLMENT_GROUP {
                         return Err("--enrollment-group must be processlasso-users".into());
                     }
                     enrollment_group = true;
@@ -240,6 +246,14 @@ enum Request {
     SubscribeRuntime { version: u32 },
     #[serde(rename = "register_game")]
     RegisterGame { version: u32, name: String },
+    #[serde(rename = "signal_process")]
+    SignalProcess {
+        version: u32,
+        instance: String,
+        pid: u32,
+        start_time_ticks: u64,
+        signal: ProcessSignal,
+    },
     #[serde(rename = "patch")]
     Patch {
         version: u32,
@@ -248,7 +262,7 @@ enum Request {
     },
 }
 
-/// Serve bounded version-1 requests for settings, runtime snapshots, and private game registration.
+/// Serve bounded version-1 requests for settings, runtime snapshots, games and process actions.
 ///
 /// A successful `register_game` reply returns its session ID and marker token only to that caller.
 fn connection(
@@ -257,6 +271,7 @@ fn connection(
     store: Arc<Mutex<Store>>,
     runtime: Arc<runtime::Runtime>,
     budget: Arc<AtomicUsize>,
+    process_actions_enabled: bool,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -287,7 +302,8 @@ fn connection(
             | Request::Patch { version, .. }
             | Request::GetRuntime { version }
             | Request::SubscribeRuntime { version }
-            | Request::RegisterGame { version, .. } => *version,
+            | Request::RegisterGame { version, .. }
+            | Request::SignalProcess { version, .. } => *version,
         };
         if version != 1 {
             stream.write_all(&error("unsupported_version", "protocol version must be 1"))?;
@@ -300,6 +316,49 @@ fn connection(
                     "game_peer_unavailable",
                     "could not obtain a live game registration peer",
                 ),
+            };
+            stream.write_all(&response)?;
+            continue;
+        }
+        if let Request::SignalProcess {
+            instance,
+            pid,
+            start_time_ticks,
+            signal,
+            ..
+        } = request
+        {
+            let identity = ProcessIdentity {
+                pid,
+                start_time_ticks,
+            };
+            let response = if !process_actions_enabled {
+                error(
+                    "process_action_unavailable",
+                    "process actions require the system helper",
+                )
+            } else if !runtime.authorize_process(&instance, identity, peer.uid) {
+                error(
+                    "process_action_denied",
+                    "process selection is stale or is not owned by your account",
+                )
+            } else {
+                match request_process_signal(peer.uid, identity, signal) {
+                    Ok(()) => Arc::new(b"{\"version\":1,\"type\":\"process_signaled\"}\n".to_vec()),
+                    Err(err) => match err.kind() {
+                        io::ErrorKind::PermissionDenied => error(
+                            "process_action_denied",
+                            "process is unavailable or is not owned by your account",
+                        ),
+                        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
+                            error("invalid_process_action", "invalid process action")
+                        }
+                        _ => error(
+                            "process_action_unavailable",
+                            "the helper could not confirm the process action",
+                        ),
+                    },
+                }
             };
             stream.write_all(&response)?;
             continue;
@@ -380,7 +439,8 @@ fn connection(
             }
             Request::GetRuntime { .. }
             | Request::SubscribeRuntime { .. }
-            | Request::RegisterGame { .. } => unreachable!(),
+            | Request::RegisterGame { .. }
+            | Request::SignalProcess { .. } => unreachable!(),
         }
     }
 }
@@ -404,8 +464,10 @@ fn lock_state(path: &Path) -> io::Result<File> {
 /// that are no longer enrolled.
 fn run(mut options: Options) -> Result<(), String> {
     if options.enrollment_group {
-        options.allowed =
-            activation::enrolled_uids(unsafe { libc::geteuid() }).map_err(|e| e.to_string())?;
+        options.allowed = enrolled_accounts(unsafe { libc::geteuid() })
+            .map_err(|e| e.to_string())?
+            .into_keys()
+            .collect();
     }
     let activated_listener = if options.systemd_socket {
         Some(activation::listener().map_err(|e| e.to_string())?)
@@ -482,8 +544,16 @@ fn run(mut options: Options) -> Result<(), String> {
             runtime.clone(),
             budget.clone(),
         );
+        let process_actions_enabled = options.systemd_socket;
         thread::spawn(move || {
-            let _ = connection(stream, peer, store, runtime, budget);
+            let _ = connection(
+                stream,
+                peer,
+                store,
+                runtime,
+                budget,
+                process_actions_enabled,
+            );
             active.fetch_sub(1, Ordering::SeqCst);
         });
     }

@@ -1,12 +1,15 @@
-//! Provides the PLL-STATUS-001 helper client and privileged AMD scheduler socket service.
+//! Implements the fixed PLL-STATUS-001 socket for privileged scheduler and process operations.
 //!
 //! The non-root daemon owns policy and authenticates the root helper; the helper accepts only its
-//! configured daemon UID and performs typed reads and writes through the Linux scheduler backend.
+//! configured daemon UID and dispatches scheduler operations or vetted process signals.
 //!
 //! # Boundaries
 //!
 //! This module uses the fixed systemd socket endpoint and one bounded versioned frame per
-//! connection. Requests carry typed operation and preference values rather than paths or policy.
+//! connection. Requests carry typed preferences or exact process lifetimes and signals.
+use crate::local_accounts::enrolled_accounts;
+use crate::process_sampler::ProcessIdentity;
+use crate::process_signal::{signal_owned_process, ProcessSignal};
 use crate::scheduler::{Preference, SchedulerBackend};
 use crate::scheduler_linux::LinuxSchedulerBackend;
 use std::io::{self, Read, Write};
@@ -18,6 +21,7 @@ use std::time::Duration;
 const SOCKET_PATH: &str = "/run/processlasso-linux/scheduler.sock";
 const TIMEOUT: Duration = Duration::from_millis(500);
 const MAGIC: [u8; 4] = *b"PLL1";
+const PROCESS_MAGIC: [u8; 4] = *b"PLP1";
 
 /// Daemon-side PLL-STATUS-001 backend; each operation uses an independently authenticated connection.
 pub struct SchedulerHelperBackend;
@@ -29,10 +33,12 @@ impl SchedulerHelperBackend {
 
     /// Send one bounded typed request after authenticating the root helper.
     fn request(&self, operation: u8, value: u8) -> io::Result<u8> {
-        let mut stream = connect_system()?;
-        check_peer(&stream, 0)?;
-        configure_stream(&stream)?;
-        exchange(&mut stream, operation, value)
+        let mut stream = authenticated_helper()?;
+        exchange(
+            &mut stream,
+            &[b'P', b'L', b'L', b'1', operation, value, 0, 0],
+            MAGIC,
+        )
     }
 }
 impl SchedulerBackend for SchedulerHelperBackend {
@@ -47,6 +53,35 @@ impl SchedulerBackend for SchedulerHelperBackend {
         }
         Ok(())
     }
+}
+
+/// Request one typed signal under the authenticated account's UID.
+pub fn request_process_signal(
+    uid: u32,
+    identity: ProcessIdentity,
+    signal: ProcessSignal,
+) -> io::Result<()> {
+    let mut request = [0; 24];
+    request[..4].copy_from_slice(&PROCESS_MAGIC);
+    request[4] = match signal {
+        ProcessSignal::Terminate => 1,
+        ProcessSignal::Kill => 2,
+    };
+    request[8..12].copy_from_slice(&uid.to_le_bytes());
+    request[12..16].copy_from_slice(&identity.pid.to_le_bytes());
+    request[16..24].copy_from_slice(&identity.start_time_ticks.to_le_bytes());
+    if exchange(&mut authenticated_helper()?, &request, PROCESS_MAGIC)? != 0 {
+        return Err(invalid("invalid process signal reply"));
+    }
+    Ok(())
+}
+
+/// Connect only to the root system socket and limit a stalled transaction.
+fn authenticated_helper() -> io::Result<UnixStream> {
+    let stream = connect_system()?;
+    check_peer(&stream, 0)?;
+    configure_stream(&stream)?;
+    Ok(stream)
 }
 
 /// Run the root-only PLL-STATUS-001 helper with a validated inherited listener and owned backend.
@@ -111,7 +146,7 @@ fn connect_system() -> io::Result<UnixStream> {
         if ready == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "scheduler helper connect timed out",
+                "privileged helper connect timed out",
             ));
         }
         if ready < 0 {
@@ -224,7 +259,7 @@ fn check_peer(stream: &UnixStream, expected: u32) -> io::Result<()> {
     if length as usize != mem::size_of_val(&credentials) || credentials.uid != expected {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "scheduler helper peer UID rejected",
+            "privileged helper peer UID rejected",
         ));
     }
     Ok(())
@@ -237,30 +272,28 @@ fn configure_stream(stream: &UnixStream) -> io::Result<()> {
 }
 
 /// Exchange a single fixed frame; EOF delimits the request and prevents trailing commands.
-fn exchange(stream: &mut UnixStream, operation: u8, value: u8) -> io::Result<u8> {
-    stream.write_all(&[
-        MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], operation, value, 0, 0,
-    ])?;
+fn exchange(stream: &mut UnixStream, request: &[u8], magic: [u8; 4]) -> io::Result<u8> {
+    stream.write_all(request)?;
     stream.shutdown(std::net::Shutdown::Write)?;
     let mut reply = [0; 8];
     stream.read_exact(&mut reply)?;
     let mut extra = [0];
-    if stream.read(&mut extra)? != 0 || reply[..4] != MAGIC || reply[6..] != [0, 0] {
-        return Err(invalid("invalid scheduler helper reply"));
+    if stream.read(&mut extra)? != 0 || reply[..4] != magic || reply[6..] != [0, 0] {
+        return Err(invalid("invalid privileged helper reply"));
     }
     match reply[4] {
         0 => Ok(reply[5]),
         1 if reply[5] == 0 => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "scheduler operation denied",
+            "privileged operation denied",
         )),
         2 if reply[5] == 0 => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "scheduler unavailable",
+            "privileged operation unavailable",
         )),
-        3 if reply[5] == 0 => Err(invalid("scheduler operation invalid")),
-        4 if reply[5] == 0 => Err(io::Error::other("scheduler operation failed")),
-        _ => Err(invalid("invalid scheduler helper status")),
+        3 if reply[5] == 0 => Err(invalid("privileged operation invalid")),
+        4 if reply[5] == 0 => Err(io::Error::other("privileged operation failed")),
+        _ => Err(invalid("invalid privileged helper status")),
     }
 }
 
@@ -272,21 +305,34 @@ fn serve_connection(
 ) -> io::Result<()> {
     check_peer(stream, daemon_uid)?;
     configure_stream(stream)?;
-    serve_frame(stream, backend)
+    serve_frame(stream, backend, |uid, identity, signal| {
+        let enrolled = enrolled_accounts(daemon_uid)?;
+        let gid = *enrolled.get(&uid).ok_or(io::ErrorKind::PermissionDenied)?;
+        signal_owned_process(identity, uid, gid, signal)
+    })
 }
 
 /// Validate one complete request and emit one fixed response using an already authenticated stream.
 fn serve_frame(
     stream: &mut (impl Read + Write),
     backend: &mut impl SchedulerBackend,
+    signal_process: impl FnOnce(u32, ProcessIdentity, ProcessSignal) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut request = [0; 8];
-    stream.read_exact(&mut request)?;
+    let mut request = [0; 24];
+    stream.read_exact(&mut request[..8])?;
+    let magic: [u8; 4] = request[..4].try_into().unwrap();
+    if magic == PROCESS_MAGIC {
+        stream.read_exact(&mut request[8..])?;
+    }
     let mut extra = [0];
     if stream.read(&mut extra)? != 0 {
-        return Err(invalid("trailing scheduler request"));
+        return Err(invalid("trailing privileged request"));
     }
-    let result = execute(request, backend);
+    let result = if magic == PROCESS_MAGIC {
+        execute_process(request, signal_process).map(|()| 0)
+    } else {
+        execute(request[..8].try_into().unwrap(), backend)
+    };
     let (status, value) = match result {
         Ok(value) => (0, value),
         Err(error) => (
@@ -299,7 +345,33 @@ fn serve_frame(
             0,
         ),
     };
-    stream.write_all(&[MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], status, value, 0, 0])
+    stream.write_all(&[magic[0], magic[1], magic[2], magic[3], status, value, 0, 0])
+}
+
+/// Decode a full process frame before consulting account or process state.
+fn execute_process(
+    request: [u8; 24],
+    perform: impl FnOnce(u32, ProcessIdentity, ProcessSignal) -> io::Result<()>,
+) -> io::Result<()> {
+    let signal = match (request[4], &request[5..8]) {
+        (1, [0, 0, 0]) => ProcessSignal::Terminate,
+        (2, [0, 0, 0]) => ProcessSignal::Kill,
+        _ => return Err(invalid("invalid process signal")),
+    };
+    let uid = u32::from_le_bytes(request[8..12].try_into().unwrap());
+    let pid = u32::from_le_bytes(request[12..16].try_into().unwrap());
+    let start_time_ticks = u64::from_le_bytes(request[16..24].try_into().unwrap());
+    if uid == 0 || uid == u32::MAX || pid == 0 || pid > i32::MAX as u32 {
+        return Err(invalid("invalid process signal identity"));
+    }
+    perform(
+        uid,
+        ProcessIdentity {
+            pid,
+            start_time_ticks,
+        },
+        signal,
+    )
 }
 
 /// Decode the complete versioned request before any backend side effect.
@@ -409,7 +481,10 @@ mod tests {
                 mode: Preference::Cache,
                 writes: 0,
             };
-            serve_frame(&mut wire, &mut backend).unwrap();
+            serve_frame(&mut wire, &mut backend, |_, _, _| {
+                panic!("unexpected process action")
+            })
+            .unwrap();
             assert_eq!(wire.output, [b'P', b'L', b'L', b'1', 0, expected, 0, 0]);
             assert_eq!(backend.writes, usize::from(operation == 2));
         }
@@ -429,11 +504,66 @@ mod tests {
                 mode: Preference::Cache,
                 writes: 0,
             };
-            assert!(serve_frame(&mut wire, &mut backend).is_err());
+            assert!(serve_frame(&mut wire, &mut backend, |_, _, _| panic!(
+                "unexpected process action"
+            ))
+            .is_err());
             assert_eq!(backend.writes, 0);
             assert!(wire.output.is_empty());
         }
     }
+    #[test]
+    /// A process frame dispatches exactly the encoded UID and lifetime; malformed requests do nothing.
+    fn typed_process_frame() {
+        let mut frame = b"PLP1\x01\0\0\0".to_vec();
+        frame.extend(1001u32.to_le_bytes());
+        frame.extend(52u32.to_le_bytes());
+        frame.extend(9876543210u64.to_le_bytes());
+        let mut backend = Backend {
+            mode: Preference::Cache,
+            writes: 0,
+        };
+        let mut wire = Wire {
+            input: io::Cursor::new(frame.clone()),
+            output: vec![],
+        };
+        serve_frame(&mut wire, &mut backend, |uid, identity, signal| {
+            assert_eq!(uid, 1001);
+            assert_eq!(
+                identity,
+                ProcessIdentity {
+                    pid: 52,
+                    start_time_ticks: 9876543210
+                }
+            );
+            assert!(matches!(signal, ProcessSignal::Terminate));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(wire.output, b"PLP1\0\0\0\0");
+        assert_eq!(backend.writes, 0);
+        for input in [frame[..23].to_vec(), [frame.clone(), vec![0]].concat()] {
+            let mut wire = Wire {
+                input: io::Cursor::new(input),
+                output: vec![],
+            };
+            assert!(serve_frame(&mut wire, &mut backend, |_, _, _| panic!(
+                "invalid process frame executed"
+            ))
+            .is_err());
+        }
+        frame[5] = 1;
+        let mut wire = Wire {
+            input: io::Cursor::new(frame),
+            output: vec![],
+        };
+        serve_frame(&mut wire, &mut backend, |_, _, _| {
+            panic!("reserved bytes executed")
+        })
+        .unwrap();
+        assert_eq!(wire.output, b"PLP1\x03\0\0\0");
+    }
+
     #[test]
     /// Kernel credentials reject a foreign UID before any backend access.
     fn foreign_uid_rejected() {

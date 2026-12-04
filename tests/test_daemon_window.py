@@ -7,7 +7,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from daemon_client import (
     DaemonGame, DaemonHardware, DaemonProcess, DaemonScheduler, RuntimeSnapshot,
@@ -22,17 +22,23 @@ class FakeBridge(QObject):
     runtime_received = pyqtSignal(object)
     status_changed = pyqtSignal(str)
     settings_result = pyqtSignal(object)
+    process_signal_result = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
         self.stopped = False
         self.requests = []
+        self.process_requests = []
 
     def start(self):
         self.status_changed.emit("connected")
 
     def stop(self):
         self.stopped = True
+
+    def submit_process_signal(self, instance, process, signal):
+        self.process_requests.append((instance, process, signal))
+        return True
 
     def submit_settings(self, revision, changes):
         self.requests.append((revision, changes))
@@ -111,6 +117,18 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(self.window.processes.rowCount(), 0)
         self.assertIn("unavailable", self.window.process_status.text())
         self.assertEqual(self.window.cpu._history, [4.0])
+
+    def test_process_action_keeps_its_captured_identity_across_restart(self):
+        process = DaemonProcess(54, 430, 2, "<test>", (1000,) * 4, 5, 2**21, 65.5)
+        def confirm_after_restart():
+            self.bridge.runtime_received.emit(RuntimeSnapshot("new", 1, 0, ()))
+            return QMessageBox.StandardButton.Yes
+
+        with mock.patch.object(QMessageBox, "exec", side_effect=confirm_after_restart):
+            self.window._confirm_signal("old", process, "terminate")
+        self.assertEqual(self.bridge.process_requests, [("old", process, "terminate")])
+        self.bridge.process_signal_result.emit(PermissionError("Stale process selection"))
+        self.assertIn("Stale process selection", self.window.action_status.text())
 
     def test_shared_startup_uses_no_legacy_backend(self):
         for argv, installed in [

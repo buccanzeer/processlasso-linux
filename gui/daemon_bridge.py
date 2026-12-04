@@ -1,11 +1,11 @@
 """PLL-STATUS-001: deliver daemon settings and runtime to a Qt client.
 
 Two interruptible workers consume daemon streams and coalesce unread snapshots;
-a third worker handles one revisioned settings edit at a time. A Qt timer emits
-the latest stream values and completed edit results on the object's thread.
+a third worker handles one settings edit or process action at a time. A Qt timer emits
+the latest stream values and completed request results on the object's thread.
 
 Boundaries:
-- DaemonClient is the bridge's transport for daemon state and settings edits.
+- DaemonClient is the bridge's transport for shared state and user requests.
 - The bridge has no local backend fallback.
 """
 
@@ -18,10 +18,10 @@ from daemon_client import DaemonClient
 
 
 class DaemonBridge(QObject):
-    """Own two interruptible subscriptions and one edit slot for a GUI client.
+    """Own two interruptible subscriptions and one request slot for a GUI client.
 
     Public methods run on the QObject's thread. Signals carry daemon snapshots
-    unchanged; settings_result carries a committed snapshot or the exception.
+    unchanged. Each request type emits its own result signal with the value or exception.
     PLL-STATUS-001 keeps network work off Qt and coalesces unread stream samples.
     """
 
@@ -29,6 +29,7 @@ class DaemonBridge(QObject):
     runtime_received = pyqtSignal(object)
     status_changed = pyqtSignal(str)
     settings_result = pyqtSignal(object)
+    process_signal_result = pyqtSignal(object)
 
     def __init__(self, client=None, parent=None):
         """Accept an injectable DaemonClient and optional Qt parent."""
@@ -60,14 +61,14 @@ class DaemonBridge(QObject):
             threading.Thread(target=self._subscribe, args=(kind,), daemon=True)
             for kind in ("settings", "runtime")
         ]
-        self._threads.append(threading.Thread(target=self._edit, daemon=True))
+        self._threads.append(threading.Thread(target=self._perform_request, daemon=True))
         for thread in self._threads:
             thread.start()
         self._timer.start()
         self._set_status("connecting")
 
     def stop(self):
-        """Interrupt idle reads, discard edits, and join timeout-bounded work."""
+        """Interrupt idle reads, discard pending requests, and join timeout-bounded work."""
         self._timer.stop()
         with self._condition:
             self._stop.set()
@@ -90,10 +91,18 @@ class DaemonBridge(QObject):
 
     def submit_settings(self, base_revision, changes):
         """Copy one revisioned edit into the slot; return False when unavailable."""
+        return self._submit("settings", base_revision, deepcopy(changes))
+
+    def submit_process_signal(self, instance, process, signal):
+        """Queue a signal for an immutable daemon process selection."""
+        return self._submit("process", instance, process, signal)
+
+    def _submit(self, kind, *arguments):
+        """Accept one request only while both streams are connected."""
         with self._condition:
             if self._stop.is_set() or len(self._connected) != 2 or self._busy:
                 return False
-            self._request = (base_revision, deepcopy(changes))
+            self._request = (kind, arguments)
             self._busy = True
             self._condition.notify_all()
             return True
@@ -123,8 +132,7 @@ class DaemonBridge(QObject):
                     if not self._stop.is_set():
                         raise ConnectionError("Daemon subscription ended")
             except Exception:
-                # Errors are reflected by connection state; edits preserve their
-                # own exact exception through settings_result.
+                # Stream errors affect connection state. Request errors go to the caller.
                 pass
             finally:
                 with self._condition:
@@ -133,27 +141,33 @@ class DaemonBridge(QObject):
                     if not self._stop.is_set():
                         self._desired_status = "disconnected"
                         if self._request is not None:
+                            request_kind, _ = self._request
                             self._request = None
-                            self._result = ConnectionError("Daemon disconnected before settings edit")
+                            self._result = (request_kind, ConnectionError(
+                                "Daemon disconnected before sending the request"
+                            ))
             if self._stop.wait(backoff):
                 break
             backoff = min(2.0, backoff * 2)
 
-    def _edit(self):
-        """Perform queued edits once and retain results until Qt drains them."""
+    def _perform_request(self):
+        """Perform queued requests once and retain results until Qt drains them."""
         while True:
             with self._condition:
                 self._condition.wait_for(lambda: self._stop.is_set() or self._request is not None)
                 if self._stop.is_set():
                     return
-                request, self._request = self._request, None
+                (kind, arguments), self._request = self._request, None
             try:
-                result = self._client.patch_settings(*request)
+                if kind == "settings":
+                    result = self._client.patch_settings(*arguments)
+                else:
+                    result = self._client.signal_process(*arguments)
             except Exception as exc:
                 result = exc
             with self._condition:
                 if not self._stop.is_set():
-                    self._result = result
+                    self._result = (kind, result)
 
     def _set_status(self, status):
         """Emit a connection status only when its visible value changes."""
@@ -162,7 +176,7 @@ class DaemonBridge(QObject):
             self.status_changed.emit(status)
 
     def _drain(self):
-        """Emit the latest samples and single edit result on the Qt thread."""
+        """Emit the latest samples and completed request result on the Qt thread."""
         with self._condition:
             if self._stop.is_set():
                 return
@@ -177,4 +191,6 @@ class DaemonBridge(QObject):
         if not self._stop.is_set() and "runtime" in latest:
             self.runtime_received.emit(latest["runtime"])
         if not self._stop.is_set() and result is not None:
-            self.settings_result.emit(result)
+            kind, value = result
+            output = self.settings_result if kind == "settings" else self.process_signal_result
+            output.emit(value)

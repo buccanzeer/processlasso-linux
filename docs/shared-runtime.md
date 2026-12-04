@@ -7,8 +7,9 @@ and legacy cutover are pending. Sampling continues while all clients are disconn
 ## Settings protocol
 
 The daemon accepts newline-delimited JSON version 1 on a local Unix socket. Each request is one
-JSON object followed by `\n`, with `version: 1` and a `type` of `get`, `subscribe`, `patch`, or
-`register_game`.
+JSON object followed by `\n`, with `version: 1` and a `type` selecting the request. Settings use
+`get`, `subscribe`, and `patch`. The runtime also accepts `get_runtime`, `subscribe_runtime`,
+`register_game`, and `signal_process`.
 Requests are limited to 1 MiB excluding the newline. Responses are newline-delimited JSON and
 include a version and response type. Unsupported versions, malformed requests, oversized input,
 and unauthorized peers receive protocol errors.
@@ -166,8 +167,7 @@ refreshes. The socket unit owns the endpoint and remains available across daemon
 
 The daemon requests scheduler writes through the root helper at the fixed
 `/run/processlasso-linux/scheduler.sock` socket. The helper accepts requests only from the configured
-daemon UID, and the daemon authenticates the helper as root. The helper supports scheduler reads and
-applies only, and systemd owns its listening socket.
+daemon UID, and the daemon authenticates the helper as root. Systemd owns its listening socket.
 
 The daemon's `--runtime-state-dir DIR` option selects boot-local `sessions.json` and
 `scheduler.json` ledgers beneath an existing directory. Without the option, development startup
@@ -175,6 +175,29 @@ keeps the current sibling-file locations derived from `--state`. The service sto
 under `/var/lib/processlasso-linux` and boot-local ledgers under `/run/processlasso-linux/state`.
 `RuntimeDirectoryPreserve=yes` retains runtime state across daemon stops and starts in the same boot.
 The daemon uses the runtime directory supplied by systemd and does not create it. [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RuntimeDirectoryPreserve=)
+
+## Manual process actions
+
+In the shared desktop's Processes tab, right-click a process owned by your account and choose
+**Terminate process** or **Force kill process**. Confirm the action in the dialog. The desktop sends
+the daemon `instance`, `pid`, and `start_time_ticks` from the selected sample. A `signal_process`
+request accepts `terminate` or `kill` in `signal` and receives `process_signaled` on success. The
+daemon authorizes the request against its current sample and the kernel-authenticated account.
+
+For each action, the privileged helper rechecks local enrollment and opens a pidfd before verifying
+the live process lifetime and all four Linux UID fields. A short-lived child drops its groups,
+adopts the account's UID and primary GID, clears its capabilities, and sends SIGTERM or SIGKILL
+through the pidfd. The child closes inherited service sockets and has a kernel-enforced deadline
+so a stopped worker cannot indefinitely stall other requests. The kernel checks ordinary signal permission at delivery. The pidfd prevents a
+recycled PID from receiving the request. Processes can change their credentials after the userspace
+ownership check, so kernel signal permission is the final authority at delivery.
+[Linux pidfd_send_signal](https://www.kernel.org/pub/linux/docs/man-pages/book/man-pages-6.16.pdf#page=662)
+
+Standalone development mode can display samples and edit settings. Process actions require the
+system service and helper. The desktop never automatically retries a signal when its result is
+uncertain.
+
+## Shared launcher
 
 The game launcher can select shared-runtime behavior with `--daemon`. An installed mode marker can
 enable it by default. `--review-shared-overrides` interactively reviews shared launch overrides and
@@ -193,8 +216,8 @@ The Shared settings tab exposes the committed settings as JSON. Edit the documen
 **Save shared settings** to publish a new revision. Settings committed by other accounts appear live.
 If another account saves while you edit, the editor keeps your draft and the daemon rejects a save
 based on the previous revision. Copy your changes before selecting **Discard draft and load latest**.
-The shared preview currently provides process and game monitoring and settings editing. Process
-actions, structured settings controls, and the tray interface are still pending.
+Structured settings controls, process priority and affinity controls, and the tray interface are
+still pending.
 
 ## Staging and isolated activation check
 
@@ -211,11 +234,13 @@ bash scripts/stage-shared-runtime.sh "$package_root" daemon/target/release
 The activation smoke check creates a private user and mount namespace and uses subordinate UID/GID
 mappings. Run it as a regular user from the repository root. It checks root-owned socket activation,
 operation under the dedicated non-root service UID, daemon enrollment and socket group permissions,
-and state preservation across a daemon restart.
+and state preservation across a daemon restart. When given the helper binary, it also checks
+signals to disposable same-account processes and rejects stale, foreign, and unenrolled actions.
 
 ```sh
 PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private \
-    python tests/daemon_activation_smoke.py daemon/target/release/processlasso-daemon
+    python tests/daemon_activation_smoke.py daemon/target/release/processlasso-daemon \
+    daemon/target/release/processlasso-privileged
 ```
 
 These commands build and stage files and run the isolated smoke fixture. Production deployment is

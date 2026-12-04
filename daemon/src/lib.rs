@@ -12,6 +12,7 @@
 pub mod hardware;
 pub mod local_accounts;
 pub mod process_sampler;
+pub mod process_signal;
 pub mod scheduler;
 pub mod scheduler_helper;
 pub mod scheduler_linux;

@@ -16,7 +16,7 @@ use crate::{
 };
 use processlasso_daemon::{
     hardware::{HardwareSample, LinuxHardwareSampler},
-    process_sampler::{LinuxProcessSampler, ProcessSample},
+    process_sampler::{LinuxProcessSampler, ProcessIdentity, ProcessSample},
     scheduler_helper::SchedulerHelperBackend,
     sessions::{PublicSession, Registration, SessionRegistry, MAX_SESSION_NAME_BYTES},
 };
@@ -37,10 +37,29 @@ const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Latest immutable publication and effective cadence for the single sampler owner.
 pub(crate) struct Runtime {
-    latest: Mutex<(u64, Arc<Vec<u8>>)>,
+    instance: Arc<str>,
+    latest: Mutex<Publication>,
     published: Condvar,
     inputs: Mutex<RuntimeInputs>,
     changed: Condvar,
+}
+
+/// Publish the frame and its process-action eligibility from the same completed scan.
+struct Publication {
+    generation: u64,
+    frame: Arc<Vec<u8>>,
+    owners: HashMap<ProcessIdentity, u32>,
+}
+
+fn process_owners(samples: Option<&[ProcessSample]>) -> HashMap<ProcessIdentity, u32> {
+    samples
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|sample| {
+            let uid = sample.uids[0];
+            (!sample.is_zombie && sample.uids == [uid; 4]).then_some((sample.identity, uid))
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -228,7 +247,11 @@ impl Runtime {
     ) -> io::Result<Arc<Self>> {
         let mut random = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
-        let instance: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let instance: Arc<str> = random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            .into();
         let mut sampler = LinuxProcessSampler::system()?;
         let mut hardware = LinuxHardwareSampler::system();
         let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
@@ -242,9 +265,10 @@ impl Runtime {
         let samples = sampler.sample().ok();
         let games_verified = reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
         let runtime = Arc::new(Self {
-            latest: Mutex::new((
-                1,
-                encode(Frame {
+            instance: instance.clone(),
+            latest: Mutex::new(Publication {
+                generation: 1,
+                frame: encode(Frame {
                     version: 1,
                     kind: "runtime",
                     instance: &instance,
@@ -261,7 +285,8 @@ impl Runtime {
                         games_verified,
                     ),
                 }),
-            )),
+                owners: process_owners(samples.as_deref()),
+            }),
             published: Condvar::new(),
             inputs: Mutex::new(RuntimeInputs {
                 settings: PollingSettings {
@@ -355,7 +380,12 @@ impl Runtime {
                             games_verified,
                         ),
                     });
-                    *worker.latest.lock().unwrap() = (generation, frame);
+                    let publication = Publication {
+                        generation,
+                        frame,
+                        owners: process_owners(samples.as_deref()),
+                    };
+                    *worker.latest.lock().unwrap() = publication;
                     worker.published.notify_all();
                     next_poll = Instant::now() + last_interval;
                 }
@@ -428,19 +458,32 @@ impl Runtime {
             })
     }
 
+    /// Reject selections from a prior daemon instance or an unverified process lifetime.
+    pub(crate) fn authorize_process(
+        &self,
+        instance: &str,
+        identity: ProcessIdentity,
+        uid: u32,
+    ) -> bool {
+        instance == &*self.instance
+            && self.latest.lock().unwrap().owners.get(&identity) == Some(&uid)
+    }
+
     /// Return the current shared frame, waiting up to one second when `after` is still current.
     ///
     /// The result is the latest complete generation, so a caller may skip intermediate frames.
     pub(crate) fn latest(&self, after: Option<u64>) -> (u64, Arc<Vec<u8>>) {
         let mut latest = self.latest.lock().unwrap();
-        if after == Some(latest.0) {
+        if after == Some(latest.generation) {
             latest = self
                 .published
-                .wait_timeout_while(latest, Duration::from_secs(1), |v| Some(v.0) == after)
+                .wait_timeout_while(latest, Duration::from_secs(1), |v| {
+                    Some(v.generation) == after
+                })
                 .unwrap()
                 .0;
         }
-        latest.clone()
+        (latest.generation, latest.frame.clone())
     }
 }
 
