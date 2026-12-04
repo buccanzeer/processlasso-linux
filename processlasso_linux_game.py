@@ -15,7 +15,9 @@ import psutil
 from game_focus import start_focus_helper
 from feature_flags import feature_enabled, feature_enabled_from_disk
 from daemon_client import DaemonProtocolError, SettingsRejected
-from daemon_launch import daemon_mode_configured, prepare_shared_launch, review_shared_overrides
+from daemon_launch import (
+    apply_shared_placement, daemon_mode_configured, prepare_shared_launch, review_shared_overrides,
+)
 
 from game_mode import (
     MARKER_ENV,
@@ -56,7 +58,7 @@ def _request(argv, profile=None):
 
 
 def _request_shared(argv, profile):
-    """Try the daemon once and preserve an ordinary launch on failure."""
+    """Prepare a shared launch and preserve ordinary execution on failure."""
     try:
         return prepare_shared_launch(argv, os.environ, profile)
     except (OSError, DaemonProtocolError, SettingsRejected, ValueError, KeyError, TypeError, AttributeError):
@@ -111,6 +113,8 @@ def main(arguments=None):
         os.environ.pop(MARKER_ENV, None)
         shared = _request_shared(command, args.profile)
         if shared is not None:
+            for error in apply_shared_placement(shared.placement):
+                print(f"processlasso-linux-game: {error}", file=sys.stderr)
             if shared.warning:
                 print(f"processlasso-linux-game: {shared.warning}", file=sys.stderr)
             if shared.overrides is not None:

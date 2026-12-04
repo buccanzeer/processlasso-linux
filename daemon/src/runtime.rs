@@ -80,7 +80,7 @@ struct RegisterGame {
     peer_fd: OwnedFd,
     name: String,
     deadline: Instant,
-    reply: mpsc::SyncSender<Arc<Vec<u8>>>,
+    reply: mpsc::SyncSender<Result<Registration, Arc<Vec<u8>>>>,
 }
 
 impl RegisterGame {
@@ -324,27 +324,18 @@ impl Runtime {
                         (current.settings, std::mem::take(&mut current.registrations))
                     };
                     for registration in pending {
-                        let frame = match registration.register(&sampler, &mut sessions) {
-                            Ok(registered) => {
-                                // A verified, newly registered root proves positive demand even
-                                // when some other game memberships need the next full scan.
-                                scheduler.reconcile(
-                                    settings.revision,
-                                    settings.scheduler,
-                                    &sessions,
-                                    true,
-                                );
-                                let mut frame = serde_json::to_vec(&serde_json::json!({
-                                    "version": 1, "type": "game_registered",
-                                    "id": registered.id, "token": registered.token,
-                                }))
-                                .expect("registration response is serializable");
-                                frame.push(b'\n');
-                                Arc::new(frame)
-                            }
-                            Err(frame) => frame,
-                        };
-                        let _ = registration.reply.send(frame);
+                        let result = registration.register(&sampler, &mut sessions);
+                        if result.is_ok() {
+                            // A newly registered root confirms game demand even when other
+                            // memberships need the next full scan.
+                            scheduler.reconcile(
+                                settings.revision,
+                                settings.scheduler,
+                                &sessions,
+                                true,
+                            );
+                        }
+                        let _ = registration.reply.send(result);
                     }
                     // Registration wakes leave the nominal process scan deadline alone.
                     if settings.interval == last_interval
@@ -427,16 +418,16 @@ impl Runtime {
         pid: u32,
         peer_fd: OwnedFd,
         name: String,
-    ) -> Arc<Vec<u8>> {
+    ) -> Result<Registration, Arc<Vec<u8>>> {
         if name.len() > MAX_SESSION_NAME_BYTES {
-            return error("invalid_game", "game name exceeds limit");
+            return Err(error("invalid_game", "game name exceeds limit"));
         }
         let deadline = Instant::now() + REGISTRATION_TIMEOUT;
         let (reply, result) = mpsc::sync_channel(1);
         {
             let mut inputs = self.inputs.lock().unwrap();
             if inputs.registrations.len() >= MAX_PENDING_REGISTRATIONS {
-                return error("busy", "game registration queue is full");
+                return Err(error("busy", "game registration queue is full"));
             }
             inputs.registrations.push_back(RegisterGame {
                 uid,
@@ -451,10 +442,10 @@ impl Runtime {
         result
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|_| {
-                error(
+                Err(error(
                     "game_registration_timeout",
                     "game registration result unavailable",
-                )
+                ))
             })
     }
 

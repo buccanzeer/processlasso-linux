@@ -14,9 +14,11 @@
 //! stale development socket before restarting. Production adopts the manager-owned listening socket
 //! and snapshots root-managed local enrollment before starting workers.
 mod activation;
+mod launch_placement;
 mod runtime;
 mod scheduler_runtime;
 mod settings;
+use launch_placement::LaunchPlacementRequest;
 use processlasso_daemon::{
     local_accounts::{enrolled_accounts, ENROLLMENT_GROUP},
     process_sampler::ProcessIdentity,
@@ -245,7 +247,11 @@ enum Request {
     #[serde(rename = "subscribe_runtime")]
     SubscribeRuntime { version: u32 },
     #[serde(rename = "register_game")]
-    RegisterGame { version: u32, name: String },
+    RegisterGame {
+        version: u32,
+        name: String,
+        placement: Option<LaunchPlacementRequest>,
+    },
     #[serde(rename = "signal_process")]
     SignalProcess {
         version: u32,
@@ -309,15 +315,48 @@ fn connection(
             stream.write_all(&error("unsupported_version", "protocol version must be 1"))?;
             continue;
         }
-        if let Request::RegisterGame { name, .. } = request {
-            let response = match peer_pidfd(&stream) {
-                Ok(fd) => runtime.register_game(peer.uid, peer.pid, fd, name),
-                Err(_) => error(
-                    "game_peer_unavailable",
-                    "could not obtain a live game registration peer",
-                ),
+        if let Request::RegisterGame {
+            name, placement, ..
+        } = request
+        {
+            let placement = if let Some(request) = placement {
+                let result = {
+                    let locked = store.lock().unwrap();
+                    launch_placement::prepare(&locked.saved, &request)
+                };
+                match result {
+                    Ok(placement) => Some(placement),
+                    Err(response) => {
+                        stream.write_all(&response)?;
+                        continue;
+                    }
+                }
+            } else {
+                None
             };
-            stream.write_all(&response)?;
+            let registration = peer_pidfd(&stream)
+                .map_err(|_| {
+                    error(
+                        "game_peer_unavailable",
+                        "could not obtain a live game registration peer",
+                    )
+                })
+                .and_then(|fd| runtime.register_game(peer.uid, peer.pid, fd, name));
+            match registration {
+                Ok(registered) => {
+                    let mut payload = serde_json::json!({
+                        "version": 1, "type": "game_registered",
+                        "id": registered.id, "token": registered.token,
+                    });
+                    if let Some(placement) = placement {
+                        payload["placement"] = serde_json::json!(placement);
+                    }
+                    let mut frame = serde_json::to_vec(&payload)?;
+                    frame.push(b'\n');
+                    stream.write_all(&frame)?;
+                }
+                Err(response) => stream.write_all(&response)?,
+            }
             continue;
         }
         if let Request::SignalProcess {

@@ -17,6 +17,8 @@ from daemon_client import (
     DaemonProtocolError,
     DaemonScheduler,
     GameRegistration,
+    LaunchNice,
+    LaunchPlacement,
     RuntimeSnapshot,
     SettingsConflict,
     SettingsRejected,
@@ -194,6 +196,25 @@ class DaemonClientTests(unittest.TestCase):
         received = self.serve(response("game_registered", id="game-id", token="marker"))
         self.assertEqual(self.client.register_game("Game"), GameRegistration("game-id", "marker"))
         self.assertEqual(received.get(timeout=2), {"version": 1, "type": "register_game", "name": "Game"})
+
+    def test_game_registration_requests_typed_placement_without_launch_details(self):
+        received = self.serve(response("game_registered", id="game-id", token="marker", placement={
+            "affinity": [3, 7], "nice": {"type": "offset", "offset": 3, "floor": -15, "ceiling": 19},
+            "warnings": [],
+        }))
+        reply = self.client.register_game("Game", settings_revision=5, profile_id="known")
+        self.assertEqual(reply.placement, LaunchPlacement(frozenset({3, 7}), LaunchNice("offset", 3)))
+        self.assertEqual(received.get(timeout=2), {
+            "version": 1, "type": "register_game", "name": "Game",
+            "placement": {"settings_revision": 5, "profile_id": "known"},
+        })
+
+    def test_game_registration_rejects_malformed_placement(self):
+        self.serve(response("game_registered", id="game-id", token="marker", placement={
+            "affinity": [True], "nice": None, "warnings": [],
+        }))
+        with self.assertRaises(DaemonProtocolError):
+            self.client.register_game("Game", settings_revision=0)
 
     def test_runtime_decodes_only_public_game_fields(self):
         self.serve(response("runtime", instance="daemon-instance", generation=2,

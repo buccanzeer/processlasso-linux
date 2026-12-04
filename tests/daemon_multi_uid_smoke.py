@@ -45,6 +45,13 @@ def serve_client(uid, socket_path, channel, enrolled):
                     channel.send(("update", next(updates)))
                 elif operation == "runtime":
                     channel.send(("runtime", client.get_runtime()))
+                elif operation[0] == "register_stale":
+                    try:
+                        client.register_game("Stale launch", settings_revision=operation[1])
+                    except SettingsRejected as exc:
+                        channel.send(("rejected", exc.code))
+                    else:
+                        channel.send(("error", "stale launch registered"))
                 elif operation[0] == "register":
                     reply = client.register_game(operation[1])
                     channel.send(("game", (reply.id, os.getuid(), os.getpid())))
@@ -117,8 +124,19 @@ def run_game_wrapper(uid, socket_path):
 
 def verify_real_launcher(context, uid, socket_path, observer, revision):
     # An unapproved `false` wrapper would exit immediately if executed.
-    observer.send((revision, {"game_mode": {"wrappers": ["/usr/bin/false"]}}))
+    selected_cpu = min(os.sched_getaffinity(0))
+    inherited_nice = os.getpriority(os.PRIO_PROCESS, 0)
+    expected_nice = max(-15, min(19, inherited_nice + 3))
+    observer.send((revision, {"game_mode": {
+        "wrappers": ["/usr/bin/false"], "nice": inherited_nice, "games": [{
+            "id": "launch-placement", "name": "sleep", "executable_aliases": ["sleep"],
+            "affinity": str(selected_cpu), "nice": {"type": "offset", "offset": 3},
+        }],
+    }}))
     saved = receive(observer, "committed")
+    observer.send(("register_stale", revision))
+    assert receive(observer, "rejected") == "launch_settings_changed"
+    verify_shared_generation([observer], saved.revision)
     child = context.Process(target=run_game_wrapper, args=(uid, socket_path))
     child.start()
     try:
@@ -126,10 +144,16 @@ def verify_real_launcher(context, uid, socket_path, observer, revision):
         while child.is_alive() and time.monotonic() < deadline:
             observer.send("runtime")
             runtime = receive(observer, "runtime")
-            if runtime.games_verified and any(
+            executed = any(
+                process.pid == child.pid and process.comm == "sleep"
+                for process in runtime.processes or ()
+            )
+            if executed and runtime.games_verified and any(
                 game.owner_uid == uid and game.root_pid == child.pid and game.name == "sleep"
                 for game in runtime.games
             ):
+                assert os.sched_getaffinity(child.pid) == {selected_cpu}
+                assert os.getpriority(os.PRIO_PROCESS, child.pid) == expected_nice
                 break
             time.sleep(0.05)
         else:
@@ -238,7 +262,7 @@ def check_shared_runtime(binary):
             returning.send("stop")
     print("Three authenticated UIDs shared settings and a runtime generation. Fourth UID denied. "
           "Restart retained settings and two live games. Each exit was published. "
-          "The ordinary launcher registered and skipped an unapproved wrapper.")
+          "The ordinary launcher inherited shared placement and skipped an unapproved wrapper.")
 
 
 if __name__ == "__main__":

@@ -202,8 +202,20 @@ uncertain.
 The game launcher can select shared-runtime behavior with `--daemon`. An installed mode marker can
 enable it by default. `--review-shared-overrides` interactively reviews shared launch overrides and
 records account-local approval. Launches proceed without overrides until the account approves the
-exact effective arguments and environment values. Launch commands, Steam/Proton setup, MFG preparation, and
-desktop focus remain in the launching account. Shared affinity and nice enforcement remain pending.
+exact effective arguments and environment values. Launch commands, Steam/Proton setup, MFG preparation,
+and desktop focus remain in the launching account.
+
+For placement, the launcher resolves the game identity locally, then includes the saved settings revision
+and the matching stored profile ID in its private `register_game` request. The daemon selects the effective
+affinity and nice values from that revision. If another account saved in the meantime, the launcher reloads
+settings and retries once before proceeding normally. The command, environment, and local approval details
+stay in the launching account.
+
+The wrapper applies the daemon's placement to itself before exec so the game inherits it. Offsets use the
+wrapper's inherited nice value. Affinity must read back as the requested mask. If Linux narrows the mask,
+the wrapper attempts to restore its inherited affinity and reports the result. Missing CPUs and denied
+priority changes are reported while the game still launches. These are one-time launch settings. Policy
+enforcement for already-running processes remains pending.
 
 ## Shared desktop preview
 
@@ -260,8 +272,9 @@ The optional multi-account smoke test uses a disposable user namespace with subo
 GID mappings. Three distinct kernel-authenticated UIDs save revisions, receive live updates, and
 observe an identical process and hardware generation. A fourth UID is denied. Two overlapping games
 owned by different accounts survive a daemon restart while their processes stay live. Each exit is
-then published. Restart retains the committed revision and exposes a new runtime instance identifier.
-Run as a regular user from the repository root.
+then published. Restart retains the committed revision and exposes a new runtime instance identifier. The actual launcher
+test rejects a stale registration, then verifies that a game inherits the selected profile's affinity and nice
+while skipping an executable override without local approval. Run as a regular user from the repository root.
 
 ```sh
 PYTHONPATH=. unshare --map-root-user --map-subids python tests/daemon_multi_uid_smoke.py \

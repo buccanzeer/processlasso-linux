@@ -168,7 +168,11 @@ fn validate(sections: &Map<String, Value>) -> Result<(), String> {
                 ("game_mode", "games") => val
                     .as_array()
                     .is_some_and(|a| a.iter().all(Value::is_object)),
-                ("game_mode", "nice") => val.is_null() || val.is_object(),
+                ("game_mode", "nice") => {
+                    val.is_null()
+                        || val.is_object()
+                        || val.as_i64().is_some_and(|nice| (-20..=19).contains(&nice))
+                }
                 ("game_mode", "ccd_preference") | ("scheduler", "normal_preference") => {
                     val.is_null() || matches!(val.as_str(), Some("cache" | "frequency"))
                 }

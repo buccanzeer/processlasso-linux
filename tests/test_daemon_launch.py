@@ -6,8 +6,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from daemon_client import GameRegistration, SettingsSnapshot
-from daemon_launch import LaunchApprovals, LaunchOverrides, prepare_shared_launch, review_shared_overrides
+from daemon_client import GameRegistration, LaunchNice, LaunchPlacement, SettingsRejected, SettingsSnapshot
+from daemon_launch import (
+    LaunchApprovals, LaunchOverrides, apply_shared_placement, prepare_shared_launch, review_shared_overrides,
+)
 from game_mode import MARKER_ENV
 import processlasso_linux_game as launcher
 
@@ -26,17 +28,75 @@ class SharedLaunchTests(unittest.TestCase):
         return prepare_shared_launch(["/private/path/ExampleGame"], {"PRIVATE": "secret"},
                                      client=self.client, approvals=self.approvals)
 
-    def test_overrides_require_local_exact_approval_and_registration_sends_only_name(self):
+    def test_overrides_require_local_exact_approval_and_registration_keeps_command_private(self):
         unapproved = self.prepare()
         self.assertIsNone(unapproved.overrides)
         self.assertEqual(unapproved.token, "private")
-        self.client.register_game.assert_called_once_with("examplegame")
+        self.client.register_game.assert_called_once_with("examplegame", settings_revision=7, profile_id=None)
         approved = LaunchOverrides.from_policy("defaults", self.catalog["game_mode"])
         self.approvals.approve(approved)
         self.assertEqual(self.prepare().overrides, approved)
         self.catalog["game_mode"]["environment"] = ["EXAMPLE=second"]
         self.assertIsNone(self.prepare().overrides)
         self.assertNotIn("games", self.catalog["game_mode"])
+
+    def test_revision_conflict_recomputes_profile_and_local_approval(self):
+        old = self.catalog["game_mode"]
+        old["games"] = [{"id": "old", "name": "Example", "executable_aliases": ["examplegame"]}]
+        self.approvals.approve(LaunchOverrides.from_policy("defaults", old))
+        latest = {"game_mode": {"games": [{
+            "id": "new", "name": "Example", "executable_aliases": ["examplegame"],
+            "environment": ["EXAMPLE=second"], "focus_game": True,
+        }]}}
+        self.client.get_settings.side_effect = [SettingsSnapshot(7, self.catalog), SettingsSnapshot(8, latest)]
+        placement = LaunchPlacement(frozenset({4}), LaunchNice("absolute", 12))
+        self.client.register_game.side_effect = [
+            SettingsRejected("launch_settings_changed", "changed"),
+            GameRegistration("id", "marker", placement),
+        ]
+        prepared = self.prepare()
+        calls = self.client.register_game.call_args_list
+        self.assertEqual([call.kwargs for call in calls], [
+            {"settings_revision": 7, "profile_id": "old"},
+            {"settings_revision": 8, "profile_id": "new"},
+        ])
+        self.assertEqual(prepared.catalog, latest)
+        self.assertEqual(prepared.placement, placement)
+        self.assertTrue(prepared.focus_game)
+        self.assertIsNone(prepared.overrides)
+
+    def test_revision_conflict_retry_is_bounded(self):
+        self.client.register_game.side_effect = SettingsRejected("launch_settings_changed", "changed")
+        with self.assertRaises(SettingsRejected):
+            self.prepare()
+        self.assertEqual(self.client.get_settings.call_count, 2)
+        self.assertEqual(self.client.register_game.call_count, 2)
+
+    def test_shared_placement_widens_exactly_and_clamps_nice_offset(self):
+        placement = LaunchPlacement(frozenset({2, 4}), LaunchNice("offset", 12, -15, 15))
+        with (
+            patch("daemon_launch.os.sched_getaffinity", side_effect=[{2}, {2, 4}]) as read_mask,
+            patch("daemon_launch.os.sched_setaffinity") as write_mask,
+            patch("daemon_launch.os.getpriority", return_value=10),
+            patch("daemon_launch.os.setpriority") as write_nice,
+        ):
+            self.assertEqual(apply_shared_placement(placement), [])
+        self.assertEqual([call.args for call in read_mask.call_args_list], [(0,), (0,)])
+        write_mask.assert_called_once_with(0, {2, 4})
+        write_nice.assert_called_once_with(os.PRIO_PROCESS, 0, 15)
+
+    def test_shared_placement_rolls_back_kernel_intersection_and_reports_permission_error(self):
+        placement = LaunchPlacement(frozenset({2, 4}), LaunchNice("absolute", -5))
+        with (
+            patch("daemon_launch.os.sched_getaffinity", side_effect=[{2, 3}, {2}, {2, 3}]),
+            patch("daemon_launch.os.sched_setaffinity") as write_mask,
+            patch("daemon_launch.os.getpriority", return_value=10),
+            patch("daemon_launch.os.setpriority", side_effect=PermissionError("denied")),
+        ):
+            errors = apply_shared_placement(placement)
+        self.assertEqual([call.args for call in write_mask.call_args_list], [(0, {2, 4}), (0, {2, 3})])
+        self.assertIn("restored inherited affinity", errors[0])
+        self.assertIn("could not apply shared launch nice", errors[1])
 
     def test_review_displays_and_saves_without_registering_or_launching(self):
         shown = StringIO()
@@ -70,6 +130,7 @@ class SharedLaunchTests(unittest.TestCase):
               patch.object(launcher, "daemon_mode_configured", return_value=True),
               patch.object(launcher, "_request") as legacy,
               patch.object(launcher, "apply_launch_policy") as local_policy,
+              patch.object(launcher, "apply_shared_placement", return_value=[]) as placement,
               patch("mfg_game.prepare_launch") as mfg,
               patch.object(launcher.os, "execvp") as execute, redirect_stderr(StringIO())):
             launcher.main(["--mfg", "game", "arg"])
@@ -77,6 +138,7 @@ class SharedLaunchTests(unittest.TestCase):
             self.assertEqual(os.environ["INHERITED"], "present")
         legacy.assert_not_called()
         local_policy.assert_not_called()
+        placement.assert_not_called()
         mfg.assert_not_called()
         execute.assert_called_once_with("game", ["game", "arg"])
 
@@ -88,6 +150,7 @@ class SharedLaunchTests(unittest.TestCase):
               patch.object(launcher, "prepare_shared_launch", return_value=shared),
               patch.object(launcher, "_request") as legacy,
               patch.object(launcher, "apply_launch_policy") as local_policy,
+              patch.object(launcher, "apply_shared_placement", return_value=[]) as placement,
               patch("mfg_game.prepare_launch", return_value=None) as mfg,
               patch.object(launcher.os, "execvp") as execute):
             launcher.main(["--daemon", "game"])
@@ -97,4 +160,5 @@ class SharedLaunchTests(unittest.TestCase):
             self.assertEqual(mfg.call_args.args[1], ["game"])
         legacy.assert_not_called()
         local_policy.assert_not_called()
+        placement.assert_called_once_with(shared.placement)
         execute.assert_called_once_with("env", ["env", "--ignore-environment", "game"])

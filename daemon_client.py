@@ -145,11 +145,66 @@ class DaemonGame:
 
 
 @dataclass(frozen=True)
+class LaunchNice:
+    """An absolute nice target or an offset from the wrapper's inherited value."""
+
+    kind: str
+    value: int
+    floor: int = -15
+    ceiling: int = 19
+
+    @classmethod
+    def from_wire(cls, row):
+        def valid_nice(value):
+            return type(value) is int and -20 <= value <= 19
+
+        if isinstance(row, dict) and row.get("type") == "absolute":
+            value = row.get("value")
+            if valid_nice(value):
+                return cls("absolute", value)
+        if isinstance(row, dict) and row.get("type") == "offset":
+            offset, floor, ceiling = row.get("offset"), row.get("floor"), row.get("ceiling")
+            if (type(offset) is int and -(2**31) <= offset < 2**31
+                    and valid_nice(floor) and valid_nice(ceiling) and floor <= ceiling):
+                return cls("offset", offset, floor, ceiling)
+        raise DaemonProtocolError("Invalid daemon launch nice value")
+
+
+@dataclass(frozen=True)
+class LaunchPlacement:
+    """Typed one-time launch placement returned with private game registration."""
+
+    affinity: frozenset[int] | None = None
+    nice: LaunchNice | None = None
+    warnings: tuple[str, ...] = ()
+
+    @classmethod
+    def from_wire(cls, row):
+        if not isinstance(row, dict) or not {"affinity", "nice", "warnings"} <= row.keys():
+            raise DaemonProtocolError("Missing daemon launch placement")
+        cpus, nice, warnings = row["affinity"], row["nice"], row["warnings"]
+        if cpus is not None and (
+            not isinstance(cpus, list) or not 1 <= len(cpus) <= 2**16
+            or any(type(cpu) is not int or not 0 <= cpu < 2**16 for cpu in cpus)
+            or any(first >= second for first, second in zip(cpus, cpus[1:]))
+        ):
+            raise DaemonProtocolError("Invalid daemon launch affinity")
+        if (not isinstance(warnings, list) or len(warnings) > 2
+                or any(warning not in ("invalid_affinity", "invalid_nice") for warning in warnings)):
+            raise DaemonProtocolError("Invalid daemon launch placement warnings")
+        return cls(
+            None if cpus is None else frozenset(cpus),
+            None if nice is None else LaunchNice.from_wire(nice), tuple(warnings),
+        )
+
+
+@dataclass(frozen=True)
 class GameRegistration:
     """A private reply for the launcher and its descendants."""
 
     id: str
     token: str
+    placement: LaunchPlacement | None = None
 
 
 @dataclass(frozen=True)
@@ -348,15 +403,21 @@ class DaemonClient:
         with self._connect("get_runtime") as (_, reader):
             return self._receive_runtime(reader)
 
-    def register_game(self, name):
-        """Register the calling process and return its private descendant marker."""
-        with self._connect("register_game", name=name) as (_, reader):
+    def register_game(self, name, *, settings_revision=None, profile_id=None):
+        """Register this process and optionally request a placement from a committed revision."""
+        fields = {"name": name}
+        if settings_revision is not None:
+            fields["placement"] = {"settings_revision": settings_revision, "profile_id": profile_id}
+        with self._connect("register_game", **fields) as (_, reader):
             message = self._receive(reader, ("game_registered",))
         game_id, token = message.get("id"), message.get("token")
         if (not isinstance(game_id, str) or not game_id or not isinstance(token, str)
                 or not token or len(token) > 128 or "\0" in token):
             raise DaemonProtocolError("Invalid daemon game registration")
-        return GameRegistration(game_id, token)
+        placement = (
+            None if settings_revision is None else LaunchPlacement.from_wire(message.get("placement"))
+        )
+        return GameRegistration(game_id, token, placement)
 
     @contextmanager
     def subscribe_runtime(self):
