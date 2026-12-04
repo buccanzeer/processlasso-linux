@@ -25,7 +25,9 @@ AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-PrivateDevices=yes
+# NVML opens the NVIDIA frontend devices with read/write access for driver queries.
+DevicePolicy=closed
+DeviceAllow=char-nvidia rw
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

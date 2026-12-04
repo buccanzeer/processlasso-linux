@@ -1,16 +1,17 @@
-//! Provides read-only CPU, RAM, and DRM device summaries for PLL-STATUS-001.
+//! Provides read-only CPU, RAM, and GPU device summaries for PLL-STATUS-001.
 //!
 //! CPU percentages come from Linux procfs counters, RAM usage comes from `MemAvailable`, and GPU
-//! device readings come from per-device DRM sysfs attributes. Each source and device metric is
-//! optional so one unavailable reading does not erase other hardware results. GPU data is
-//! device-level only; this API uses DRM attributes and contains no NVML or per-process GPU sampler.
+//! device readings come from DRM sysfs attributes and optional NVIDIA NVML. Each source and
+//! device metric is optional so one unavailable reading does not erase other hardware results.
 //!
 //! # Boundaries
 //!
 //! The sampler reads `/proc/stat`, `/proc/meminfo`, and `/sys/class/drm` and keeps CPU counters in
-//! memory between calls. Callers choose the sampling cadence; the API performs no policy writes.
+//! memory between calls. The sampler owns the optional NVML client. Callers choose the cadence.
 
+use crate::nvml::{Nvml, FALLBACK_NAME};
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
@@ -39,7 +40,7 @@ pub struct RamSample {
     pub percent: f64,
 }
 
-/// Device-level DRM GPU metrics; absent driver attributes remain optional independently.
+/// Device-level GPU metrics; absent driver attributes remain optional independently.
 #[derive(Debug, Serialize)]
 pub struct GpuSample {
     pub id: String,
@@ -55,6 +56,7 @@ pub struct LinuxHardwareSampler {
     meminfo: PathBuf,
     drm: PathBuf,
     previous: BTreeMap<usize, [u64; 8]>,
+    nvml: OnceCell<Option<Nvml>>,
 }
 
 impl LinuxHardwareSampler {
@@ -65,17 +67,24 @@ impl LinuxHardwareSampler {
             meminfo: "/proc/meminfo".into(),
             drm: "/sys/class/drm".into(),
             previous: BTreeMap::new(),
+            nvml: OnceCell::new(),
         }
     }
 
-    /// Read CPU, RAM, and DRM sources independently and advance available CPU baselines.
+    /// Read independent samples and merge GPU metrics under stable PCI identities.
     pub fn sample(&mut self) -> HardwareSample {
         let counters = read_text(&self.stat, MAX_STAT_BYTES).and_then(|text| parse_cpu(&text));
         let cpu_percent = self.cpu_percent(counters);
         HardwareSample {
             cpu_percent,
             ram: read_text(&self.meminfo, MAX_MEMINFO_BYTES).and_then(|text| parse_ram(&text)),
-            gpus: sample_drm(&self.drm),
+            gpus: merge_gpus(
+                sample_drm(&self.drm),
+                self.nvml
+                    .get_or_init(Nvml::open)
+                    .as_ref()
+                    .and_then(Nvml::sample),
+            ),
         }
     }
 
@@ -98,6 +107,30 @@ impl LinuxHardwareSampler {
         self.previous = current;
         Some(percentages)
     }
+}
+
+/// Prefer available NVIDIA readings on overlapping PCI devices, retaining DRM fallback fields.
+fn merge_gpus(drm: Option<Vec<GpuSample>>, nvml: Option<Vec<GpuSample>>) -> Option<Vec<GpuSample>> {
+    if drm.is_none() && nvml.is_none() {
+        return None;
+    }
+    let mut devices: BTreeMap<_, _> = drm
+        .unwrap_or_default()
+        .into_iter()
+        .map(|device| (device.id.clone(), device))
+        .collect();
+    for mut device in nvml.unwrap_or_default() {
+        if let Some(drm) = devices.get(&device.id) {
+            if device.name == FALLBACK_NAME {
+                device.name.clone_from(&drm.name);
+            }
+            device.utilization = device.utilization.or(drm.utilization);
+            device.memory_used = device.memory_used.or(drm.memory_used);
+            device.memory_total = device.memory_total.or(drm.memory_total);
+        }
+        devices.insert(device.id.clone(), device);
+    }
+    Some(devices.into_values().collect())
 }
 
 /// Read bounded UTF-8 pseudo-file text; I/O, size and encoding failures are unavailable.
@@ -397,6 +430,59 @@ mod tests {
         assert!(sample_drm(&fixture.0.join("missing")).is_none());
     }
 
+    /// NVML supplements matching NVIDIA cards and keeps other and unavailable sources independent.
+    #[test]
+    fn merge_device_backends_by_pci() {
+        let make = |id: &str, name: &str, utilization, memory_used| GpuSample {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            utilization,
+            memory_used,
+            memory_total: None,
+        };
+        let devices = merge_gpus(
+            Some(vec![
+                make("pci:0000:03:00.0", "AMD", Some(10.0), None),
+                make("pci:0000:02:00.0", "NVIDIA DRM", None, Some(100)),
+            ]),
+            Some(vec![
+                make("pci:0000:02:00.0", "NVIDIA NVML", Some(0.0), None),
+                make(
+                    "pci:0000:04:00.0",
+                    "NVIDIA headless",
+                    Some(98.0),
+                    Some(1000),
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].name, "NVIDIA NVML");
+        assert_eq!(devices[0].utilization, Some(0.0));
+        assert_eq!(devices[0].memory_used, Some(100));
+        assert_eq!(devices[1].name, "AMD");
+        assert_eq!(devices[2].name, "NVIDIA headless");
+        let named = merge_gpus(
+            Some(vec![make(
+                "pci:0000:02:00.0",
+                "DRM product name",
+                None,
+                None,
+            )]),
+            Some(vec![make(
+                "pci:0000:02:00.0",
+                FALLBACK_NAME,
+                Some(20.0),
+                None,
+            )]),
+        )
+        .unwrap();
+        assert_eq!(named[0].name, "DRM product name");
+        assert_eq!(named[0].utilization, Some(20.0));
+        assert!(merge_gpus(None, None).is_none());
+        assert!(merge_gpus(None, Some(vec![])).unwrap().is_empty());
+    }
+
     /// Source failures remain independent and serialization preserves nullable wire fields.
     #[test]
     fn independent_sources_and_bounded_reads() {
@@ -408,6 +494,7 @@ mod tests {
             meminfo: meminfo.clone(),
             drm: fixture.0.join("missing"),
             previous: BTreeMap::new(),
+            nvml: OnceCell::from(None),
         };
         let sample = serde_json::to_value(sampler.sample()).unwrap();
         assert!(sample["cpu_percent"].is_null());

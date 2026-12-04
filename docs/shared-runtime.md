@@ -74,7 +74,12 @@ These sources are independent: unavailable CPU, RAM, or GPU data is `null` while
 remain present. CPU percentages use Linux CPU IDs as vector indices, with null entries for CPUs that
 lack a delta baseline. RAM usage is `MemTotal - MemAvailable`, in bytes. GPU entries identify DRM
 devices and may have null utilization or memory counters when a driver attribute is unavailable.
-GPU readings use device-level DRM sysfs attributes. NVML and per-process GPU metrics are pending.
+GPU readings use DRM sysfs and the optional NVIDIA Management Library (`libnvidia-ml.so.1`). The
+daemon loads NVML once. It uses the PCI address to merge the two sources, prefers available NVIDIA
+readings for the same card, and keeps DRM values for missing counters. This also lets the daemon
+show NVIDIA cards without a DRM card entry. Missing driver access leaves the available DRM, CPU,
+and RAM samples intact. The desktop reads these device-level values from the shared frame.
+Per-process GPU metrics are pending. [NVIDIA NVML reference](https://docs.nvidia.com/deploy/nvml-api/latest/nvml-api-reference.html)
 
 The monitor interval uses the first configured key from `interval_ms`,
 `process_scan_interval_ms`, `display_refresh_interval_ms`, and `rule_enforce_interval_ms`. Values are
@@ -163,7 +168,10 @@ home directory, or sudo access. The daemon socket is fixed at
 `processlasso-users` and mode `0660`. The daemon adopts that listener and snapshots members of the
 root-managed local `processlasso-users` group when it starts. Add or remove an account through the
 normal local group administration process, then restart the daemon so its UID enrollment snapshot
-refreshes. The socket unit owns the endpoint and remains available across daemon restarts.
+refreshes. The socket unit owns the endpoint and remains available across daemon restarts. The daemon's device
+policy permits the NVIDIA frontend character-device group for NVML queries where the installed
+driver exposes it. On other hosts the DRM sampler reads sysfs. This device permission belongs to
+the non-root daemon service. [systemd DeviceAllow](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html#DeviceAllow=)
 
 The daemon requests scheduler writes through the root helper at the fixed
 `/run/processlasso-linux/scheduler.sock` socket. The helper accepts requests only from the configured

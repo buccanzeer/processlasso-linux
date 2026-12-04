@@ -11,6 +11,7 @@
 
 pub mod hardware;
 pub mod local_accounts;
+mod nvml;
 pub mod process_sampler;
 pub mod process_signal;
 pub mod scheduler;
