@@ -1,17 +1,19 @@
-//! Provides the PLL-STATUS-001 version-1 local settings and read-only runtime service.
+//! Provides the PLL-STATUS-001 version-1 local settings and runtime service.
 //!
 //! The service authenticates Unix-socket peers by UID, serves bounded newline-delimited JSON,
 //! serializes durable settings revisions, and publishes one daemon-owned process and hardware
-//! sampling loop through latest-value runtime frames.
+//! sampling loop through latest-value runtime frames, with opt-in scheduler reconciliation.
 //!
 //! # Boundaries
 //!
 //! The service accepts explicitly enrolled UIDs, persists settings and game membership, and owns
 //! the socket protocol plus its bounded registration ingress. Launch commands run in the invoking
-//! account; runtime polling publishes process, game, and device status.
+//! account; runtime polling publishes process, game, device, and scheduler status. Scheduler
+//! control is disabled unless startup explicitly opts in.
 //! Development startup binds the requested socket path as-is; an operator verifies and removes a
 //! stale development socket before restarting.
 mod runtime;
+mod scheduler_runtime;
 mod settings;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -79,20 +81,38 @@ fn subscription_closed(stream: &UnixStream) -> bool {
 struct Options {
     socket: PathBuf,
     state: PathBuf,
+    runtime_state_dir: Option<PathBuf>,
     allowed: HashSet<u32>,
+    enable_scheduler_control: bool,
 }
 impl Options {
     /// Parse explicit socket and state paths plus one or more enrolled UIDs (PLL-STATUS-001).
     fn parse() -> Result<Self, String> {
-        let mut args = std::env::args().skip(1);
+        Self::parse_args(std::env::args().skip(1))
+    }
+
+    /// Parse valueless scheduler opt-in separately from valued startup options (PLL-STATUS-001).
+    fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let (mut socket, mut state, mut allowed) = (None, None, HashSet::new());
+        let mut enable_scheduler_control = false;
+        let mut runtime_state_dir = None;
         while let Some(arg) = args.next() {
+            if arg == "--enable-scheduler-control" {
+                if enable_scheduler_control {
+                    return Err(format!("unknown or duplicate option {arg}"));
+                }
+                enable_scheduler_control = true;
+                continue;
+            }
             let value = args
                 .next()
                 .ok_or_else(|| format!("missing value for {arg}"))?;
             match arg.as_str() {
                 "--socket" if socket.is_none() => socket = Some(PathBuf::from(value)),
                 "--state" if state.is_none() => state = Some(PathBuf::from(value)),
+                "--runtime-state-dir" if runtime_state_dir.is_none() => {
+                    runtime_state_dir = Some(PathBuf::from(value));
+                }
                 "--allow-uid" => {
                     allowed.insert(value.parse().map_err(|_| "invalid UID")?);
                 }
@@ -105,7 +125,9 @@ impl Options {
         Ok(Self {
             socket: socket.ok_or("--socket is required")?,
             state: state.ok_or("--state is required")?,
+            runtime_state_dir,
             allowed,
+            enable_scheduler_control,
         })
     }
 }
@@ -287,7 +309,11 @@ fn connection(
                 ..
             } => {
                 let response = locked.patch(base_revision, &changes);
-                runtime.update_settings(locked.saved.revision, runtime::interval(&locked));
+                runtime.update_settings(
+                    locked.saved.revision,
+                    runtime::interval(&locked),
+                    scheduler_runtime::SchedulerSettings::from_store(&locked),
+                );
                 drop(locked);
                 stream.write_all(&response)?;
             }
@@ -343,14 +369,34 @@ fn lock_state(path: &Path) -> io::Result<File> {
 /// Start the polling/session owner with boot-scoped state, then bind for enrolled peer UIDs.
 fn run(options: Options) -> Result<(), String> {
     let _lock = lock_state(&options.state).map_err(|e| e.to_string())?;
-    let mut registry_path = options.state.as_os_str().to_owned();
-    registry_path.push(".sessions");
+    let (registry_path, scheduler_path) = match &options.runtime_state_dir {
+        Some(directory) => {
+            if !directory.is_dir() {
+                return Err("runtime state directory must exist before startup".into());
+            }
+            (
+                directory.join("sessions.json"),
+                directory.join("scheduler.json"),
+            )
+        }
+        None => {
+            // Development compatibility. The system unit supplies a boot-local directory.
+            let mut registry = options.state.as_os_str().to_owned();
+            registry.push(".sessions");
+            let mut scheduler = options.state.as_os_str().to_owned();
+            scheduler.push(".scheduler");
+            (PathBuf::from(registry), PathBuf::from(scheduler))
+        }
+    };
     let store = Store::open(options.state)?;
     let runtime = runtime::Runtime::start(
         store.saved.revision,
         runtime::interval(&store),
-        registry_path.into(),
+        registry_path,
         &options.allowed,
+        scheduler_runtime::SchedulerSettings::from_store(&store),
+        scheduler_path,
+        options.enable_scheduler_control,
     )
     .map_err(|e| e.to_string())?;
     let store = Arc::new(Mutex::new(store));
@@ -390,10 +436,34 @@ fn run(options: Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Report startup failure and exit; this settings service does not acquire runtime privileges.
+/// Report startup failure and exit; scheduler control requires explicit startup opt-in.
 fn main() {
     if let Err(e) = Options::parse().and_then(run) {
         eprintln!("processlasso-daemon: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+    /// Scheduler opt-in is valueless, defaults off, and rejects duplicate flags.
+    #[test]
+    fn scheduler_control_requires_explicit_flag() {
+        let base = [
+            "--socket",
+            "/tmp/fixture.sock",
+            "--state",
+            "/tmp/fixture.json",
+            "--allow-uid",
+            "1000",
+        ];
+        let parse = |args: Vec<&str>| Options::parse_args(args.into_iter().map(String::from));
+        assert!(!parse(base.to_vec()).unwrap().enable_scheduler_control);
+        let mut args = vec!["--enable-scheduler-control"];
+        args.extend(base);
+        assert!(parse(args.clone()).unwrap().enable_scheduler_control);
+        args.push("--enable-scheduler-control");
+        assert!(parse(args).is_err());
     }
 }

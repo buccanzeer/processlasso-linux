@@ -152,13 +152,15 @@ def resolve_activation(cli_enabled,profile_settings,global_enabled):
     return 'automatic' if global_enabled is True else 'off'
 
 
-def prepare_launch(game,argv,environment,*,enabled=None,config_path=None,catalog_path=None,dll_path=None):
+def prepare_launch(game,argv,environment,*,enabled=None,config_path=None,catalog_path=None,dll_path=None,catalog_override=None):
     """Resolve activation and prepare required or automatic MFG (GLOBAL-MFG01).
 
     Hardware support and the saved feature switch gate all activation, including
     CLI requests (PLL-FLAGS-001).
     ``game`` selects an optional profile; ``argv`` and ``environment`` provide
     launch identity and inherited process policy. ``enabled`` is the CLI override.
+    ``catalog_override`` supplies committed shared settings for daemon launches.
+    The per-account MFG executable mapping still comes from the local MFG file.
     Returns ``None`` when activation is off, otherwise an immutable ``LaunchPlan``.
     CLI activation overrides per-game Enabled/Disabled, then the saved global
     option applies to inherited profiles. Automatic mode can use a transient Steam
@@ -184,7 +186,7 @@ def prepare_launch(game,argv,environment,*,enabled=None,config_path=None,catalog
         config_error = exc
     known_required = isinstance(mappings,dict) and any(isinstance(value,dict) and value.get('enabled') is True for value in mappings.values())
     try:
-        catalog = read_json(catalog_path or CONFIG_DIR/'config.json')
+        catalog = catalog_override if catalog_override is not None else read_json(catalog_path or CONFIG_DIR/'config.json')
         game_mode = catalog.get('game_mode',{})
         if not isinstance(game_mode,dict):
             raise ValueError('game_mode must be an object')

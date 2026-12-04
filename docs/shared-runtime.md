@@ -33,7 +33,8 @@ live revision changes and before subscribers receive the commit. A stale revisio
 conflict with current settings. Invalid changes or a persistence error before rename leave the live
 revision unchanged. The supported section names are `process_policies`, `features`, `cpu`,
 `probalance`, `monitor`, `game_mode`, and `scheduler`. The daemon checks section and recognized
-field types and retains extensions within known sections.
+field types and retains extensions within known sections. Scheduler preferences accept `cache`,
+`frequency`, or `null`; invalid preference values are rejected before persistence.
 
 Settings are stored as version-1 JSON with a monotonically increasing revision. Writes use a
 same-directory temporary file, mode `0600`, file synchronization, rename, and parent-directory
@@ -128,17 +129,56 @@ established members can remain tracked through reparenting. The marker probe rea
 `/proc/PID/environ`, with a bounded read and lifetime/UID checks before and after access. Marker data
 and unrelated environment entries remain private.
 
-## Scheduler reconciliation core
+## Scheduler status and control
 
-`scheduler.rs` defines typed `cache` and `frequency` preferences, a reconciliation core, and a
-`SchedulerBackend` interface. The core saves boot-local restoration intent before applying a target,
-keeps Game Mode active while any eligible game is active, and retains intent for retry after backend
-failures. Its fixture tests use an in-memory backend. The daemon runtime has no concrete hardware
-backend wired to this core yet, so these tests do not perform scheduler writes on the host.
+The runtime frame includes `scheduler` with a state, the most recently reconciled settings revision,
+and `observed_preference`. The latter reports the last successfully observed mode, or `null` before
+an observation is available. States are `disabled`, `waiting_for_games`, `applied`, `unavailable`,
+and `error`.
+An unverified game scan leaves scheduler ownership intact. A newly authenticated live launcher
+can establish active game demand before the next scan. The scheduler observes aggregate registered game
+activity, independent of connected clients. Defaults enable scheduler hints, select `cache` for
+games, and leave the normal preference unset.
 
-Steam, Proton, MFG preparation, launch commands, and desktop focus run in the account that launches
-the game. The daemon reads shared runtime data and stores shared settings. The scheduler core has no
-production hardware backend wired; policy enforcement and production activation are pending.
+Scheduler reconciliation supports typed `cache` and `frequency` preferences. On the first active
+game, it records the observed preference as the boot-local original. It applies the configured game
+target while games are active, then uses the latest normal target when the last game exits. If no
+target is configured for a transition, it restores the captured original. The daemon stores this
+intent in a private atomic ledger. It saves
+intent before each scheduler change and retains it when an operation fails, allowing later polls to
+retry. Scheduler setting or verified game-demand changes trigger prompt reconciliation. Unchanged
+successful demand is checked at most once per 10 seconds for external mode drift, independently of
+the faster process sampling cadence. Failures remain eligible for retry on the next polling attempt.
+A ledger from another boot is discarded. If directory synchronization fails after replacement, the
+controller retries directory synchronization and reloads the ledger before further mutations.
+
+The Linux backend only discovers the AMD X3D mode control through the fixed kernel sysfs driver and
+requires an asymmetric L3 cache topology. It rejects ambiguous devices, symlink control attributes,
+unknown modes, and non-sysfs control files. Writes use only the typed `cache` and `frequency` values
+and verify the resulting mode. The backend is opt-in at daemon startup through
+`--enable-scheduler-control`. The daemon defaults to `disabled`.
+
+The daemon runs under a dedicated non-root service account with no login, home directory, or sudo
+access. It requests scheduler writes through a thin root helper at the fixed
+`/run/processlasso-linux/scheduler.sock` socket. The helper accepts requests only from the configured
+daemon UID, and the daemon authenticates the helper as root. The helper supports scheduler reads and
+applies only. The helper expects its listening socket from systemd. Helper packaging and production
+service setup remain pending.
+
+The daemon's `--runtime-state-dir DIR` option selects boot-local `sessions.json` and
+`scheduler.json` ledgers beneath an already existing directory. Without the option, development
+startup keeps the current sibling-file locations derived from `--state`. The intended service layout
+puts durable settings under `/var/lib` and boot-local ledgers under `/run`. The service layout uses
+`RuntimeDirectoryPreserve=yes` to retain runtime state across stops and starts in the same boot.
+The planned installer will provision both services and enroll the initial account in one command.
+Adding an account will be a separate explicit enrollment action. [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RuntimeDirectoryPreserve=)
+
+The game launcher can select shared-runtime behavior with `--daemon`. An installed mode marker can
+enable it by default. `--review-shared-overrides` interactively reviews shared launch overrides and
+records account-local approval. Launches proceed without overrides until the account approves the
+exact effective arguments and environment values. Launch commands, Steam/Proton setup, MFG preparation, and
+desktop focus remain in the launching account. Desktop and launcher affinity/nice cutover remains
+pending.
 
 ## Developer checks
 

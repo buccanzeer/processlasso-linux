@@ -153,6 +153,29 @@ class GameRegistration:
 
 
 @dataclass(frozen=True)
+class DaemonScheduler:
+    """Scheduler state and the last settings revision successfully applied."""
+
+    state: str
+    applied_revision: int | None
+    observed_preference: str | None = None
+
+    @classmethod
+    def from_wire(cls, row):
+        if not isinstance(row, dict) or row.get("state") not in (
+            "disabled", "waiting_for_games", "applied", "unavailable", "error",
+        ):
+            raise DaemonProtocolError("Invalid daemon scheduler state")
+        revision = row.get("applied_revision")
+        if revision is not None and (type(revision) is not int or revision < 0):
+            raise DaemonProtocolError("Invalid daemon scheduler revision")
+        mode = row.get("observed_preference")
+        if mode not in (None, "cache", "frequency"):
+            raise DaemonProtocolError("Invalid observed daemon scheduler preference")
+        return cls(row["state"], revision, mode)
+
+
+@dataclass(frozen=True)
 class RuntimeSnapshot:
     """One polling attempt, with None for a process sample that was unavailable."""
 
@@ -163,6 +186,7 @@ class RuntimeSnapshot:
     hardware: DaemonHardware | None = None
     games: tuple[DaemonGame, ...] = ()
     games_verified: bool = False
+    scheduler: DaemonScheduler | None = None
 
 
 class DaemonProtocolError(Exception):
@@ -258,9 +282,11 @@ class DaemonClient:
         games_verified = message.get("games_verified", False)
         if not isinstance(games, list) or type(games_verified) is not bool:
             raise DaemonProtocolError("Invalid daemon game list")
+        scheduler = message.get("scheduler")
         return RuntimeSnapshot(instance, generation, revision, records,
                                None if hardware is None else DaemonHardware.from_wire(hardware),
-                               tuple(DaemonGame.from_wire(game) for game in games), games_verified)
+                               tuple(DaemonGame.from_wire(game) for game in games), games_verified,
+                               None if scheduler is None else DaemonScheduler.from_wire(scheduler))
 
     @staticmethod
     def _interrupt(connection):

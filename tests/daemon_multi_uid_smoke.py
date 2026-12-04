@@ -16,6 +16,9 @@ import tempfile
 import time
 
 from daemon_client import DaemonClient, SettingsRejected
+import daemon_launch
+import mfg_game  # Loaded before the fixture forks and changes to a mapped UID.
+import processlasso_linux_game as launcher
 
 
 def serve_client(uid, socket_path, channel, enrolled):
@@ -102,6 +105,44 @@ def verify_shared_generation(clients, revision, games=()):
     raise AssertionError("clients did not observe the same current runtime generation")
 
 
+def run_game_wrapper(uid, socket_path):
+    os.setuid(uid)
+    os.environ.clear()
+    os.environ["PATH"] = "/usr/bin:/bin"
+    daemon_launch.DaemonClient = lambda: DaemonClient(socket_path)
+    local_approvals = daemon_launch.LaunchApprovals(socket_path.parent / "unapproved")
+    daemon_launch.LaunchApprovals = lambda: local_approvals
+    raise SystemExit(launcher.main(["--daemon", "--no-mfg", "--no-focus-game", "/usr/bin/sleep", "20"]))
+
+
+def verify_real_launcher(context, uid, socket_path, observer, revision):
+    # An unapproved `false` wrapper would exit immediately if executed.
+    observer.send((revision, {"game_mode": {"wrappers": ["/usr/bin/false"]}}))
+    saved = receive(observer, "committed")
+    child = context.Process(target=run_game_wrapper, args=(uid, socket_path))
+    child.start()
+    try:
+        deadline = time.monotonic() + 4
+        while child.is_alive() and time.monotonic() < deadline:
+            observer.send("runtime")
+            runtime = receive(observer, "runtime")
+            if runtime.games_verified and any(
+                game.owner_uid == uid and game.root_pid == child.pid and game.name == "sleep"
+                for game in runtime.games
+            ):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("ordinary game did not launch and register with unapproved overrides")
+    finally:
+        child.terminate()
+        child.join(2)
+        if child.is_alive():
+            child.kill()
+            child.join()
+    verify_shared_generation([observer], saved.revision)
+
+
 def start_client(context, uid, socket_path, stack, *, enrolled=True):
     caller, worker = context.Pipe()
     process = context.Process(target=serve_client, args=(uid, socket_path, worker, enrolled))
@@ -143,7 +184,10 @@ def check_shared_runtime(binary):
         temp_path = Path(temp)
         temp_path.chmod(0o750)
         socket_path = temp_path / "daemon.sock"
-        command = [str(binary), "--socket", str(socket_path), "--state", str(temp_path / "settings.json")]
+        boot_state = temp_path / "runtime"
+        boot_state.mkdir(mode=0o700)
+        command = [str(binary), "--socket", str(socket_path), "--state", str(temp_path / "settings.json"),
+                   "--runtime-state-dir", str(boot_state)]
         for uid in client_uids:
             command.extend(("--allow-uid", str(uid)))
         with run_daemon(command, socket_path), ExitStack() as stack:
@@ -162,6 +206,8 @@ def check_shared_runtime(binary):
                 client.send(("register", f"Example game {index + 1}"))
             games = [receive(client, "game") for client in clients[:2]]
             previous = verify_shared_generation(clients, saved.revision, games)
+            if not (boot_state / "sessions.json").is_file() or (temp_path / "settings.json.sessions").exists():
+                raise AssertionError("session recovery was written beside durable settings")
             foreign = start_client(context, unenrolled_uid, socket_path, stack, enrolled=False)
             for _ in range(3):
                 if receive(foreign, "rejected") != "unauthorized":
@@ -187,10 +233,12 @@ def check_shared_runtime(binary):
             verify_shared_generation([returning], saved.revision, games[1:])
             clients[1].send("stop")
             verify_shared_generation([returning], saved.revision)
+            verify_real_launcher(context, client_uids[1], socket_path, returning, saved.revision)
             clients[2].send("stop")
             returning.send("stop")
     print("Three authenticated UIDs shared settings and a runtime generation. Fourth UID denied. "
-          "Restart retained settings and two live games, and each game exit was published.")
+          "Restart retained settings and two live games. Each exit was published. "
+          "The ordinary launcher registered and skipped an unapproved wrapper.")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from daemon_client import (
     DaemonProcess,
     DaemonRam,
     DaemonProtocolError,
+    DaemonScheduler,
     GameRegistration,
     RuntimeSnapshot,
     SettingsConflict,
@@ -202,6 +203,16 @@ class DaemonClientTests(unittest.TestCase):
         runtime = self.client.get_runtime()
         self.assertEqual(runtime.games, (DaemonGame("game-id", 1000, 457, "Game"),))
         self.assertTrue(runtime.games_verified)
+
+    def test_runtime_reports_scheduler_reconciliation_separately_from_saved_settings(self):
+        self.serve(response("runtime", instance="daemon-instance", generation=3,
+                            settings_revision=9, processes=[], scheduler={
+                                "state": "unavailable", "applied_revision": 7,
+                                "observed_preference": "cache",
+                            }))
+        runtime = self.client.get_runtime()
+        self.assertEqual(runtime.settings_revision, 9)
+        self.assertEqual(runtime.scheduler, DaemonScheduler("unavailable", 7, "cache"))
 
 
 if __name__ == "__main__":

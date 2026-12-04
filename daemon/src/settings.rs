@@ -119,7 +119,7 @@ impl Store {
     }
 }
 
-/// Validate shared section kinds and known fields while retaining extension fields.
+/// Validate shared sections and known cache/frequency scheduler targets before persistence (PLL-STATUS-001).
 fn validate(sections: &Map<String, Value>) -> Result<(), String> {
     for (name, value) in sections {
         if name == "process_policies" {
@@ -169,7 +169,9 @@ fn validate(sections: &Map<String, Value>) -> Result<(), String> {
                     .as_array()
                     .is_some_and(|a| a.iter().all(Value::is_object)),
                 ("game_mode", "nice") => val.is_null() || val.is_object(),
-                ("game_mode", "ccd_preference") => val.is_string(),
+                ("game_mode", "ccd_preference") | ("scheduler", "normal_preference") => {
+                    val.is_null() || matches!(val.as_str(), Some("cache" | "frequency"))
+                }
                 _ => true,
             };
             if !valid {
@@ -299,6 +301,9 @@ mod tests {
             json!({"features":{"nvidia_mfg":"yes"}}),
             json!({"process_policies":[1]}),
             json!({"monitor":{"interval_ms":1.5}}),
+            json!({"game_mode":{"ccd_preference":"unknown"}}),
+            json!({"scheduler":{"normal_preference":"unknown"}}),
+            json!({"scheduler":{"normal_preference":false}}),
         ] {
             let response: Value =
                 serde_json::from_slice(&store.patch(0, invalid.as_object().unwrap())).unwrap();

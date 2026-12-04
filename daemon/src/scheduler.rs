@@ -6,8 +6,8 @@
 //! # Boundaries
 //!
 //! This module owns boot-scoped reconciliation state and calls only the `SchedulerBackend` supplied
-//! by its caller. The staged daemon runtime does not wire this core to a hardware backend; tests use
-//! a fixture backend to check preference transitions and restoration.
+//! by its caller. Post-rename durability uncertainty freezes mutations until the ledger is reopened.
+//! Tests use fixture backends to check preference transitions and restoration.
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -72,6 +72,9 @@ pub struct Scheduler {
     path: PathBuf,
     boot_id: String,
     ownership: Option<Ownership>,
+    recovery_required: bool,
+    #[cfg(test)]
+    fail_directory_sync: bool,
 }
 
 impl Scheduler {
@@ -115,7 +118,25 @@ impl Scheduler {
             path,
             boot_id: boot_id.to_owned(),
             ownership,
+            recovery_required: false,
+            #[cfg(test)]
+            fail_directory_sync: false,
         })
+    }
+
+    /// Report PLL-STATUS-001 durability uncertainty requiring a fresh ledger open.
+    pub fn recovery_required(&self) -> bool {
+        self.recovery_required
+    }
+
+    /// Resolve an uncertain rename by successfully syncing and reopening the private ledger.
+    pub fn recover_if_required(&mut self) -> io::Result<()> {
+        if self.recovery_required {
+            fs::File::open(self.ledger_directory())?.sync_all()?;
+            fs::metadata(&self.path)?;
+            *self = Self::open(self.path.clone(), &self.boot_id)?;
+        }
+        Ok(())
     }
 
     /// Reconcile enabled state, aggregate game activity, normal and game targets through `backend`.
@@ -123,7 +144,8 @@ impl Scheduler {
     /// Game activity is independent of connected clients. The first active game captures the
     /// original preference, game targets apply while active, and the latest normal target is used
     /// for last-game restoration. Missing targets fall back to the captured original as needed.
-    /// Durable intent is saved before each backend mutation so failures can be retried.
+    /// Durable intent is saved before each backend mutation so failures can be retried. A returned
+    /// preference was observed or verified by the backend. An idle no-op returns `None`.
     pub fn reconcile(
         &mut self,
         backend: &mut impl SchedulerBackend,
@@ -131,14 +153,19 @@ impl Scheduler {
         game_active: bool,
         normal: Option<Preference>,
         game: Option<Preference>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Preference>> {
+        if self.recovery_required {
+            return Err(io::Error::other(
+                "scheduler ledger requires reopen after directory sync failure",
+            ));
+        }
         let selected = if enabled && game_active {
             game.or(normal)
         } else {
             normal
         };
         if self.ownership.is_none() && (!enabled || selected.is_none()) {
-            return Ok(());
+            return Ok(None);
         }
         let original = match self.ownership.as_ref() {
             Some(owned) => owned.original,
@@ -168,17 +195,20 @@ impl Scheduler {
             self.persist(None)?;
             self.ownership = None;
         }
-        Ok(())
+        Ok(Some(target))
+    }
+
+    fn ledger_directory(&self) -> &Path {
+        self.path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
     }
 
     /// Atomically sync a private ledger and its directory before exposing new ownership.
-    fn persist(&self, ownership: Option<Ownership>) -> io::Result<()> {
+    fn persist(&mut self, ownership: Option<Ownership>) -> io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let parent = self
-            .path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let parent = self.ledger_directory().to_path_buf();
         let temporary = parent.join(format!(
             ".scheduler-{}-{}.tmp",
             std::process::id(),
@@ -202,7 +232,19 @@ impl Scheduler {
             file.sync_all()?;
             fs::rename(&temporary, &self.path)?;
             owns_temporary = false;
-            fs::File::open(parent)?.sync_all()
+            // Rename already changed visible state; any following failure requires reload.
+            #[cfg(test)]
+            let directory_sync = if std::mem::take(&mut self.fail_directory_sync) {
+                Err(io::Error::other("injected directory sync failure"))
+            } else {
+                fs::File::open(&parent).and_then(|file| file.sync_all())
+            };
+            #[cfg(not(test))]
+            let directory_sync = fs::File::open(&parent).and_then(|file| file.sync_all());
+            if directory_sync.is_err() {
+                self.recovery_required = true;
+            }
+            directory_sync
         })();
         if result.is_err() && owns_temporary {
             let _ = fs::remove_file(&temporary);
@@ -476,5 +518,85 @@ mod tests {
         fs::write(f.directory.join("ledger.json"), b"{}").unwrap();
         assert!(Scheduler::open(f.directory.join("ledger.json"), "boot").is_err());
         assert!(Scheduler::open(f.directory.join("other"), "").is_err());
+    }
+
+    #[test]
+    /// PLL-STATUS-001 freezes an uncertain activation before hardware writes until reopen.
+    fn post_rename_failure_requires_reopen() {
+        let mut f = Fixture::new();
+        let mut scheduler = f.open("boot");
+        scheduler.fail_directory_sync = true;
+        assert!(scheduler
+            .reconcile(&mut f.backend, true, true, None, Some(Preference::Cache))
+            .is_err());
+        assert!(scheduler.recovery_required());
+        assert!(f.backend.writes.is_empty());
+        assert!(scheduler
+            .reconcile(&mut f.backend, true, true, None, Some(Preference::Cache))
+            .is_err());
+        assert!(f.backend.writes.is_empty());
+        scheduler.recover_if_required().unwrap();
+        assert!(!scheduler.recovery_required());
+        scheduler
+            .reconcile(&mut f.backend, false, false, None, None)
+            .unwrap();
+        assert_eq!(f.backend.current, Preference::Frequency);
+        assert!(f.open("boot").ownership.is_none());
+    }
+
+    #[test]
+    /// PLL-STATUS-001 freezes uncertain release and reloads the visible completion record.
+    fn post_rename_release_failure_requires_reopen() {
+        let mut f = Fixture::new();
+        let mut scheduler = f.open("boot");
+        scheduler
+            .reconcile(&mut f.backend, true, true, None, Some(Preference::Cache))
+            .unwrap();
+        // Keep intent identical so the injected failure targets completion, after restoration.
+        scheduler
+            .reconcile(
+                &mut f.backend,
+                true,
+                false,
+                Some(Preference::Frequency),
+                None,
+            )
+            .unwrap();
+        scheduler.fail_directory_sync = true;
+        assert!(scheduler
+            .reconcile(
+                &mut f.backend,
+                false,
+                false,
+                Some(Preference::Frequency),
+                None
+            )
+            .is_err());
+        assert!(scheduler.recovery_required());
+        let writes = f.backend.writes.len();
+        assert!(scheduler
+            .reconcile(&mut f.backend, true, true, None, Some(Preference::Cache))
+            .is_err());
+        assert_eq!(f.backend.writes.len(), writes);
+        scheduler.recover_if_required().unwrap();
+        assert!(!scheduler.recovery_required());
+        assert!(f.open("boot").ownership.is_none());
+    }
+
+    #[test]
+    /// PLL-STATUS-001 permits retry after a failure before the visible ledger rename.
+    fn pre_rename_failure_remains_retryable() {
+        let mut f = Fixture::new();
+        let parent = f.directory.join("missing");
+        let mut scheduler = Scheduler::open(parent.join("ledger"), "boot").unwrap();
+        assert!(scheduler
+            .reconcile(&mut f.backend, true, true, None, Some(Preference::Cache))
+            .is_err());
+        assert!(!scheduler.recovery_required());
+        fs::create_dir(parent).unwrap();
+        scheduler
+            .reconcile(&mut f.backend, true, true, None, Some(Preference::Cache))
+            .unwrap();
+        assert_eq!(f.backend.writes, vec![Preference::Cache]);
     }
 }

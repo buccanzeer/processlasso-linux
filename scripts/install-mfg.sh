@@ -9,8 +9,8 @@ launcher_dir="$HOME/.local/bin"
 [[ -f "$install_dir/game_identity.py" ]] || { echo 'Install processlasso-linux first.' >&2; exit 1; }
 /usr/bin/python3 -c 'import psutil'
 mkdir -p -- "$launcher_dir"
-# PLL-MAIN-001: deploy the identity dependency with the launch integration modules.
-for module in app_identity.py feature_flags.py cpu_tools.py game_focus.py config.py game_identity.py processlasso_linux_game.py mfg_game.py mfg_auto.py mfg_deployment.py mfg_supervision.py mfg_pe.py mfg_runtime.py mfg_discovery.py gui/mfg_dialog.py gui/game_mode_tab.py; do
+# Deploy launcher dependencies before replacing the launcher in an existing installation.
+for module in app_identity.py feature_flags.py cpu_tools.py game_focus.py config.py game_identity.py daemon_client.py daemon_launch.py processlasso_linux_game.py mfg_game.py mfg_auto.py mfg_deployment.py mfg_supervision.py mfg_pe.py mfg_runtime.py mfg_discovery.py gui/mfg_dialog.py gui/game_mode_tab.py; do
     mkdir -p -- "$(dirname -- "$install_dir/$module")"
     temporary=$(mktemp "$install_dir/.mfg-install.XXXXXX")
     install -m 644 -- "$source_dir/$module" "$temporary"
