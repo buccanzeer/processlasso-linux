@@ -24,7 +24,8 @@ class MainStartupTests(unittest.TestCase):
                  mock.patch.object(main, "QApplication") as app, \
                  mock.patch.object(main.config, "load"), \
                  mock.patch.object(main.config, "save") as save, \
-                 mock.patch.object(main, "MainWindow") as window:
+                 mock.patch.object(main, "daemon_mode_configured", return_value=False), \
+                 mock.patch("gui.main_window.MainWindow") as window:
                 app.return_value.exec.return_value = 0
                 with self.assertRaises(SystemExit):
                     main.main()

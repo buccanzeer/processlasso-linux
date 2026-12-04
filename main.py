@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import QApplication
 import app_identity
 import config
 import utils
-from gui.main_window import MainWindow
+from daemon_launch import daemon_mode_configured
 from windows_theme import WINDOWS_DARK_THEME
 
 
@@ -49,24 +49,32 @@ def _apply_startup_nice() -> bool:
 
 def main():
     _set_process_name(app_identity.PROCESS_NAME)
-    _apply_startup_nice()
+    daemon_mode = "--daemon" in sys.argv[1:] or daemon_mode_configured()
+    if not daemon_mode:
+        _apply_startup_nice()
 
     # Required before QApplication on some platforms.
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
-    app = QApplication(sys.argv)
+    app = QApplication([sys.argv[0], *(arg for arg in sys.argv[1:] if arg != "--daemon")])
     app.setApplicationName("processlasso-linux")
     app.setApplicationDisplayName("processlasso-linux")
     app.setOrganizationName("processlasso-linux")
     app.setDesktopFileName("processlasso-linux")
 
-    config.load()
     app.setStyleSheet(WINDOWS_DARK_THEME)
     app.setProperty("pl_dark_theme_css", WINDOWS_DARK_THEME)
 
-    # Closing the main window hides it to the system tray.
-    app.setQuitOnLastWindowClosed(False)
-    window = MainWindow(app, start_minimized="--minimized" in sys.argv[1:])
+    start_minimized = "--minimized" in sys.argv[1:]
+    if daemon_mode:
+        from gui.daemon_window import DaemonWindow
+        window = DaemonWindow(start_minimized=start_minimized)
+    else:
+        from gui.main_window import MainWindow
+        config.load()
+        # The legacy desktop keeps its tray icon after the window closes.
+        app.setQuitOnLastWindowClosed(False)
+        window = MainWindow(app, start_minimized=start_minimized)
     sys.exit(app.exec())
 
 

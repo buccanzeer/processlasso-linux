@@ -1,8 +1,8 @@
 # Shared settings and runtime
 
 PLL-STATUS-001 provides a Rust settings daemon with one process, hardware, and game-session polling
-owner. The Python protocol client can read shared samples and register launched games. Desktop and
-launcher cutover is pending. Sampling continues while all clients are disconnected.
+owner. The Python desktop and launcher can connect to this shared runtime. Automatic deployment
+and legacy cutover are pending. Sampling continues while all clients are disconnected.
 
 ## Settings protocol
 
@@ -13,10 +13,9 @@ Requests are limited to 1 MiB excluding the newline. Responses are newline-delim
 include a version and response type. Unsupported versions, malformed requests, oversized input,
 and unauthorized peers receive protocol errors.
 
-The daemon obtains the peer UID from `SO_PEERCRED` and accepts only UIDs explicitly supplied with
-repeated `--allow-uid UID` options. Startup also requires `--socket PATH` and `--state PATH`. The
-daemon sets the socket mode to `0660`. Production service installation and group enrollment are
-pending.
+The daemon obtains the peer UID from `SO_PEERCRED`. The systemd service authorizes UIDs from the
+local enrollment group. In a development invocation, authorize UIDs with repeated `--allow-uid UID`
+options and provide `--socket PATH` and `--state PATH`. The development socket has mode `0660`.
 
 `get` returns the current settings snapshot. `subscribe` first registers a bounded event queue and
 then returns a snapshot taken under the settings lock. Later successful patches are delivered in
@@ -44,9 +43,8 @@ while crash durability is uncertain. The daemon freezes further patches with
 present. A lock file prevents a second daemon from owning the same state path.
 
 The daemon binds the requested socket path without deleting an existing path. For local development,
-an operator must inspect and remove a verified stale socket before starting again. Production
-socket activation, installation paths, service hardening, and administrator enrollment remain
-undecided.
+an operator must inspect and remove a verified stale socket before starting again. Systemd owns
+the system service socket across daemon restarts.
 
 ## Runtime protocol and Python client
 
@@ -182,8 +180,21 @@ The game launcher can select shared-runtime behavior with `--daemon`. An install
 enable it by default. `--review-shared-overrides` interactively reviews shared launch overrides and
 records account-local approval. Launches proceed without overrides until the account approves the
 exact effective arguments and environment values. Launch commands, Steam/Proton setup, MFG preparation, and
-desktop focus remain in the launching account. Desktop and launcher affinity/nice cutover remains
-pending.
+desktop focus remain in the launching account. Shared affinity and nice enforcement remain pending.
+
+## Shared desktop preview
+
+Run `python main.py --daemon` with the daemon socket already available. The installed mode marker
+also selects the shared desktop. The Processes and Games tabs show daemon samples and the last
+observed scheduler preference. On disconnect, the desktop marks the readings as stale and tries to
+reconnect. Closing the preview stops its connections. Monitoring continues in the daemon.
+
+The Shared settings tab exposes the committed settings as JSON. Edit the document and select
+**Save shared settings** to publish a new revision. Settings committed by other accounts appear live.
+If another account saves while you edit, the editor keeps your draft and the daemon rejects a save
+based on the previous revision. Copy your changes before selecting **Discard draft and load latest**.
+The shared preview currently provides process and game monitoring and settings editing. Process
+actions, structured settings controls, and the tray interface are still pending.
 
 ## Staging and isolated activation check
 

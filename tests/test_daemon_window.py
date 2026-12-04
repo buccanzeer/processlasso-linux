@@ -1,0 +1,135 @@
+"""Desktop dispatch and revisioned drafts for PLL-STATUS-001."""
+
+import os
+import unittest
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtWidgets import QApplication
+
+from daemon_client import (
+    DaemonGame, DaemonHardware, DaemonProcess, DaemonScheduler, RuntimeSnapshot,
+    SettingsConflict, SettingsSnapshot,
+)
+from gui.daemon_window import DaemonWindow
+import main
+
+
+class FakeBridge(QObject):
+    settings_received = pyqtSignal(object)
+    runtime_received = pyqtSignal(object)
+    status_changed = pyqtSignal(str)
+    settings_result = pyqtSignal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.stopped = False
+        self.requests = []
+
+    def start(self):
+        self.status_changed.emit("connected")
+
+    def stop(self):
+        self.stopped = True
+
+    def submit_settings(self, revision, changes):
+        self.requests.append((revision, changes))
+        return True
+
+
+class DaemonWindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.bridge = FakeBridge()
+        self.window = DaemonWindow(bridge=self.bridge)
+        self.addCleanup(self.window.close)
+        self.editor = self.window.settings
+
+    def test_remote_save_and_conflict_preserve_original_draft(self):
+        initial = SettingsSnapshot(1, {"monitor": {"interval_ms": 1000}, "scheduler": {}})
+        remote = SettingsSnapshot(2, {"monitor": {"interval_ms": 1500}, "scheduler": {}})
+        self.bridge.settings_received.emit(initial)
+        draft = '{"monitor": {"interval_ms": 700}, "scheduler": {}}'
+        self.editor.document.setPlainText(draft)
+        self.bridge.settings_received.emit(remote)
+        self.editor.save.click()
+        self.assertEqual(self.bridge.requests, [(1, {"monitor": {"interval_ms": 700}})])
+        self.assertTrue(self.editor.document.isReadOnly())
+        self.bridge.settings_result.emit(SettingsConflict(remote))
+        self.assertEqual(self.editor.document.toPlainText(), draft)
+        self.assertFalse(self.editor.document.isReadOnly())
+        self.assertIn("revision 2", self.editor.revision.text())
+        self.editor.reload.click()
+        self.assertIn("1500", self.editor.document.toPlainText())
+        self.assertFalse(self.editor.save.isEnabled())
+
+    def test_late_edit_reply_cannot_replace_newer_snapshot(self):
+        self.bridge.settings_received.emit(SettingsSnapshot(1, {"scheduler": {}}))
+        self.editor.document.setPlainText('{"scheduler": {"normal_preference": "cache"}}')
+        self.editor.save.click()
+        self.bridge.settings_received.emit(
+            SettingsSnapshot(3, {"scheduler": {"normal_preference": "frequency"}})
+        )
+        self.bridge.settings_result.emit(
+            SettingsSnapshot(2, {"scheduler": {"normal_preference": "cache"}})
+        )
+        self.assertIn("frequency", self.editor.document.toPlainText())
+        self.assertEqual(self.editor.revision.text(), "Saved revision 3")
+
+    def test_disconnect_preserves_draft_and_marks_readings_stale(self):
+        self.bridge.settings_received.emit(SettingsSnapshot(1, {"scheduler": {}}))
+        draft = '{"scheduler": {"normal_preference": "cache"}}'
+        self.editor.document.setPlainText(draft)
+        self.bridge.status_changed.emit("disconnected")
+        self.assertEqual(self.editor.document.toPlainText(), draft)
+        self.assertFalse(self.editor.save.isEnabled())
+        self.assertIn("out of date", self.window.connection_status.text())
+        self.bridge.status_changed.emit("connected")
+        self.assertTrue(self.editor.save.isEnabled())
+        self.window.close()
+        self.assertTrue(self.bridge.stopped)
+
+    def test_renders_daemon_frames_and_resets_cpu_on_restart(self):
+        process = DaemonProcess(54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5)
+        game = DaemonGame("session", 1000, 54, "Test Game")
+        self.bridge.runtime_received.emit(RuntimeSnapshot(
+            "first", 1, 5, (process,), DaemonHardware((1.0, None), None, None), (game,),
+            True, DaemonScheduler("applied", 5, "cache"),
+        ))
+        self.assertEqual(self.window.processes.item(0, 0).data(0), 54)
+        self.assertEqual(self.window.games.item(0, 0).text(), "Test Game")
+        self.assertIn("cache", self.window.scheduler_status.text())
+        self.assertEqual(self.window.cpu._history, [1.0])
+        self.bridge.runtime_received.emit(RuntimeSnapshot(
+            "second", 1, 5, None, DaemonHardware((4.0,), None, None),
+        ))
+        self.assertEqual(self.window.processes.rowCount(), 0)
+        self.assertIn("unavailable", self.window.process_status.text())
+        self.assertEqual(self.window.cpu._history, [4.0])
+
+    def test_shared_startup_uses_no_legacy_backend(self):
+        for argv, installed in [
+            (["main.py", "--daemon", "--minimized"], False),
+            (["main.py", "--minimized"], True),
+        ]:
+            with (
+                self.subTest(argv=argv),
+                mock.patch.object(main.sys, "argv", argv),
+                mock.patch.object(main, "daemon_mode_configured", return_value=installed),
+                mock.patch.object(main, "_set_process_name"),
+                mock.patch.object(main, "_apply_startup_nice", side_effect=AssertionError),
+                mock.patch.object(main.config, "load", side_effect=AssertionError),
+                mock.patch.dict(main.sys.modules, {"gui.main_window": None}),
+                mock.patch.object(main, "QApplication") as app,
+                mock.patch("gui.daemon_window.DaemonWindow") as window,
+            ):
+                app.return_value.exec.return_value = 0
+                with self.assertRaises(SystemExit):
+                    main.main()
+                window.assert_called_once_with(start_minimized=True)
+                app.assert_called_once_with(["main.py", "--minimized"])

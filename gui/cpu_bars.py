@@ -261,6 +261,12 @@ class CpuHistoryWidget(QWidget):
         self._history = self._history[-self._HISTORY_LEN:]
         self.update()
 
+    def clear_history(self):
+        """Drop samples when a shared stream restarts or has no CPU reading."""
+        if self._history:
+            self._history.clear()
+            self.update()
+
     def paintEvent(self, event):
         """Draw a bright outline separately from the translucent area fill."""
         p = QPainter(self)
