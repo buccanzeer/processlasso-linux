@@ -10,6 +10,7 @@
 //! to the AMD X3D driver and kernel sysfs.
 
 pub mod hardware;
+pub mod local_accounts;
 pub mod process_sampler;
 pub mod scheduler;
 pub mod scheduler_helper;

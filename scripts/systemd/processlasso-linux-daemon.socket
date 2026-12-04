@@ -1,0 +1,15 @@
+# PLL-STATUS-001: enrolled users reach policy through a root-owned fixed endpoint.
+[Unit]
+Description=ProcessLasso Linux shared daemon socket
+
+[Socket]
+ListenStream=/run/processlasso-linux/daemon.sock
+SocketUser=root
+SocketGroup=processlasso-users
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+Service=processlasso-linux-daemon.service
+
+[Install]
+WantedBy=sockets.target

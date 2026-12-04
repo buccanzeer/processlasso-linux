@@ -1,0 +1,31 @@
+# PLL-STATUS-001: socket-activated root helper performs fixed typed scheduler operations.
+[Unit]
+Description=ProcessLasso Linux privileged scheduler helper
+Requires=processlasso-linux-scheduler.socket
+After=processlasso-linux-scheduler.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+Sockets=processlasso-linux-scheduler.socket
+ExecStart=/usr/local/libexec/processlasso-linux/processlasso-privileged --daemon-user processlasso-linux
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+# Canonical AMD driver attributes live beneath /sys/devices and must remain writable.
+ReadOnlyPaths=/proc/sys /sys
+ReadWritePaths=/sys/devices
+ProtectKernelTunables=no
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes

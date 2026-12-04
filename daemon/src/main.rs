@@ -6,12 +6,14 @@
 //!
 //! # Boundaries
 //!
-//! The service accepts explicitly enrolled UIDs, persists settings and game membership, and owns
-//! the socket protocol plus its bounded registration ingress. Launch commands run in the invoking
-//! account; runtime polling publishes process, game, device, and scheduler status. Scheduler
+//! The service accepts explicit development UIDs or local production group enrollment, persists
+//! settings and game membership, and owns the socket protocol plus its bounded registration
+//! ingress. Runtime polling publishes process, game, device, and scheduler status. Scheduler
 //! control is disabled unless startup explicitly opts in.
 //! Development startup binds the requested socket path as-is; an operator verifies and removes a
-//! stale development socket before restarting.
+//! stale development socket before restarting. Production adopts the manager-owned listening socket
+//! and snapshots root-managed local enrollment before starting workers.
+mod activation;
 mod runtime;
 mod scheduler_runtime;
 mod settings;
@@ -79,24 +81,35 @@ fn subscription_closed(stream: &UnixStream) -> bool {
 
 /// CLI paths and kernel-authenticated UID enrollment (PLL-STATUS-001).
 struct Options {
-    socket: PathBuf,
+    socket: Option<PathBuf>,
+    systemd_socket: bool,
+    enrollment_group: bool,
     state: PathBuf,
     runtime_state_dir: Option<PathBuf>,
     allowed: HashSet<u32>,
     enable_scheduler_control: bool,
 }
 impl Options {
-    /// Parse explicit socket and state paths plus one or more enrolled UIDs (PLL-STATUS-001).
+    /// Parse explicit state and either development UID enrollment or systemd activation (PLL-STATUS-001).
     fn parse() -> Result<Self, String> {
         Self::parse_args(std::env::args().skip(1))
     }
 
-    /// Parse valueless scheduler opt-in separately from valued startup options (PLL-STATUS-001).
+    /// Parse exclusive activation/enrollment modes and valueless opt-ins (PLL-STATUS-001).
     fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let (mut socket, mut state, mut allowed) = (None, None, HashSet::new());
         let mut enable_scheduler_control = false;
+        let mut systemd_socket = false;
+        let mut enrollment_group = false;
         let mut runtime_state_dir = None;
         while let Some(arg) = args.next() {
+            if arg == "--systemd-socket" {
+                if systemd_socket {
+                    return Err(format!("unknown or duplicate option {arg}"));
+                }
+                systemd_socket = true;
+                continue;
+            }
             if arg == "--enable-scheduler-control" {
                 if enable_scheduler_control {
                     return Err(format!("unknown or duplicate option {arg}"));
@@ -109,6 +122,12 @@ impl Options {
                 .ok_or_else(|| format!("missing value for {arg}"))?;
             match arg.as_str() {
                 "--socket" if socket.is_none() => socket = Some(PathBuf::from(value)),
+                "--enrollment-group" if !enrollment_group => {
+                    if value != activation::ENROLLMENT_GROUP {
+                        return Err("--enrollment-group must be processlasso-users".into());
+                    }
+                    enrollment_group = true;
+                }
                 "--state" if state.is_none() => state = Some(PathBuf::from(value)),
                 "--runtime-state-dir" if runtime_state_dir.is_none() => {
                     runtime_state_dir = Some(PathBuf::from(value));
@@ -119,11 +138,25 @@ impl Options {
                 _ => return Err(format!("unknown or duplicate option {arg}")),
             }
         }
-        if allowed.is_empty() {
-            return Err("at least one --allow-uid is required".into());
+        if systemd_socket {
+            if socket.is_some() || !enrollment_group || !allowed.is_empty() {
+                return Err("--systemd-socket requires --enrollment-group and excludes --socket/--allow-uid".into());
+            }
+        } else {
+            if enrollment_group {
+                return Err("--enrollment-group requires --systemd-socket".into());
+            }
+            if allowed.is_empty() {
+                return Err("at least one --allow-uid is required".into());
+            }
+            if socket.is_none() {
+                return Err("--socket is required".into());
+            }
         }
         Ok(Self {
-            socket: socket.ok_or("--socket is required")?,
+            socket,
+            systemd_socket,
+            enrollment_group,
             state: state.ok_or("--state is required")?,
             runtime_state_dir,
             allowed,
@@ -366,8 +399,19 @@ fn lock_state(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Start the polling/session owner with boot-scoped state, then bind for enrolled peer UIDs.
-fn run(options: Options) -> Result<(), String> {
+/// Resolve production enrollment and listener before starting the runtime owner.
+/// PLL-STATUS-001 preserves development startup behavior and removes boot-state entries for UIDs
+/// that are no longer enrolled.
+fn run(mut options: Options) -> Result<(), String> {
+    if options.enrollment_group {
+        options.allowed =
+            activation::enrolled_uids(unsafe { libc::geteuid() }).map_err(|e| e.to_string())?;
+    }
+    let activated_listener = if options.systemd_socket {
+        Some(activation::listener().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let _lock = lock_state(&options.state).map_err(|e| e.to_string())?;
     let (registry_path, scheduler_path) = match &options.runtime_state_dir {
         Some(directory) => {
@@ -401,9 +445,19 @@ fn run(options: Options) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let store = Arc::new(Mutex::new(store));
     let budget = Arc::new(AtomicUsize::new(0));
-    let listener = UnixListener::bind(&options.socket).map_err(|e| e.to_string())?;
-    fs::set_permissions(&options.socket, fs::Permissions::from_mode(0o660))
-        .map_err(|e| e.to_string())?;
+    let listener = match activated_listener {
+        Some(listener) => listener,
+        None => {
+            let path = options
+                .socket
+                .as_ref()
+                .ok_or("missing development socket")?;
+            let listener = UnixListener::bind(path).map_err(|e| e.to_string())?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o660))
+                .map_err(|e| e.to_string())?;
+            listener
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         let mut stream = incoming.map_err(|e| e.to_string())?;
@@ -447,6 +501,41 @@ fn main() {
 #[cfg(test)]
 mod option_tests {
     use super::*;
+    /// Production activation is explicit, exclusive, and retains empty local group enrollment.
+    #[test]
+    fn production_mode_requires_group() {
+        let parse = |args: &[&str]| Options::parse_args(args.iter().map(|s| s.to_string()));
+        let base = [
+            "--systemd-socket",
+            "--enrollment-group",
+            "processlasso-users",
+            "--state",
+            "/tmp/fixture.json",
+        ];
+        let options = parse(&base).unwrap();
+        assert!(options.systemd_socket);
+        assert!(options.allowed.is_empty());
+        for extra in [
+            vec!["--allow-uid", "1000"],
+            vec!["--socket", "/tmp/x"],
+            vec!["--systemd-socket"],
+            vec!["--enrollment-group", "processlasso-users"],
+        ] {
+            let mut args = base.to_vec();
+            args.extend(extra);
+            assert!(parse(&args).is_err());
+        }
+        assert!(parse(&["--systemd-socket", "--state", "/tmp/x"]).is_err());
+        assert!(parse(&[
+            "--systemd-socket",
+            "--enrollment-group",
+            "other",
+            "--state",
+            "/tmp/x"
+        ])
+        .is_err());
+    }
+
     /// Scheduler opt-in is valueless, defaults off, and rejects duplicate flags.
     #[test]
     fn scheduler_control_requires_explicit_flag() {

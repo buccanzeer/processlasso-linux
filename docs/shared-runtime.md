@@ -158,20 +158,25 @@ unknown modes, and non-sysfs control files. Writes use only the typed `cache` an
 and verify the resulting mode. The backend is opt-in at daemon startup through
 `--enable-scheduler-control`. The daemon defaults to `disabled`.
 
-The daemon runs under a dedicated non-root service account with no login, home directory, or sudo
-access. It requests scheduler writes through a thin root helper at the fixed
+The daemon runs under the dedicated non-root `processlasso-linux` service account, with no login,
+home directory, or sudo access. The daemon socket is fixed at
+`/run/processlasso-linux/daemon.sock`. Systemd creates it as root-owned, with group
+`processlasso-users` and mode `0660`. The daemon adopts that listener and snapshots members of the
+root-managed local `processlasso-users` group when it starts. Add or remove an account through the
+normal local group administration process, then restart the daemon so its UID enrollment snapshot
+refreshes. The socket unit owns the endpoint and remains available across daemon restarts.
+
+The daemon requests scheduler writes through the root helper at the fixed
 `/run/processlasso-linux/scheduler.sock` socket. The helper accepts requests only from the configured
 daemon UID, and the daemon authenticates the helper as root. The helper supports scheduler reads and
-applies only. The helper expects its listening socket from systemd. Helper packaging and production
-service setup remain pending.
+applies only, and systemd owns its listening socket.
 
 The daemon's `--runtime-state-dir DIR` option selects boot-local `sessions.json` and
-`scheduler.json` ledgers beneath an already existing directory. Without the option, development
-startup keeps the current sibling-file locations derived from `--state`. The intended service layout
-puts durable settings under `/var/lib` and boot-local ledgers under `/run`. The service layout uses
-`RuntimeDirectoryPreserve=yes` to retain runtime state across stops and starts in the same boot.
-The planned installer will provision both services and enroll the initial account in one command.
-Adding an account will be a separate explicit enrollment action. [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RuntimeDirectoryPreserve=)
+`scheduler.json` ledgers beneath an existing directory. Without the option, development startup
+keeps the current sibling-file locations derived from `--state`. The service stores durable settings
+under `/var/lib/processlasso-linux` and boot-local ledgers under `/run/processlasso-linux/state`.
+`RuntimeDirectoryPreserve=yes` retains runtime state across daemon stops and starts in the same boot.
+The daemon uses the runtime directory supplied by systemd and does not create it. [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RuntimeDirectoryPreserve=)
 
 The game launcher can select shared-runtime behavior with `--daemon`. An installed mode marker can
 enable it by default. `--review-shared-overrides` interactively reviews shared launch overrides and
@@ -179,6 +184,35 @@ records account-local approval. Launches proceed without overrides until the acc
 exact effective arguments and environment values. Launch commands, Steam/Proton setup, MFG preparation, and
 desktop focus remain in the launching account. Desktop and launcher affinity/nice cutover remains
 pending.
+
+## Staging and isolated activation check
+
+Build the daemon and privileged helper with the locked dependency set, then stage the runtime into
+a dedicated empty package root. Staging copies binaries, Python client files, systemd units, sysusers
+configuration, and launchers into the package root. [systemd socket activation](https://www.freedesktop.org/software/systemd/man/latest/sd_listen_fds.html)
+
+```sh
+cargo build --release --locked --manifest-path daemon/Cargo.toml
+package_root=$(mktemp -d /tmp/processlasso-stage.XXXXXX)
+bash scripts/stage-shared-runtime.sh "$package_root" daemon/target/release
+```
+
+The activation smoke check creates a private user and mount namespace and uses subordinate UID/GID
+mappings. Run it as a regular user from the repository root. It checks root-owned socket activation,
+operation under the dedicated non-root service UID, daemon enrollment and socket group permissions,
+and state preservation across a daemon restart.
+
+```sh
+PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private \
+    python tests/daemon_activation_smoke.py daemon/target/release/processlasso-daemon
+```
+
+These commands build and stage files and run the isolated smoke fixture. Production deployment is
+planned as one human-facing install command that provisions
+the service identity, initial account enrollment, files, and systemd units. It will require
+interactive administrator authentication for privileged system changes. Account enrollment changes
+will remain a separate explicit action. Run normal builds as an unprivileged user; invoke authorized
+install work only from a terminal where an administrator can enter the sudo password interactively.
 
 ## Developer checks
 
