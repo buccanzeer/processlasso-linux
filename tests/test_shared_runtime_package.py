@@ -33,10 +33,16 @@ class SharedRuntimePackageTests(unittest.TestCase):
             self.assertEqual((self.package / binary_path).stat().st_mode & 0o777, 0o755)
             socket = (units / f"processlasso-linux-{name}.socket").read_text()
             self.assertIn(f"Service=processlasso-linux-{name}.service", socket)
-        for name in ("processlasso-linux", "processlasso-linux-game"):
+        for name in ("processlasso-linux", "processlasso-linux-game", "processlasso-linux-settings"):
             self.assertEqual((self.package / "usr/local/bin" / name).stat().st_mode & 0o777, 0o755)
         client = self.package / "usr/local/lib/processlasso-linux"
         self.assertTrue((client / "daemon_launch.py").is_file())
+        self.assertIn(
+            "/usr/local/lib/processlasso-linux/processlasso_linux_settings.py",
+            (self.package / "usr/local/bin/processlasso-linux-settings").read_text(),
+        )
+        self.assertTrue((client / "processlasso_linux_settings.py").is_file())
+        self.assertTrue((client / "settings_migration.py").is_file())
         self.assertTrue((client / "gui/main_window.py").is_file())
         accounts = (self.package / "usr/local/lib/sysusers.d/processlasso-linux.conf").read_text()
         daemon = (units / "processlasso-linux-daemon.service").read_text()

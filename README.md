@@ -179,6 +179,9 @@ Existing installations can migrate their configuration and data directories
 with the [project rename guide](docs/project-rename.md) before installing the
 renamed application.
 
+For the shared daemon preview and instructions for importing account settings, see
+[Shared settings and runtime](docs/shared-runtime.md#import-an-existing-accounts-settings).
+
 For exact Current, Always, default, Game Mode, nice-offset, and ProBalance
 behavior, see [Policy semantics](docs/policy-semantics.md). Runtime state owners
 and cleanup triggers are documented in

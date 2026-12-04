@@ -50,7 +50,12 @@ cat > "$bin_dir/processlasso-linux-game" <<'EOF'
 #!/usr/bin/env bash
 exec /usr/bin/python3 /usr/local/lib/processlasso-linux/processlasso_linux_game.py "$@"
 EOF
-chmod 0755 -- "$bin_dir/processlasso-linux" "$bin_dir/processlasso-linux-game"
+cat > "$bin_dir/processlasso-linux-settings" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/python3 /usr/local/lib/processlasso-linux/processlasso_linux_settings.py "$@"
+EOF
+chmod 0755 -- "$bin_dir/processlasso-linux" "$bin_dir/processlasso-linux-game" \
+    "$bin_dir/processlasso-linux-settings"
 
 cat > "$desktop_dir/processlasso-linux.desktop" <<'EOF'
 [Desktop Entry]

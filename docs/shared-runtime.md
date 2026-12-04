@@ -231,6 +231,54 @@ based on the previous revision. Copy your changes before selecting **Discard dra
 Structured settings controls, process priority and affinity controls, and the tray interface are
 still pending.
 
+## Import an existing account's settings
+
+Once the shared daemon is running, each enrolled account can review and import its existing settings
+from `~/.config/processlasso-linux/config.json`. Run these commands from that account in a terminal.
+
+```sh
+processlasso-linux-settings migrate --preview
+processlasso-linux-settings migrate
+```
+
+Preview shows proposed changes and conflicts without saving. In an interactive import, choose the
+shared or local value for each conflict. The command shows the final proposed changes before asking
+for confirmation. Imports use the displayed shared revision. If another account saves during review,
+rerun the command to review the new values. Use `--file PATH` for an archived copy of the legacy
+configuration. From a source checkout, use `python processlasso_linux_settings.py` followed by the
+same arguments.
+
+Settings unique to either account are carried forward. Overlapping process policies are reviewed as
+an ordered group for that process. Game profiles with matching IDs, names or aliases are reviewed
+together. Keeping a shared ID can require the importing account to relink its local MFG mapping.
+Replacing a shared ID can require relinking for accounts already using that profile. Use the
+committed profile ID when relinking. Migration preserves the original local files for rollback.
+
+To relink an existing MFG setup, use a private temporary snapshot of the shared catalog. Look up
+the profile in the list, then configure that shared ID with the executable and options for this
+account. The MFG command adds or updates the entry for that ID in the local MFG file.
+
+```sh
+review_dir=$(mktemp -d /tmp/processlasso-mfg.XXXXXX)
+catalog="$review_dir/catalog.json"
+processlasso-linux-settings show > "$catalog"
+processlasso-linux-mfg --catalog "$catalog" list
+processlasso-linux-mfg --catalog "$catalog" configure SHARED_PROFILE_ID --exe /path/to/game.exe
+rm -- "$catalog"
+rmdir -- "$review_dir"
+```
+
+From a source checkout, the MFG command is `python mfg_game.py`. If you saved a specific DLL name or
+disabled individual MFG settings, pass the corresponding `--dll-name` or `--disabled` option to
+`configure`.
+
+Window settings, retired rules, private MFG configuration and launch approvals stay in each account.
+Wrapper commands and environment overrides are excluded by default. To include them in your review,
+add `--include-launch-overrides`. The overrides become readable by enrolled accounts after the save.
+The launcher still requires each account's local approval before using them. Keep secrets and
+account-specific paths out of shared values. The migration reads existing account files without
+changing them and saves through the same revisioned daemon API as the desktop.
+
 ## Staging and isolated activation check
 
 Build the daemon and privileged helper with the locked dependency set, then stage the runtime into
