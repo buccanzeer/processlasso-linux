@@ -9,15 +9,17 @@
 //! The sampler reads `/proc` and host accounting units, keeps CPU baselines between calls, and
 //! limits its effects to reads and in-memory state. The daemon controls the sampling cadence.
 
-use crate::hardware::GpuProcessSample;
+use crate::{hardware::GpuProcessSample, process_policy::EffectivePolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MAX_PROC_FILE_BYTES: u64 = 65_536;
+const MAX_ARG0_BYTES: u64 = 4096;
+const MAX_BASENAME_BYTES: usize = 1024;
 const MAX_ENVIRONMENT_BYTES: u64 = 1024 * 1024;
 const GAME_MARKER: &[u8] = b"PROCESS_LASSO_GAME_SESSION=";
 
@@ -35,6 +37,12 @@ pub struct ProcessSample {
     pub identity: ProcessIdentity,
     pub parent_pid: u32,
     pub comm: String,
+    /// The executable basename when available and meaningfully different from comm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Policy proposed from shared settings for an eligible process lifetime.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planned_policy: Option<EffectivePolicy>,
     pub uids: [u32; 4],
     /// Internal process state used to exclude zombies from session membership; omitted on the wire.
     #[serde(skip)]
@@ -51,12 +59,19 @@ pub struct ProcessSample {
     pub gpu_memory_used: Option<u64>,
 }
 
-/// Owns CPU baselines; callers schedule calls at the configured monitor cadence.
+struct ProcessBaseline {
+    ticks: u64,
+    at: Instant,
+    comm: String,
+    name: Option<String>,
+}
+
+/// Owns CPU and process-name baselines; callers schedule calls at the configured monitor cadence.
 pub struct LinuxProcessSampler {
     proc_root: PathBuf,
     ticks_per_second: u64,
     page_size: u64,
-    previous: HashMap<ProcessIdentity, (u64, Instant)>,
+    previous: HashMap<ProcessIdentity, ProcessBaseline>,
 }
 
 /// Parsed stat fields needed for identity, metrics, and cross-read validation.
@@ -171,30 +186,43 @@ impl LinuxProcessSampler {
             let Some(mem_rss) = stat.rss_pages.checked_mul(self.page_size) else {
                 continue;
             };
-            let cpu_percent = self
-                .previous
-                .get(&stat.identity)
-                .map_or(0.0, |&(ticks, at)| {
-                    let elapsed = now
-                        .checked_duration_since(at)
-                        .map_or(0.0, |d| d.as_secs_f64());
-                    match stat.cpu_ticks.checked_sub(ticks) {
-                        Some(delta) if elapsed > 0.0 => {
-                            delta as f64 / self.ticks_per_second as f64 / elapsed * 100.0
-                        }
-                        _ => 0.0,
+            let previous = self.previous.get(&stat.identity);
+            let cpu_percent = previous.map_or(0.0, |old| {
+                let elapsed = now
+                    .checked_duration_since(old.at)
+                    .map_or(0.0, |d| d.as_secs_f64());
+                match stat.cpu_ticks.checked_sub(old.ticks) {
+                    Some(delta) if elapsed > 0.0 => {
+                        delta as f64 / self.ticks_per_second as f64 / elapsed * 100.0
                     }
-                });
+                    _ => 0.0,
+                }
+            });
             let gpu = gpu
                 .and_then(|samples| samples.get(&pid))
-                .filter(|_| !stat.is_zombie && self.previous.contains_key(&stat.identity))
+                .filter(|_| !stat.is_zombie && previous.is_some())
                 .copied()
                 .unwrap_or_default();
-            next.insert(stat.identity, (stat.cpu_ticks, now));
+            let name = match previous {
+                Some(old) if old.comm == stat.comm => old.name.clone(),
+                _ if !stat.is_zombie => process_basename(&entry.path(), &stat),
+                _ => None,
+            };
+            next.insert(
+                stat.identity,
+                ProcessBaseline {
+                    ticks: stat.cpu_ticks,
+                    at: now,
+                    comm: stat.comm.clone(),
+                    name: name.clone(),
+                },
+            );
             samples.push(ProcessSample {
                 identity: stat.identity,
                 parent_pid: stat.parent_pid,
                 comm: stat.comm,
+                name,
+                planned_policy: None,
                 uids,
                 is_zombie: stat.is_zombie,
                 nice: stat.nice,
@@ -208,6 +236,43 @@ impl LinuxProcessSampler {
         self.previous = next;
         Ok(samples)
     }
+}
+
+/// Derive a Wine or truncated executable name from bounded argv[0] and discard its path.
+fn process_basename(directory: &Path, stat: &ProcessStat) -> Option<String> {
+    let file = File::open(directory.join("cmdline")).ok()?;
+    let mut first = Vec::new();
+    BufReader::with_capacity(256, file)
+        .take(MAX_ARG0_BYTES + 1)
+        .read_until(0, &mut first)
+        .ok()?;
+    if first.pop() != Some(0) || first.len() as u64 > MAX_ARG0_BYTES {
+        return None;
+    }
+    let argument = std::str::from_utf8(&first).ok()?;
+    let name = if argument.contains('\\') && argument.to_ascii_lowercase().ends_with(".exe") {
+        argument.rsplit(['/', '\\']).next()?
+    } else if stat.comm.len() >= 15 {
+        let basename = argument.rsplit('/').next()?;
+        if basename.len() <= 15 {
+            return None;
+        }
+        basename
+    } else {
+        return None;
+    };
+    if name.is_empty()
+        || name.len() > MAX_BASENAME_BYTES
+        || name == stat.comm
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let observed = parse_stat(
+        &read_proc_file(&directory.join("stat")).ok()?,
+        stat.identity.pid,
+    )?;
+    (observed.identity == stat.identity && observed.comm == stat.comm).then(|| name.to_owned())
 }
 
 /// Bound `/proc` pseudo-file reads; oversized or unreadable per-process data is skipped by callers.
@@ -406,6 +471,31 @@ mod tests {
         let serialized = serde_json::to_value(&second[0]).unwrap();
         assert_eq!(serialized["pid"], 42);
         assert!(serialized.get("cmdline").is_none());
+    }
+
+    /// Wine argv[0] yields only a bounded executable basename; other arguments remain private.
+    #[test]
+    fn executable_name_discards_paths_and_arguments() {
+        let (fixture, mut sampler) = Fixture::new();
+        fixture.process(42, 100, 20);
+        fs::write(
+            fixture.0.join("42/cmdline"),
+            b"Z:\\private\\LongGame.exe\0ENV_SECRET\0",
+        )
+        .unwrap();
+        let process = sampler.sample().unwrap().remove(0);
+        assert_eq!(process.name.as_deref(), Some("LongGame.exe"));
+        let frame = serde_json::to_string(&process).unwrap();
+        assert!(!frame.contains("private"));
+        assert!(!frame.contains("ENV_SECRET"));
+
+        fixture.process(42, 101, 20);
+        fs::write(
+            fixture.0.join("42/cmdline"),
+            vec![b'x'; MAX_ARG0_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(sampler.sample().unwrap()[0].name.is_none());
     }
 
     /// Current GPU observations require an identical predecessor, including after PID reuse.

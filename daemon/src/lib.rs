@@ -9,9 +9,12 @@
 //! results. Scheduler reconciliation uses a typed backend, with Linux control discovery constrained
 //! to the AMD X3D driver and kernel sysfs.
 
+mod casefold;
+pub mod cpu_list;
 pub mod hardware;
 pub mod local_accounts;
 mod nvml;
+pub mod process_policy;
 pub mod process_sampler;
 pub mod process_signal;
 pub mod scheduler;

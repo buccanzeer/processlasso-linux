@@ -127,7 +127,13 @@ def verify_real_launcher(context, uid, socket_path, observer, revision):
     selected_cpu = min(os.sched_getaffinity(0))
     inherited_nice = os.getpriority(os.PRIO_PROCESS, 0)
     expected_nice = max(-15, min(19, inherited_nice + 3))
-    observer.send((revision, {"game_mode": {
+    observer.send((revision, {
+        "cpu": {"default_affinity": str(selected_cpu)},
+        "process_policies": [
+            {"process_name": "SLEEP", "nice": 9},
+            {"process_name": "sleep", "ionice_class": 2, "ionice_level": 4},
+        ],
+        "game_mode": {
         "wrappers": ["/usr/bin/false"], "nice": inherited_nice, "games": [{
             "id": "launch-placement", "name": "sleep", "executable_aliases": ["sleep"],
             "affinity": str(selected_cpu), "nice": {"type": "offset", "offset": 3},
@@ -152,6 +158,12 @@ def verify_real_launcher(context, uid, socket_path, observer, revision):
                 game.owner_uid == uid and game.root_pid == child.pid and game.name == "sleep"
                 for game in runtime.games
             ):
+                process = next(p for p in runtime.processes if p.pid == child.pid)
+                assert process.planned_policy.affinity_kind is None
+                assert process.planned_policy.nice.value == 9
+                assert process.planned_policy.ionice == (2, 4)
+                assert any(p.planned_policy and p.planned_policy.affinity_kind == "default"
+                           for p in runtime.processes if p.pid != child.pid)
                 assert os.sched_getaffinity(child.pid) == {selected_cpu}
                 assert os.getpriority(os.PRIO_PROCESS, child.pid) == expected_nice
                 break
@@ -262,7 +274,7 @@ def check_shared_runtime(binary):
             returning.send("stop")
     print("Three authenticated UIDs shared settings and a runtime generation. Fourth UID denied. "
           "Restart retained settings and two live games. Each exit was published. "
-          "The ordinary launcher inherited shared placement and skipped an unapproved wrapper.")
+          "The ordinary launcher inherited shared placement and skipped an unapproved wrapper. Policy proposals exempted games from default affinity.")
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ class DaemonWindow(QMainWindow):
         self.scheduler_status = QLabel()
         self.cpu = CpuHistoryWidget()
         self.resources = ResourceSummaryWidget()
-        self.processes = self._table("PID", "Process", "UID", "CPU %", "RAM MiB", "Nice", "GPU %", "VRAM MiB")
+        self.processes = self._table("PID", "Process", "UID", "CPU %", "RAM MiB", "Nice", "GPU %", "VRAM MiB", "Planned policy")
         self.games = self._table("Game", "Owner UID", "Launcher PID")
         self.settings = SharedSettingsEditor(self._bridge)
         self.processes.setToolTip("Right-click a process owned by your account for actions.")
@@ -114,9 +114,10 @@ class DaemonWindow(QMainWindow):
             self.process_status.setText(f"{len(frame.processes)} processes")
         self._set_rows(self.processes, [
             (
-                p.pid, p.comm, str(p.uids[0]), round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1), p.nice,
+                p.pid, p.name or p.comm, str(p.uids[0]), round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1), p.nice,
                 "—" if p.gpu_percent is None else round(p.gpu_percent, 1),
                 "—" if p.gpu_memory_used is None else round(p.gpu_memory_used / 2**20, 1),
+                self._policy_text(p.planned_policy),
             )
             for p in frame.processes or ()
         ])
@@ -138,6 +139,22 @@ class DaemonWindow(QMainWindow):
         mode = frame.scheduler.observed_preference if frame.scheduler else None
         state = frame.scheduler.state.replace("_", " ") if frame.scheduler else "unavailable"
         self.scheduler_status.setText(f"Scheduler {state} · Observed preference {mode or 'unknown'}")
+
+    @staticmethod
+    def _policy_text(policy):
+        if policy is None:
+            return "—"
+        parts = []
+        if policy.affinity_cpulist is not None:
+            parts.append(f"{policy.affinity_kind.capitalize()} CPU {policy.affinity_cpulist}")
+        if policy.nice is not None:
+            nice = policy.nice
+            label = str(nice.value) if nice.kind == "absolute" else f"{nice.value:+d} [{nice.floor}, {nice.ceiling}]"
+            parts.append(f"Nice {label}")
+        if policy.ionice is not None:
+            io_class, level = policy.ionice
+            parts.append(f"I/O {io_class}" if level is None else f"I/O {io_class}/{level}")
+        return " · ".join(parts)
 
     def _process_menu(self, point):
         row = self.processes.rowAt(point.y())

@@ -1,5 +1,7 @@
 """Client for local Process Lasso settings and shared runtime samples."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
@@ -44,6 +46,8 @@ class DaemonProcess:
     cpu_percent: float
     gpu_percent: float | None = None
     gpu_memory_used: int | None = None
+    name: str | None = None
+    planned_policy: DaemonPolicy | None = None
 
     @classmethod
     def from_wire(cls, row):
@@ -67,10 +71,15 @@ class DaemonProcess:
             raise DaemonProtocolError("Invalid daemon process GPU utilization")
         if gpu_memory_used is not None and not _byte_count(gpu_memory_used):
             raise DaemonProtocolError("Invalid daemon process GPU memory")
+        name = row.get("name")
+        if name is not None and (not isinstance(name, str) or not name):
+            raise DaemonProtocolError("Invalid daemon process name")
+        policy = row.get("planned_policy")
         return cls(
             row["pid"], row["start_time_ticks"], row["parent_pid"], comm, tuple(uids),
             row["nice"], row["mem_rss"], float(cpu),
-            None if gpu_percent is None else float(gpu_percent), gpu_memory_used,
+            None if gpu_percent is None else float(gpu_percent), gpu_memory_used, name,
+            None if policy is None else DaemonPolicy.from_wire(policy),
         )
 
 
@@ -178,6 +187,43 @@ class LaunchNice:
                     and valid_nice(floor) and valid_nice(ceiling) and floor <= ceiling):
                 return cls("offset", offset, floor, ceiling)
         raise DaemonProtocolError("Invalid daemon launch nice value")
+
+
+@dataclass(frozen=True)
+class DaemonPolicy:
+    """Proposed affinity and priority policy from the daemon's committed revision."""
+
+    affinity_kind: str | None
+    affinity_cpulist: str | None
+    nice: LaunchNice | None
+    ionice: tuple[int, int | None] | None
+
+    @classmethod
+    def from_wire(cls, row):
+        if not isinstance(row, dict):
+            raise DaemonProtocolError("Invalid planned daemon policy")
+        affinity, nice, ionice = (row.get(field) for field in ("affinity", "nice", "ionice"))
+        if affinity is not None and (
+            not isinstance(affinity, dict) or affinity.get("kind") not in ("always", "default")
+            or not isinstance(affinity.get("cpulist"), str) or not affinity["cpulist"]
+        ):
+            raise DaemonProtocolError("Invalid planned daemon affinity")
+        io_policy = None
+        if ionice is not None:
+            if not isinstance(ionice, dict):
+                raise DaemonProtocolError("Invalid planned daemon I/O priority")
+            cls_num, level = ionice.get("class"), ionice.get("level")
+            if type(cls_num) is not int or not 0 <= cls_num <= 3 or (
+                level is not None and (type(level) is not int or not 0 <= level <= 7)
+            ):
+                raise DaemonProtocolError("Invalid planned daemon I/O priority")
+            io_policy = (cls_num, level)
+        return cls(
+            None if affinity is None else affinity["kind"],
+            None if affinity is None else affinity["cpulist"],
+            None if nice is None else LaunchNice.from_wire(nice),
+            io_policy,
+        )
 
 
 @dataclass(frozen=True)

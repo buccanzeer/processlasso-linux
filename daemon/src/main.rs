@@ -439,12 +439,11 @@ fn connection(
                 changes,
                 ..
             } => {
+                let previous_revision = locked.saved.revision;
                 let response = locked.patch(base_revision, &changes);
-                runtime.update_settings(
-                    locked.saved.revision,
-                    runtime::interval(&locked),
-                    scheduler_runtime::SchedulerSettings::from_store(&locked),
-                );
+                if locked.saved.revision != previous_revision {
+                    runtime.update_settings(runtime::PollingSettings::from_store(&locked));
+                }
                 drop(locked);
                 stream.write_all(&response)?;
             }
@@ -535,11 +534,9 @@ fn run(mut options: Options) -> Result<(), String> {
     };
     let store = Store::open(options.state)?;
     let runtime = runtime::Runtime::start(
-        store.saved.revision,
-        runtime::interval(&store),
+        runtime::PollingSettings::from_store(&store),
         registry_path,
         &options.allowed,
-        scheduler_runtime::SchedulerSettings::from_store(&store),
         scheduler_path,
         options.enable_scheduler_control,
     )

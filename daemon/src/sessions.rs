@@ -288,6 +288,18 @@ impl SessionRegistry {
             .collect()
     }
 
+    /// Return private process identities for in-daemon policy decisions.
+    pub fn member_identities(&self) -> impl Iterator<Item = ProcessIdentity> + '_ {
+        self.state
+            .sessions
+            .iter()
+            .flat_map(|session| &session.members)
+            .map(|member| ProcessIdentity {
+                pid: member.pid,
+                start_time_ticks: member.start_time_ticks,
+            })
+    }
+
     /// Report whether the current registry contains any public game session.
     pub fn is_active(&self) -> bool {
         !self.state.sessions.is_empty()
@@ -427,6 +439,8 @@ mod tests {
             },
             parent_pid,
             comm: "game".into(),
+            name: None,
+            planned_policy: None,
             uids: [uid; 4],
             nice: 0,
             mem_rss: 0,

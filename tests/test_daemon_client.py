@@ -165,6 +165,21 @@ class DaemonClientTests(unittest.TestCase):
         with self.assertRaises(DaemonProtocolError):
             DaemonProcess.from_wire(dict(row, gpu_percent=200))
 
+    def test_runtime_decodes_planned_policy_without_applying_settings_locally(self):
+        row = {"pid": 17, "start_time_ticks": 237, "parent_pid": 1, "comm": "Main",
+               "name": "Game.exe", "uids": [1000] * 4, "nice": 0, "mem_rss": 4096,
+               "cpu_percent": 0.0, "planned_policy": {
+                   "affinity": {"kind": "default", "cpulist": "0-3"},
+                   "nice": {"type": "offset", "offset": -2, "floor": -5, "ceiling": 10},
+                   "ionice": {"class": 2, "level": 3},
+               }}
+        self.serve(runtime_response(1, [row]))
+        process = self.client.get_runtime().processes[0]
+        self.assertEqual(process.name, "Game.exe")
+        self.assertEqual(process.planned_policy.affinity_cpulist, "0-3")
+        self.assertEqual(process.planned_policy.nice.value, -2)
+        self.assertEqual(process.planned_policy.ionice, (2, 3))
+
     def test_runtime_subscription_distinguishes_unavailable_and_empty(self):
         received = self.serve(runtime_response(1, None), runtime_response(4, []))
         with self.client.subscribe_runtime() as (snapshots, _):

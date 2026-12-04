@@ -256,6 +256,8 @@ mod tests {
             },
             parent_pid: 0,
             comm: "fixture".into(),
+            name: None,
+            planned_policy: None,
             uids: [uid; 4],
             is_zombie: false,
             nice: 0,

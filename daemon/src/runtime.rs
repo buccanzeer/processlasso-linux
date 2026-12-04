@@ -16,6 +16,7 @@ use crate::{
 };
 use processlasso_daemon::{
     hardware::{HardwareSample, LinuxHardwareSampler},
+    process_policy::PolicySet,
     process_sampler::{LinuxProcessSampler, ProcessIdentity, ProcessSample},
     scheduler_helper::SchedulerHelperBackend,
     sessions::{PublicSession, Registration, SessionRegistry, MAX_SESSION_NAME_BYTES},
@@ -72,11 +73,45 @@ fn process_owners(samples: Option<&[ProcessSample]>) -> HashMap<ProcessIdentity,
         .collect()
 }
 
-#[derive(Clone, Copy)]
-struct PollingSettings {
+/// One committed revision of all settings used by the polling owner.
+#[derive(Clone)]
+pub(crate) struct PollingSettings {
     revision: u64,
     interval: Duration,
     scheduler: SchedulerSettings,
+    policies: Arc<PolicySet>,
+}
+
+impl PollingSettings {
+    pub(crate) fn from_store(store: &Store) -> Self {
+        Self {
+            revision: store.saved.revision,
+            interval: interval(store),
+            scheduler: SchedulerSettings::from_store(store),
+            policies: Arc::new(PolicySet::from_settings(&store.saved.settings)),
+        }
+    }
+}
+
+/// Project configured policies from one committed revision onto eligible process lifetimes.
+fn project_policies(
+    samples: Option<&mut [ProcessSample]>,
+    policies: &PolicySet,
+    allowed: &HashSet<u32>,
+    sessions: &SessionRegistry,
+    games_verified: bool,
+) {
+    let Some(samples) = samples else { return };
+    let games: HashSet<_> = sessions.member_identities().collect();
+    for row in samples {
+        let uid = row.uids[0];
+        if row.is_zombie || uid == 0 || row.uids != [uid; 4] || !allowed.contains(&uid) {
+            continue;
+        }
+        let allow_default = games_verified && !games.contains(&row.identity);
+        row.planned_policy =
+            policies.resolve(row.name.as_deref().unwrap_or(&row.comm), allow_default);
+    }
 }
 
 struct RuntimeInputs {
@@ -199,17 +234,48 @@ struct Frame<'a> {
     scheduler: SchedulerStatus,
 }
 
-/// Encode one complete generation or a bounded explicit error (PLL-STATUS-001).
-fn encode(frame: Frame<'_>) -> Arc<Vec<u8>> {
-    let mut output = Bounded(Vec::new());
-    if serde_json::to_writer(&mut output, &frame).is_err() {
-        return error(
-            "runtime_too_large",
-            "runtime snapshot exceeds wire size limit",
-        );
+/// Preserve status frames when optional policy descriptions exceed the wire limit.
+fn encode_previews(base: Frame<'_>, mut processes: Option<&mut [ProcessSample]>) -> Arc<Vec<u8>> {
+    if let Some(encoded) = try_encode(Frame {
+        processes: processes.as_deref(),
+        ..base
+    }) {
+        return encoded;
     }
+    let mut had_enrichment = false;
+    if let Some(rows) = &mut processes {
+        for row in rows.iter_mut() {
+            let policy = row.planned_policy.take();
+            let name = row.name.take();
+            had_enrichment |= policy.is_some() || name.is_some();
+        }
+    }
+    if had_enrichment {
+        return encode(Frame {
+            processes: processes.as_deref(),
+            ..base
+        });
+    }
+    oversized_runtime()
+}
+
+fn oversized_runtime() -> Arc<Vec<u8>> {
+    error(
+        "runtime_too_large",
+        "runtime snapshot exceeds wire size limit",
+    )
+}
+
+/// Encode one complete generation or a bounded explicit error.
+fn encode(frame: Frame<'_>) -> Arc<Vec<u8>> {
+    try_encode(frame).unwrap_or_else(oversized_runtime)
+}
+
+fn try_encode(frame: Frame<'_>) -> Option<Arc<Vec<u8>>> {
+    let mut output = Bounded(Vec::new());
+    serde_json::to_writer(&mut output, &frame).ok()?;
     output.0.push(b'\n');
-    Arc::new(output.0)
+    Some(Arc::new(output.0))
 }
 
 /// Select the first configured monitor key, parse milliseconds, then clamp to 500–10000 ms.
@@ -247,14 +313,15 @@ impl Runtime {
     /// A random instance identifier distinguishes daemon restarts. The background owner publishes
     /// later generations at the effective monitor cadence and continues independently of clients.
     pub(crate) fn start(
-        revision: u64,
-        interval: Duration,
+        settings: PollingSettings,
         session_path: PathBuf,
         allowed: &HashSet<u32>,
-        scheduler_settings: SchedulerSettings,
         scheduler_path: PathBuf,
         enable_scheduler_control: bool,
     ) -> io::Result<Arc<Self>> {
+        let revision = settings.revision;
+        let interval = settings.interval;
+        let scheduler_settings = settings.scheduler;
         let mut random = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let instance: Arc<str> = random
@@ -273,39 +340,46 @@ impl Runtime {
             boot_id.trim().to_owned(),
         );
         let initial_hardware = hardware.sample();
-        let samples = sampler.sample().ok();
+        let mut samples = sampler.sample().ok();
         let mut previous_scan = samples.as_ref().and_then(|_| epoch_micros());
         let games_verified = reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
+        project_policies(
+            samples.as_deref_mut(),
+            &settings.policies,
+            allowed,
+            &sessions,
+            games_verified,
+        );
+        let allowed = allowed.clone();
         let runtime = Arc::new(Self {
             instance: instance.clone(),
             latest: Mutex::new(Publication {
                 generation: 1,
-                frame: encode(Frame {
-                    version: 1,
-                    kind: "runtime",
-                    instance: &instance,
-                    generation: 1,
-                    settings_revision: revision,
-                    processes: samples.as_deref(),
-                    hardware: &initial_hardware,
-                    games: &sessions.public(),
-                    games_verified,
-                    scheduler: scheduler.reconcile(
-                        revision,
-                        scheduler_settings,
-                        &sessions,
+                frame: encode_previews(
+                    Frame {
+                        version: 1,
+                        kind: "runtime",
+                        instance: &instance,
+                        generation: 1,
+                        settings_revision: revision,
+                        processes: None,
+                        hardware: &initial_hardware,
+                        games: &sessions.public(),
                         games_verified,
-                    ),
-                }),
+                        scheduler: scheduler.reconcile(
+                            revision,
+                            scheduler_settings,
+                            &sessions,
+                            games_verified,
+                        ),
+                    },
+                    samples.as_deref_mut(),
+                ),
                 owners: process_owners(samples.as_deref()),
             }),
             published: Condvar::new(),
             inputs: Mutex::new(RuntimeInputs {
-                settings: PollingSettings {
-                    revision,
-                    interval,
-                    scheduler: scheduler_settings,
-                },
+                settings,
                 registrations: VecDeque::new(),
             }),
             changed: Condvar::new(),
@@ -333,7 +407,10 @@ impl Runtime {
                                 },
                             )
                             .unwrap();
-                        (current.settings, std::mem::take(&mut current.registrations))
+                        (
+                            current.settings.clone(),
+                            std::mem::take(&mut current.registrations),
+                        )
                     };
                     for registration in pending {
                         let result = registration.register(&sampler, &mut sessions);
@@ -360,7 +437,7 @@ impl Runtime {
                     last_scheduler = settings.scheduler;
                     let (hardware_sample, gpu) =
                         hardware.sample_with_process_metrics(previous_scan);
-                    let samples = if previous_scan.is_some() {
+                    let mut samples = if previous_scan.is_some() {
                         sampler.sample_with_gpu(&gpu)
                     } else {
                         sampler.sample()
@@ -369,28 +446,38 @@ impl Runtime {
                     previous_scan = samples.as_ref().and_then(|_| epoch_micros());
                     let games_verified =
                         reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
+                    project_policies(
+                        samples.as_deref_mut(),
+                        &settings.policies,
+                        &allowed,
+                        &sessions,
+                        games_verified,
+                    );
                     // Preserve generation ordering rather than wrap to an identifier clients have seen.
                     let Some(next) = generation.checked_add(1) else {
                         return;
                     };
                     generation = next;
-                    let frame = encode(Frame {
-                        version: 1,
-                        kind: "runtime",
-                        instance: &instance,
-                        generation,
-                        settings_revision: settings.revision,
-                        processes: samples.as_deref(),
-                        hardware: &hardware_sample,
-                        games: &sessions.public(),
-                        games_verified,
-                        scheduler: scheduler.reconcile(
-                            settings.revision,
-                            settings.scheduler,
-                            &sessions,
+                    let frame = encode_previews(
+                        Frame {
+                            version: 1,
+                            kind: "runtime",
+                            instance: &instance,
+                            generation,
+                            settings_revision: settings.revision,
+                            processes: None,
+                            hardware: &hardware_sample,
+                            games: &sessions.public(),
                             games_verified,
-                        ),
-                    });
+                            scheduler: scheduler.reconcile(
+                                settings.revision,
+                                settings.scheduler,
+                                &sessions,
+                                games_verified,
+                            ),
+                        },
+                        samples.as_deref_mut(),
+                    );
                     let publication = Publication {
                         generation,
                         frame,
@@ -409,20 +496,11 @@ impl Runtime {
     /// The caller holds the store lock to preserve commit order. The polling thread uses this
     /// copy of the settings so a slow disk save cannot block sampling. Cadence or scheduler changes
     /// wake the owner for a fresh verified sample; other edits join the next scheduled sample.
-    pub(crate) fn update_settings(
-        &self,
-        revision: u64,
-        interval: Duration,
-        scheduler: SchedulerSettings,
-    ) {
+    pub(crate) fn update_settings(&self, settings: PollingSettings) {
         let mut inputs = self.inputs.lock().unwrap();
-        let changed =
-            inputs.settings.interval != interval || inputs.settings.scheduler != scheduler;
-        inputs.settings = PollingSettings {
-            revision,
-            interval,
-            scheduler,
-        };
+        let changed = inputs.settings.interval != settings.interval
+            || inputs.settings.scheduler != settings.scheduler;
+        inputs.settings = settings;
         if changed {
             self.changed.notify_one();
         }
@@ -564,6 +642,8 @@ mod tests {
             },
             parent_pid: 0,
             comm: "x".repeat(MAX_JSON),
+            name: None,
+            planned_policy: None,
             uids: [0; 4],
             is_zombie: false,
             nice: 0,
@@ -572,6 +652,16 @@ mod tests {
             gpu_percent: None,
             gpu_memory_used: None,
         };
+        let mut preview = [ProcessSample {
+            comm: "worker".into(),
+            name: Some("x".repeat(MAX_JSON)),
+            ..sample.clone()
+        }];
+        let trimmed = encode_previews(frame, Some(&mut preview));
+        let public: serde_json::Value = serde_json::from_slice(&trimmed).unwrap();
+        assert_eq!(public["processes"][0]["comm"], "worker");
+        assert!(public["processes"][0].get("name").is_none());
+
         let oversized = encode(Frame {
             generation: 2,
             processes: Some(&[sample]),

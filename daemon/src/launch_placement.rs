@@ -142,54 +142,15 @@ fn disabled(value: Option<&Value>) -> bool {
 ///
 /// Each ID must be an unsigned decimal value representable by `u16`. Inclusive ranges expand into
 /// the same sorted, de-duplicated result, and malformed or descending ranges return an error.
-/// A difference vector records range boundaries, then scans from CPU 0 through the highest
-/// requested endpoint. Its size therefore depends on that endpoint, bounded by `u16`.
+/// The shared parser merges overlapping intervals before expanding the result.
 fn affinity(value: Option<&Value>) -> Result<Option<Vec<u16>>, ()> {
     if disabled(value) {
         return Ok(None);
     }
     let raw = value.and_then(Value::as_str).ok_or(())?;
-    let mut changes = Vec::<i64>::new();
-    for part in raw.split(',') {
-        let mut ends = part.trim().split('-');
-        let start = cpu_id(ends.next().ok_or(())?)?;
-        let end = match ends.next() {
-            Some(end) => cpu_id(end)?,
-            None => start,
-        };
-        if ends.next().is_some() || start > end {
-            return Err(());
-        }
-        let boundary = usize::from(end) + 1;
-        if boundary >= changes.len() {
-            changes.resize(boundary + 1, 0);
-        }
-        changes[usize::from(start)] += 1;
-        changes[boundary] -= 1;
-    }
-    // The last boundary is where the highest requested range ends, past its last CPU.
-    changes.pop();
-    let mut coverage = 0_i64;
-    let cpus = changes
-        .into_iter()
-        .enumerate()
-        .filter_map(|(cpu, delta)| {
-            coverage += delta;
-            (coverage > 0).then_some(cpu as u16)
-        })
-        .collect();
-    Ok(Some(cpus))
-}
-
-/// Parse one unsigned decimal CPU ID after trimming surrounding whitespace.
-///
-/// Signs, empty endpoints, non-decimal digits, and integer overflow are rejected.
-fn cpu_id(raw: &str) -> Result<u16, ()> {
-    let raw = raw.trim();
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(());
-    }
-    raw.parse().map_err(|_| ())
+    processlasso_daemon::cpu_list::parse_cpu_list(raw)
+        .map(Some)
+        .ok_or(())
 }
 
 /// Parse a legacy absolute nice integer or a tagged absolute/offset policy.

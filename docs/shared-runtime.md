@@ -190,6 +190,20 @@ under `/var/lib/processlasso-linux` and boot-local ledgers under `/run/processla
 `RuntimeDirectoryPreserve=yes` retains runtime state across daemon stops and starts in the same boot.
 The daemon uses the runtime directory supplied by systemd and does not create it. [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RuntimeDirectoryPreserve=)
 
+## Planned process policies
+
+The shared process table shows the daemon's proposed CPU affinity, niceness, and I/O priority for
+eligible processes. The daemon compiles saved exact-name rules from the committed revision and
+resolves later rule values independently for each field. Default affinity applies as a proposal
+when a process has no explicit affinity rule and the daemon can verify that it is outside a game
+session. This preview leaves process priorities and affinity unchanged.
+
+Matching uses the Linux task name and, where available, the executable basename for Wine or names
+truncated by Linux. The daemon reads the bounded first argument to derive that basename for a new
+process identity or changed task name. The runtime frame carries only the basename. If a large
+set of policy descriptions exceeds the runtime frame limit, the frame retains the process readings
+and leaves out the optional policy and executable-name details.
+
 ## Manual process actions
 
 In the shared desktop's Processes tab, right-click a process owned by your account and choose
