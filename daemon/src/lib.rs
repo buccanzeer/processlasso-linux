@@ -14,6 +14,7 @@
 mod casefold;
 pub mod cpu_list;
 pub mod hardware;
+pub mod io_policy_state;
 pub mod local_accounts;
 pub mod manual_overrides;
 mod nvml;

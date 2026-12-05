@@ -9,7 +9,8 @@
 //! connection. Requests carry typed preferences or exact process lifetimes and typed actions.
 use crate::local_accounts::enrolled_accounts;
 use crate::process_nice::{
-    set_owned_process_affinity, set_owned_process_ionice, set_owned_process_nice,
+    set_owned_process_affinity, set_owned_process_conditional_io, set_owned_process_ionice,
+    set_owned_process_nice, validate_conditional_io, ConditionalIoWrite, MAX_CONDITIONAL_IO_WRITES,
 };
 use crate::process_sampler::ProcessIdentity;
 use crate::process_signal::{
@@ -60,13 +61,17 @@ impl SchedulerBackend for SchedulerHelperBackend {
     }
 }
 
-/// Process action accepted by the privileged helper after ownership checks.
+/// Typed process action sent to the helper after daemon authentication.
+///
+/// `ConditionalIo` carries exact thread lifetimes with expected and target values. The helper
+/// verifies enrollment and account ownership before attempting each bounded conditional write.
 #[derive(Clone)]
 pub enum ProcessOperation {
     Signal(ProcessSignal),
     Nice(i32),
     Affinity(Vec<u16>),
     Ionice { class: u8, level: u8 },
+    ConditionalIo(Vec<ConditionalIoWrite>),
 }
 
 /// Request a typed action under the authenticated account's credentials.
@@ -110,7 +115,10 @@ pub fn process_action_was_rejected(err: &io::Error) -> bool {
         .is_some_and(|source| source.is::<ProcessNotApplied>())
 }
 
-/// Encode PLL-STATUS-001 actions; affinity alone appends a bounded count and sorted CPU IDs.
+/// Encode PLL-STATUS-001 actions with bounded affinity or exact conditional I/O payloads.
+///
+/// Conditional entries carry one TID/start-time pair plus expected and target class/level bytes;
+/// helper decoding and validation happen before the account-credential worker is created.
 fn encode_process_request(
     uid: u32,
     identity: ProcessIdentity,
@@ -119,6 +127,24 @@ fn encode_process_request(
     let mut request = vec![0; 24];
     request[..4].copy_from_slice(&PROCESS_MAGIC);
     match operation {
+        ProcessOperation::ConditionalIo(writes) => {
+            validate_conditional_io(&writes)?;
+            if identity.start_time_ticks == 0 {
+                return Err(invalid("invalid leader lifetime"));
+            }
+            request[4] = 6;
+            request.extend_from_slice(&(writes.len() as u32).to_le_bytes());
+            for write in writes {
+                request.extend_from_slice(&write.thread.pid.to_le_bytes());
+                request.extend_from_slice(&write.thread.start_time_ticks.to_le_bytes());
+                request.extend_from_slice(&[
+                    write.expected.0,
+                    write.expected.1,
+                    write.target.0,
+                    write.target.1,
+                ]);
+            }
+        }
         ProcessOperation::Signal(ProcessSignal::Terminate) => request[4] = 1,
         ProcessOperation::Signal(ProcessSignal::Kill) => request[4] = 2,
         ProcessOperation::Nice(nice) if (-20..=19).contains(&nice) => {
@@ -422,6 +448,9 @@ fn serve_connection(
         let enrolled = enrolled_accounts(daemon_uid)?;
         let gid = *enrolled.get(&uid).ok_or(io::ErrorKind::PermissionDenied)?;
         match operation {
+            ProcessOperation::ConditionalIo(writes) => {
+                set_owned_process_conditional_io(identity, uid, gid, writes)
+            }
             ProcessOperation::Signal(signal) => signal_owned_process(identity, uid, gid, signal),
             ProcessOperation::Nice(nice) => set_owned_process_nice(identity, uid, gid, nice),
             ProcessOperation::Affinity(cpus) => {
@@ -447,14 +476,19 @@ fn serve_frame(
         stream.read_exact(&mut request[8..])?;
     }
     let mut payload = Vec::new();
-    if magic == PROCESS_MAGIC && request[4] == 4 {
+    if magic == PROCESS_MAGIC && matches!(request[4], 4 | 6) {
         let mut count = [0; 4];
         stream.read_exact(&mut count)?;
         let count = u32::from_le_bytes(count) as usize;
-        if !(1..=65536).contains(&count) {
+        let (maximum, width) = if request[4] == 6 {
+            (MAX_CONDITIONAL_IO_WRITES, 16)
+        } else {
+            (65536, 2)
+        };
+        if !(1..=maximum).contains(&count) {
             return Err(invalid("invalid affinity CPU count"));
         }
-        payload.resize(count * 2, 0);
+        payload.resize(count * width, 0);
         stream.read_exact(&mut payload)?;
     }
     let mut extra = [0];
@@ -506,10 +540,32 @@ fn execute_process_payload(
     payload: &[u8],
     perform: impl FnOnce(u32, ProcessIdentity, ProcessOperation) -> io::Result<()>,
 ) -> io::Result<()> {
-    if request[..4] != PROCESS_MAGIC || (request[4] != 4 && !payload.is_empty()) {
+    if request[..4] != PROCESS_MAGIC || (!matches!(request[4], 4 | 6) && !payload.is_empty()) {
         return Err(invalid("invalid process action payload"));
     }
     let operation = match (request[4], &request[5..8]) {
+        (6, [0, 0, 0]) => {
+            let (entries, trailing) = payload.as_chunks::<16>();
+            if entries.is_empty()
+                || entries.len() > MAX_CONDITIONAL_IO_WRITES
+                || !trailing.is_empty()
+            {
+                return Err(invalid("invalid conditional I/O payload length"));
+            }
+            let writes: Vec<_> = entries
+                .iter()
+                .map(|entry| ConditionalIoWrite {
+                    thread: ProcessIdentity {
+                        pid: u32::from_le_bytes(entry[..4].try_into().unwrap()),
+                        start_time_ticks: u64::from_le_bytes(entry[4..12].try_into().unwrap()),
+                    },
+                    expected: (entry[12], entry[13]),
+                    target: (entry[14], entry[15]),
+                })
+                .collect();
+            validate_conditional_io(&writes)?;
+            ProcessOperation::ConditionalIo(writes)
+        }
         (1, [0, 0, 0]) => ProcessOperation::Signal(ProcessSignal::Terminate),
         (2, [0, 0, 0]) => ProcessOperation::Signal(ProcessSignal::Kill),
         (3, [value, 0, 0]) if (-20..=19).contains(&(*value as i8)) => {
@@ -538,6 +594,9 @@ fn execute_process_payload(
     let start_time_ticks = u64::from_le_bytes(request[16..24].try_into().unwrap());
     if uid == 0 || uid == u32::MAX || pid == 0 || pid > i32::MAX as u32 {
         return Err(invalid("invalid process action identity"));
+    }
+    if request[4] == 6 && start_time_ticks == 0 {
+        return Err(invalid("invalid leader lifetime"));
     }
     perform(
         uid,
@@ -586,6 +645,132 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    /// The wire bounds count before allocation and rejects truncation and trailing bytes.
+    #[test]
+    fn conditional_io_wire_bounds() {
+        let identity = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 8,
+        };
+        let write = ConditionalIoWrite {
+            thread: ProcessIdentity {
+                pid: 43,
+                start_time_ticks: 9,
+            },
+            expected: (0, 0),
+            target: (2, 4),
+        };
+        let frame =
+            encode_process_request(1001, identity, ProcessOperation::ConditionalIo(vec![write]))
+                .unwrap();
+        let mut oversized = frame.clone();
+        oversized[24..28].copy_from_slice(&65u32.to_le_bytes());
+        let mut zero = frame.clone();
+        zero[24..28].copy_from_slice(&0u32.to_le_bytes());
+        let mut reserved = frame.clone();
+        reserved[7] = 1;
+        for input in [
+            oversized,
+            zero,
+            reserved,
+            frame[..43].to_vec(),
+            [frame.clone(), vec![0]].concat(),
+        ] {
+            let mut wire = Wire {
+                input: io::Cursor::new(input),
+                output: vec![],
+            };
+            let mut backend = Backend {
+                mode: Preference::Cache,
+                writes: 0,
+            };
+            let result = serve_frame(&mut wire, &mut backend, |_, _, _| {
+                panic!("invalid dispatch")
+            });
+            assert!(result.is_err() || wire.output.get(4) == Some(&3));
+            assert_eq!(backend.writes, 0);
+        }
+        let mut wire = Wire {
+            input: io::Cursor::new(frame),
+            output: vec![],
+        };
+        let mut backend = Backend {
+            mode: Preference::Cache,
+            writes: 0,
+        };
+        serve_frame(&mut wire, &mut backend, |_, _, operation| {
+            assert!(matches!(operation, ProcessOperation::ConditionalIo(_)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(wire.output[4], 0);
+    }
+
+    /// Kind six roundtrips unsorted exact lifetimes and rejects malformed entries (PLL-STATUS-001).
+    #[test]
+    fn conditional_io_protocol() {
+        let identity = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 8,
+        };
+        let writes = vec![
+            ConditionalIoWrite {
+                thread: ProcessIdentity {
+                    pid: 44,
+                    start_time_ticks: 10,
+                },
+                expected: (0, 0),
+                target: (2, 4),
+            },
+            ConditionalIoWrite {
+                thread: ProcessIdentity {
+                    pid: 43,
+                    start_time_ticks: 9,
+                },
+                expected: (3, 0),
+                target: (0, 0),
+            },
+        ];
+        let request = encode_process_request(
+            1001,
+            identity,
+            ProcessOperation::ConditionalIo(writes.clone()),
+        )
+        .unwrap();
+        assert_eq!(request.len(), 28 + 32);
+        assert_eq!(&request[24..28], &2u32.to_le_bytes());
+        let header = request[..24].try_into().unwrap();
+        execute_process_payload(header, &request[28..], |uid, actual, operation| {
+            assert_eq!(uid, 1001);
+            assert_eq!(actual, identity);
+            let ProcessOperation::ConditionalIo(actual) = operation else {
+                panic!("wrong operation")
+            };
+            assert_eq!(actual, writes);
+            Ok(())
+        })
+        .unwrap();
+        for length in [0, 15, 17] {
+            assert!(
+                execute_process_payload(header, &vec![0; length], |_, _, _| panic!(
+                    "invalid dispatch"
+                ))
+                .is_err()
+            );
+        }
+        let mut duplicate = request[28..].to_vec();
+        duplicate[16..20].copy_from_slice(&44u32.to_le_bytes());
+        assert!(
+            execute_process_payload(header, &duplicate, |_, _, _| panic!("duplicate dispatch"))
+                .is_err()
+        );
+        let mut realtime = request[28..].to_vec();
+        realtime[12] = 1;
+        assert!(
+            execute_process_payload(header, &realtime, |_, _, _| panic!("RT dispatch")).is_err()
+        );
+    }
+
     use super::*;
     /// Owned backend fixture records mutations without privileged hardware access.
     struct Backend {

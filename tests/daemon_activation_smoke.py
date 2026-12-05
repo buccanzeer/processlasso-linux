@@ -182,6 +182,8 @@ def thread_control_target(alice, service_gid):
     """Keep a recognizable process and two live threads across a daemon restart."""
     program = """
 import ctypes, os, resource, threading, time
+import psutil
+psutil.Process().ionice(0, 0)
 assert ctypes.CDLL(None).prctl(15, b"pll-control", 0, 0, 0) == 0
 os.setpriority(os.PRIO_PROCESS, 0, 0)
 resource.setrlimit(resource.RLIMIT_NICE, (0, 0))
@@ -398,7 +400,7 @@ def run(binary, helper=None):
                             "monitor": {"interval_ms": 500},
                             "process_policies": [{
                                 "process_name": "pll-control", "nice": 10,
-                                "affinity": "0-3", "ionice_class": 2, "ionice_level": 4,
+                                "affinity": "0-3", "ionice_class": 0,
                             }],
                         },
                     ).revision)

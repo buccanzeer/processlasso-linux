@@ -10,6 +10,7 @@
 //! ordering, cadence, and one latest complete frame. Client connections read replaceable publications, so
 //! subscriber lifetimes do not control sampling or retain intermediate generations.
 use crate::{
+    automatic_io::AutomaticIo,
     process_control::{ProcessAction, ProcessControls},
     scheduler_runtime::{SchedulerController, SchedulerSettings, SchedulerStatus},
     settings::{error, Store},
@@ -354,6 +355,7 @@ impl Runtime {
         scheduler_path: PathBuf,
         enable_scheduler_control: bool,
         manual_overrides_path: Option<PathBuf>,
+        automatic_io_path: Option<PathBuf>,
     ) -> io::Result<Arc<Self>> {
         let revision = settings.revision;
         let interval = settings.interval;
@@ -371,6 +373,7 @@ impl Runtime {
         let mut sessions = SessionRegistry::open(session_path, boot_id.trim().to_owned())?;
         sessions.retain_enrolled(allowed)?;
         let mut controls = ProcessControls::open(manual_overrides_path, boot_id.trim());
+        let mut automatic_io = AutomaticIo::open(automatic_io_path, boot_id.trim());
         let mut scheduler = SchedulerController::new(
             enable_scheduler_control.then(SchedulerHelperBackend::system),
             scheduler_path,
@@ -506,6 +509,11 @@ impl Runtime {
                         games_verified,
                         &controls,
                     );
+                    let settings_current =
+                        worker.inputs.lock().unwrap().settings.revision == settings.revision;
+                    if let Some(samples) = samples.as_deref().filter(|_| settings_current) {
+                        automatic_io.reconcile(&sampler, samples, &owners, &allowed, &controls);
+                    }
                     // Preserve generation ordering rather than wrap to an identifier clients have seen.
                     let Some(next) = generation.checked_add(1) else {
                         return;

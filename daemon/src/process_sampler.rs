@@ -97,6 +97,14 @@ struct ProcessBaseline {
     name: Option<String>,
 }
 
+/// A resumed directory walk tied to one verified owner and leader lifetime.
+pub struct OwnedThreadCursor {
+    identity: ProcessIdentity,
+    uid: u32,
+    entries: std::iter::Peekable<fs::ReadDir>,
+    paged: bool,
+}
+
 /// Owns CPU and process-name baselines; callers schedule calls at the configured monitor cadence.
 pub struct LinuxProcessSampler {
     proc_root: PathBuf,
@@ -168,19 +176,46 @@ impl LinuxProcessSampler {
         uid: u32,
         budget: usize,
     ) -> io::Result<OwnedThreads> {
+        self.owned_thread_page(identity, uid, budget, &mut None)
+    }
+
+    /// Resume bounded observation of a large thread group without revisiting its prefix.
+    ///
+    /// A resumed walk does not prove which earlier threads still exist. Only a single successful
+    /// page covering the directory marks its result complete for absence-based recovery pruning.
+    pub fn owned_thread_page(
+        &self,
+        identity: ProcessIdentity,
+        uid: u32,
+        budget: usize,
+        cursor: &mut Option<OwnedThreadCursor>,
+    ) -> io::Result<OwnedThreads> {
         if self.owned_live_identity(identity.pid, uid) != Some(identity) {
+            *cursor = None;
             return Ok(OwnedThreads::default());
         }
-        let tasks = self.proc_root.join(identity.pid.to_string()).join("task");
+        if budget == 0 {
+            return Ok(OwnedThreads::default());
+        }
+        if cursor
+            .as_ref()
+            .is_none_or(|scan| scan.identity != identity || scan.uid != uid)
+        {
+            *cursor = None;
+            let tasks = self.proc_root.join(identity.pid.to_string()).join("task");
+            *cursor = Some(OwnedThreadCursor {
+                identity,
+                uid,
+                entries: fs::read_dir(tasks)?.peekable(),
+                paged: false,
+            });
+        }
+        let scan = cursor.as_mut().unwrap();
         let mut result = OwnedThreads {
             observations: Vec::new(),
-            complete: true,
+            complete: !scan.paged,
         };
-        for (index, entry) in fs::read_dir(tasks)?.enumerate() {
-            if index >= budget {
-                result.complete = false;
-                break;
-            }
+        for entry in scan.entries.by_ref().take(budget) {
             let Ok(entry) = entry else {
                 result.complete = false;
                 continue;
@@ -230,12 +265,43 @@ impl LinuxProcessSampler {
             }
         }
         if self.owned_live_identity(identity.pid, uid) != Some(identity) {
+            *cursor = None;
             return Ok(OwnedThreads::default());
+        }
+        if scan.entries.peek().is_some() {
+            scan.paged = true;
+            result.complete = false;
+        } else {
+            *cursor = None;
         }
         result
             .observations
             .sort_unstable_by_key(|item| item.identity.pid);
         Ok(result)
+    }
+
+    /// Retain debt unless the selected thread is confirmed gone, reused or no longer owned.
+    pub fn thread_may_still_be_live(
+        &self,
+        leader: ProcessIdentity,
+        thread: ProcessIdentity,
+        uid: u32,
+    ) -> bool {
+        if self.owned_live_identity(leader.pid, uid) != Some(leader) {
+            return true;
+        }
+        let directory = self
+            .proc_root
+            .join(leader.pid.to_string())
+            .join("task")
+            .join(thread.pid.to_string());
+        let may_live = match read_process(&directory, thread.pid) {
+            Some((stat, uids)) => stat.identity == thread && uids == [uid; 4] && !stat.is_zombie,
+            None => {
+                !matches!(fs::metadata(directory), Err(err) if err.kind() == io::ErrorKind::NotFound)
+            }
+        };
+        may_live || self.owned_live_identity(leader.pid, uid) != Some(leader)
     }
 
     /// Preserve a known lifetime when one scan omitted it and its exit cannot be confirmed.
@@ -607,6 +673,72 @@ mod tests {
         let dead = sampler.owned_threads(identity, 1000, 10).unwrap();
         assert!(!dead.complete);
         assert!(dead.observations.is_empty());
+    }
+
+    /// Prove exit or reuse without treating a live unreadable task as absent.
+    #[test]
+    fn exact_thread_liveness_preserves_unreadable_records() {
+        let (fixture, sampler) = Fixture::new();
+        fixture.process(31, 131, 15);
+        fs::write(
+            fixture.0.join("31/status"),
+            "Pid: 31\nUid: 1000 1000 1000 1000\n",
+        )
+        .unwrap();
+        let leader = ProcessIdentity {
+            pid: 31,
+            start_time_ticks: 131,
+        };
+        let thread = ProcessIdentity {
+            pid: 32,
+            start_time_ticks: 132,
+        };
+        thread_fixture(&fixture, 32, [1000; 4]);
+        assert!(sampler.thread_may_still_be_live(leader, thread, 1000));
+        assert!(!sampler.thread_may_still_be_live(
+            leader,
+            ProcessIdentity {
+                start_time_ticks: 130,
+                ..thread
+            },
+            1000
+        ));
+        fs::remove_file(fixture.0.join("31/task/32/status")).unwrap();
+        assert!(sampler.thread_may_still_be_live(leader, thread, 1000));
+        fs::remove_dir_all(fixture.0.join("31/task/32")).unwrap();
+        assert!(!sampler.thread_may_still_be_live(leader, thread, 1000));
+    }
+
+    /// Page through oversized thread groups without treating a page as a full task census.
+    #[test]
+    fn owned_thread_pages_progress_through_large_groups() {
+        let (fixture, sampler) = Fixture::new();
+        fixture.process(31, 131, 15);
+        fs::write(
+            fixture.0.join("31/status"),
+            "Pid: 31\nUid: 1000 1000 1000 1000\n",
+        )
+        .unwrap();
+        let identity = ProcessIdentity {
+            pid: 31,
+            start_time_ticks: 131,
+        };
+        for tid in 32..37 {
+            thread_fixture(&fixture, tid, [1000; 4]);
+        }
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        for length in [2, 2, 1] {
+            let page = sampler
+                .owned_thread_page(identity, 1000, 2, &mut cursor)
+                .unwrap();
+            assert!(!page.complete);
+            assert_eq!(page.observations.len(), length);
+            seen.extend(page.observations.into_iter().map(|item| item.identity.pid));
+        }
+        assert!(cursor.is_none());
+        seen.sort_unstable();
+        assert_eq!(seen, vec![32, 33, 34, 35, 36]);
     }
 
     /// Use the live /proc path and real read-only control calls for the current thread.

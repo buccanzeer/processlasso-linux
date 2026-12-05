@@ -64,6 +64,17 @@ pub struct IoPriority {
     pub level: Option<u8>,
 }
 
+impl IoPriority {
+    /// Normalize the saved ionice defaults for writes that can be restored as an ordinary user.
+    pub fn automatic_value(&self) -> Option<(u8, u8)> {
+        match self.class {
+            0 | 3 => Some((self.class, 0)),
+            2 => Some((2, self.level.unwrap_or(4))),
+            _ => None,
+        }
+    }
+}
+
 /// Casefolded exact-name policies with default affinity stored for separate session gating.
 #[derive(Debug, Default)]
 pub struct PolicySet {

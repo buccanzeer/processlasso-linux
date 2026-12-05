@@ -90,6 +90,11 @@ impl ManualOverrides {
         })
     }
 
+    /// Automatic policy must wait for reopen after an ambiguous state replacement.
+    pub fn is_certain(&self) -> bool {
+        !self.uncertain
+    }
+
     /// Return whether this exact owner, lifetime and field has durable manual intent.
     pub fn contains(&self, uid: u32, identity: ProcessIdentity, field: PolicyField) -> bool {
         self.marks.contains(&Mark {

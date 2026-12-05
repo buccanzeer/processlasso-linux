@@ -4,11 +4,12 @@
 //! then forks a child to perform a signal or per-thread nice, affinity, or I/O priority update.
 //! The child permanently adopts the target account's user and group IDs, clears supplementary
 //! groups and capabilities, and verifies those credentials before acting. Signals use the pidfd;
-//! scheduling controls use two bounded task-directory passes with per-thread validation and
-//! readback. A control failure after
-//! successful writes reports an incomplete result through a dedicated status stage, while child
-//! timeout or another failure can leave the final state unconfirmed. The parent receives a
-//! fixed-size stage and errno record and does not retry an action with root credentials.
+//! nice and affinity use two bounded task-directory passes, while conditional I/O uses only its
+//! supplied thread lifetimes. Each listed thread receives ownership and lifetime checks plus value
+//! readback. A control failure after successful writes reports aggregate incomplete application
+//! through a dedicated status stage, while a child timeout or another failure can leave the final
+//! state unconfirmed. The parent receives a fixed-size stage and errno record and does not retry
+//! an action with root credentials.
 //!
 //! # Boundaries
 //!
@@ -51,13 +52,18 @@ pub fn signal_owned_process(
 #[derive(Clone, Copy)]
 pub(crate) enum ChildOperation<'a> {
     Signal(i32),
+    ConditionalIo(
+        ProcessIdentity,
+        &'a [crate::process_nice::ConditionalIoWrite],
+    ),
     Threads(ProcessIdentity, crate::process_nice::ThreadControl<'a>),
 }
 
-/// Validate a lifetime and run one action under permanent account credentials.
+/// Validate a process lifetime and run one action under permanent account credentials.
 ///
-/// The single-threaded root helper supplies authenticated account IDs; the child keeps only its
-/// pidfd and report pipe, with a 250ms kernel deadline and no privileged retry.
+/// The single-threaded root helper supplies authenticated account IDs. The child keeps only its
+/// pidfd and report pipe, checks listed TID identities for conditional I/O without discovering
+/// threads, and runs under a 250ms kernel deadline with no privileged retry.
 pub(crate) fn run_owned_process(
     identity: ProcessIdentity,
     uid: u32,
@@ -353,6 +359,9 @@ unsafe fn control_child(
     }
     let signal = match operation {
         ChildOperation::Signal(signal) => signal,
+        ChildOperation::ConditionalIo(identity, writes) => {
+            crate::process_nice::conditional_io_child(pidfd, report_fd, identity, uid, writes);
+        }
         ChildOperation::Threads(identity, control) => {
             crate::process_nice::threads_child(pidfd, report_fd, identity, uid, &control);
         }

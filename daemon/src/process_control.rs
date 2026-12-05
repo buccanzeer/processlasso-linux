@@ -106,6 +106,25 @@ impl ProcessControls {
         }
     }
 
+    /// Automatic apply and restore depend on certainty about all manual overrides.
+    pub(crate) fn can_reconcile_automatic(&self) -> bool {
+        self.overrides
+            .as_ref()
+            .is_some_and(ManualOverrides::is_certain)
+    }
+
+    /// A persisted manual claim wins over both automatic application and restoration.
+    pub(crate) fn has_override(
+        &self,
+        uid: u32,
+        identity: ProcessIdentity,
+        field: PolicyField,
+    ) -> bool {
+        self.overrides
+            .as_ref()
+            .is_some_and(|overrides| overrides.contains(uid, identity, field))
+    }
+
     /// Suppress only the field claimed by the account for this process lifetime.
     pub(crate) fn planned(
         &self,

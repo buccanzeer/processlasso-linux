@@ -2,8 +2,9 @@
 //!
 //! Each operation checks task ownership and start times before numeric TID syscalls and reads
 //! back resulting values. Numeric TIDs leave a same-account reuse race between validation and syscall.
-//! The child makes two task-directory passes, continuing after per-thread errors in the first pass
-//! so the second can catch threads created during it; threads created later are outside this scan.
+//! Nice and affinity operations make two task-directory passes, continuing after per-thread errors
+//! so the second can catch threads created during the first; threads created later are outside the
+//! scan. Conditional I/O batches use only the supplied TID lifetimes and discover no threads.
 //! Kernel permissions can refuse nice, affinity, or I/O priority changes and restoration. An
 //! incomplete result can follow successful writes, and a child deadline or other failure can leave
 //! the final state unconfirmed.
@@ -115,6 +116,157 @@ pub fn set_owned_process_ionice(
         gid,
         ChildOperation::Threads(identity, ThreadControl::IoNice(value)),
     )
+}
+
+/// Maximum exact journal entries accepted per automatic I/O batch (PLL-STATUS-001).
+pub const MAX_CONDITIONAL_IO_WRITES: usize = 64;
+
+/// One exact conditional I/O change for a journaled thread lifetime (PLL-STATUS-001).
+///
+/// `thread` identifies the TID and its start time. `expected` is the raw class and level that must
+/// still be present immediately before writing; `target` is the canonical class and level to apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConditionalIoWrite {
+    pub thread: ProcessIdentity,
+    pub expected: (u8, u8),
+    pub target: (u8, u8),
+}
+
+/// Reject empty, oversized, duplicate-TID, invalid-lifetime, or noncanonical entries before fork.
+///
+/// The wire decoder separately checks count and byte bounds before building this vector.
+pub(crate) fn validate_conditional_io(writes: &[ConditionalIoWrite]) -> io::Result<()> {
+    if writes.is_empty() || writes.len() > MAX_CONDITIONAL_IO_WRITES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid conditional I/O count",
+        ));
+    }
+    for (index, write) in writes.iter().enumerate() {
+        let valid = |value| matches!(value, (0 | 3, 0) | (2, 0..=7));
+        if write.thread.pid == 0
+            || write.thread.pid > i32::MAX as u32
+            || write.thread.start_time_ticks == 0
+            || !valid(write.expected)
+            || !valid(write.target)
+            || writes[..index]
+                .iter()
+                .any(|prior| prior.thread.pid == write.thread.pid)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid conditional I/O entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Apply only the supplied journaled thread lifetimes under the enrolled account's credentials.
+///
+/// The helper verifies the pinned leader and each listed thread's identity and all four UIDs. It
+/// compares the expected raw priority immediately before each TID write and reads the target back;
+/// this operation performs no task-directory discovery (PLL-STATUS-001).
+pub fn set_owned_process_conditional_io(
+    identity: ProcessIdentity,
+    uid: u32,
+    gid: u32,
+    writes: Vec<ConditionalIoWrite>,
+) -> io::Result<()> {
+    validate_conditional_io(&writes)?;
+    if identity.start_time_ticks == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid leader lifetime",
+        ));
+    }
+    run_owned_process(
+        identity,
+        uid,
+        gid,
+        ChildOperation::ConditionalIo(identity, &writes),
+    )
+}
+
+/// Attempt each exact entry and report aggregate partial application after any successful write.
+///
+/// The first entry error is retained while later entries are still attempted. Any failure after one
+/// or more successful writes returns the dedicated partial stage so the ledger can reconcile fresh
+/// observations on a later pass (PLL-STATUS-001).
+pub(crate) unsafe fn conditional_io_child(
+    pidfd: i32,
+    report_fd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    writes: &[ConditionalIoWrite],
+) -> ! {
+    let mut wrote = false;
+    let mut error = if writes.is_empty() {
+        Some(libc::EINVAL)
+    } else {
+        None
+    };
+    for write in writes {
+        if let Err(value) = apply_conditional_io(pidfd, identity, uid, write, &mut wrote) {
+            error.get_or_insert(value);
+        }
+    }
+    if let Err(value) = verify_leader(pidfd, identity, uid) {
+        error.get_or_insert(value);
+    }
+    if let Some(value) = error {
+        child_report(
+            report_fd,
+            if wrote { PARTIAL_IONICE_STAGE } else { 21 },
+            value,
+        );
+    }
+    child_report(report_fd, 0, 0)
+}
+
+/// Compare raw priority before a numeric write, then verify the result and exact lifetimes.
+///
+/// The helper checks the leader, thread start time, and all four UIDs, reads the current value,
+/// writes only when it matches `expected`, and verifies the written `target`. Concurrent setters
+/// and tasks sharing an I/O context can race this sequence, so the comparison is not atomic
+/// (PLL-STATUS-001).
+unsafe fn apply_conditional_io(
+    pidfd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    write: &ConditionalIoWrite,
+    wrote: &mut bool,
+) -> Result<(), i32> {
+    let tid = write.thread.pid;
+    let check = || {
+        verify_leader(pidfd, identity, uid)?;
+        if task_identity(identity.pid, tid, uid)? != write.thread.start_time_ticks {
+            return Err(libc::ESRCH);
+        }
+        Ok(())
+    };
+    check()?;
+    let packed = |(class, level): (u8, u8)| (i32::from(class) << 13) | i32::from(level);
+    let actual = libc::syscall(libc::SYS_ioprio_get, 1, tid);
+    if actual < 0 {
+        return Err(errno());
+    }
+    if actual != libc::c_long::from(packed(write.expected)) {
+        return Err(libc::EAGAIN);
+    }
+    if libc::syscall(libc::SYS_ioprio_set, 1, tid, packed(write.target)) != 0 {
+        return Err(errno());
+    }
+    *wrote = true;
+    check()?;
+    let actual = libc::syscall(libc::SYS_ioprio_get, 1, tid);
+    if actual < 0 {
+        return Err(errno());
+    }
+    if actual != libc::c_long::from(packed(write.target)) {
+        return Err(libc::EIO);
+    }
+    check()
 }
 
 /// Validated syscall input; the borrowed fixed CPU mask survives in the fork snapshot.
@@ -524,6 +676,110 @@ unsafe fn errno() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Conditional comparison preserves a mismatched value and checks exact thread lifetime.
+    #[test]
+    fn conditional_io_own_readback_and_no_write() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let pid = std::process::id();
+        let uid = unsafe { libc::getuid() };
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        let leader = ProcessIdentity {
+            pid,
+            start_time_ticks: unsafe { task_identity(pid, pid, uid) }.unwrap(),
+        };
+        let thread = ProcessIdentity {
+            pid: tid,
+            start_time_ticks: unsafe { task_identity(pid, tid, uid) }.unwrap(),
+        };
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(raw >= 0);
+        let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+        let priority = unsafe { libc::syscall(libc::SYS_ioprio_get, 1, tid) };
+        assert!(priority >= 0);
+        let value = ((priority >> 13) as u8, (priority & 8191) as u8);
+        let write = ConditionalIoWrite {
+            thread,
+            expected: value,
+            target: value,
+        };
+        validate_conditional_io(&[write]).unwrap();
+        let mut wrote = false;
+        unsafe { apply_conditional_io(pidfd.as_raw_fd(), leader, uid, &write, &mut wrote) }
+            .unwrap();
+        assert!(wrote);
+        for bad in [
+            ConditionalIoWrite {
+                expected: if value == (2, 7) { (2, 6) } else { (2, 7) },
+                ..write
+            },
+            ConditionalIoWrite {
+                thread: ProcessIdentity {
+                    start_time_ticks: thread.start_time_ticks + 1,
+                    ..thread
+                },
+                ..write
+            },
+        ] {
+            let mut wrote = false;
+            assert!(unsafe {
+                apply_conditional_io(pidfd.as_raw_fd(), leader, uid, &bad, &mut wrote)
+            }
+            .is_err());
+            assert!(!wrote);
+            assert_eq!(
+                unsafe { libc::syscall(libc::SYS_ioprio_get, 1, tid) },
+                priority
+            );
+        }
+    }
+
+    /// Automatic batches reject unbounded, duplicate and unrestorable transitions before dispatch.
+    #[test]
+    fn conditional_io_validation() {
+        let write = ConditionalIoWrite {
+            thread: ProcessIdentity {
+                pid: 4,
+                start_time_ticks: 9,
+            },
+            expected: (0, 0),
+            target: (2, 4),
+        };
+        for writes in [
+            vec![],
+            vec![write; 65],
+            vec![write; 2],
+            vec![ConditionalIoWrite {
+                expected: (1, 0),
+                ..write
+            }],
+            vec![ConditionalIoWrite {
+                target: (1, 0),
+                ..write
+            }],
+            vec![ConditionalIoWrite {
+                target: (3, 1),
+                ..write
+            }],
+            vec![ConditionalIoWrite {
+                thread: ProcessIdentity {
+                    pid: 0,
+                    start_time_ticks: 9,
+                },
+                ..write
+            }],
+            vec![ConditionalIoWrite {
+                thread: ProcessIdentity {
+                    pid: 4,
+                    start_time_ticks: 0,
+                },
+                ..write
+            }],
+        ] {
+            assert!(validate_conditional_io(&writes).is_err());
+        }
+        validate_conditional_io(&[write]).unwrap();
+    }
 
     /// Proc parsers identify this live thread and reject another account (PLL-STATUS-001).
     #[test]

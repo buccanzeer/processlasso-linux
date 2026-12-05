@@ -185,7 +185,7 @@ The daemon requests scheduler writes through the root helper at the fixed
 daemon UID, and the daemon authenticates the helper as root. Systemd owns its listening socket.
 
 The daemon's `--runtime-state-dir DIR` option selects boot-local `sessions.json`,
-`scheduler.json`, and `manual-overrides.json` ledgers beneath an existing directory. Without the option, development startup
+`scheduler.json`, `manual-overrides.json`, and `io-policy.json` ledgers beneath an existing directory. Without the option, development startup
 keeps the current sibling-file locations derived from `--state`. The service stores durable settings
 under `/var/lib/processlasso-linux` and boot-local ledgers under `/run/processlasso-linux/state`.
 `RuntimeDirectoryPreserve=yes` retains runtime state across daemon stops and starts in the same boot.
@@ -198,13 +198,63 @@ eligible processes. The daemon compiles saved exact-name rules from the committe
 resolves later rule values independently for each field. Default affinity applies as a proposal
 when a process has no explicit affinity rule and the daemon can verify that it is outside a game
 session. A manual change suppresses the corresponding planned field for that process lifetime.
-This preview leaves process priorities and affinity unchanged.
+The system daemon applies I/O priority rules. Saved affinity and nice fields are still previews.
 
 Matching uses the Linux task name and, where available, the executable basename for Wine or names
 truncated by Linux. The daemon reads the bounded first argument to derive that basename for a new
 process identity or changed task name. The runtime frame carries only the basename. If a large
 set of policy descriptions exceeds the runtime frame limit, the frame retains the process readings
 and leaves out the optional policy and executable-name details.
+
+## Automatic I/O priority
+
+An enrolled account can save or edit an exact-name I/O rule in shared settings. After each
+successful process scan with current settings, the automatic worker visits at most one eligible
+process lifetime, rotating through matching processes and processes with recovery state. It observes
+at most 64 owned task entries for
+that process per pass and sends no more than 64 conditional thread writes in one helper batch. A
+cursor resumes large thread groups on later passes. When a scan page is incomplete, a separate
+bounded ledger page checks up to 64 tracked thread lifetimes for confirmed exit, so unresolved
+recovery is retained without treating an unseen thread as dead. Other process lifetimes are handled
+on later passes. Best-effort uses level 4 when a rule omits
+the level; default and idle use level 0. Real-time targets and observed real-time values are left
+untouched because the credential-dropped worker cannot reliably restore them. Unavailable thread
+controls defer reconciliation, and incomplete scans do not prove that an unseen thread exited.
+[ionice defaults](https://github.com/util-linux/util-linux/blob/master/schedutils/ionice.1.adoc)
+[Linux I/O priority permissions](https://man7.org/linux/man-pages/man2/ioprio_set.2.html)
+
+Before a conditional write reaches the helper, the private boot-local ledger atomically records
+that thread's owner, process and thread lifetimes, original value, expected value, and target value.
+A rule edit keeps the original while the observed value remains owned. If a different external
+value is seen
+after the effective rule changes, that value becomes the new baseline. When a rule ends, the daemon
+restores the original only while the live value still matches its journaled expected or target value.
+It does not restore over a third-party value; drift under an unchanged effective target suppresses
+that rule for the affected thread until the effective I/O rule changes. A later rule change permits
+reconciliation again. Fresh observations resolve pending writes after daemon restart or a lost helper
+reply, while complete scans and exact thread-liveness checks retire confirmed exits.
+
+The helper authenticates the daemon UID and verifies enrollment for the target account. Its child
+permanently drops to that account's user and group IDs; the kernel's ordinary permission checks
+still govern writes and restoration, and the helper has no root-credential retry. It checks the
+leader and each listed thread's start time and all four Linux UID fields, compares the current raw
+priority with the expected value,
+then writes and reads back the target. It does not discover threads in a conditional batch. The
+helper attempts independent entries and reports an aggregate partial result if any error occurs
+after one or more successful writes, including a failed readback on a written thread. The ledger
+remains available for reconciliation from the next fresh observation. If the I/O ledger file
+is absent, the daemon starts with an empty ledger; an unreadable or invalid file prevents automatic
+writes. A failed save prevents the corresponding helper request, and an ambiguous post-rename save
+freezes later ledger changes until daemon restart and state reload. An unavailable or uncertain
+manual override ledger also prevents automatic writes. A manual I/O claim relinquishes automatic
+recovery for that process lifetime without restoring the saved value.
+
+This per-thread model has kernel limits. Linux can share an I/O context between tasks created with
+`CLONE_IO`, so changing one TID can affect another task sharing that context. A child can also
+inherit I/O priority at fork. The daemon tracks only thread lifetimes it observes and journals; it
+does not infer ownership of a value inherited by an untracked task. Concurrent setters can race the
+helper's expected-value comparison, so conditional updates are not atomic with external changes.
+[Linux I/O context and inheritance](https://man7.org/linux/man-pages/man2/ioprio_set.2.html)
 
 ## Manual process actions
 
