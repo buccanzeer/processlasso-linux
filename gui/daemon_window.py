@@ -4,9 +4,10 @@ from dataclasses import asdict
 import os
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QTabWidget, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QStyle,
+    QSystemTrayIcon, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from gui.cpu_bars import CpuHistoryWidget
@@ -28,6 +29,8 @@ class DaemonWindow(QMainWindow):
         self._own_uid = os.getuid()
         self._selected_processes = {}
         self._connected = False
+        self._quitting = False
+        self._tray = self._build_tray()
         self.connection_status = QLabel()
         self.process_status = QLabel()
         self.action_status = QLabel()
@@ -37,7 +40,10 @@ class DaemonWindow(QMainWindow):
         self.scheduler_status = QLabel()
         self.cpu = CpuHistoryWidget()
         self.resources = ResourceSummaryWidget()
-        self.processes = self._table("PID", "Process", "UID", "CPU %", "RAM MiB", "Nice", "GPU %", "VRAM MiB", "Planned policy")
+        self.processes = self._table(
+            "PID", "Process", "UID", "CPU %", "RAM MiB", "Nice", "GPU %", "VRAM MiB",
+            "ProBalance", "Planned policy",
+        )
         self.games = self._table("Game", "Owner UID", "Launcher PID")
         self.settings = SharedSettingsEditor(self._bridge)
         self.processes.setToolTip("Right-click a process owned by your account for actions.")
@@ -57,10 +63,44 @@ class DaemonWindow(QMainWindow):
         self._bridge.process_control_result.connect(self._control_result)
         self._connection_changed("connecting")
         self._bridge.start()
-        if start_minimized:
-            self.showMinimized()
-        else:
+        if not start_minimized:
             self.show()
+        elif self._tray is None:
+            self.showMinimized()
+
+    def _build_tray(self):
+        """Keep the shared desktop reachable while its window is hidden."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return None
+        fallback = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        icon = QIcon.fromTheme("utilities-system-monitor", fallback)
+        self.setWindowIcon(icon)
+        tray = QSystemTrayIcon(icon, self)
+        menu = QMenu(self)
+        menu.addAction("Show / Hide", self._toggle_window)
+        menu.addAction("Quit desktop", self._quit_desktop)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._tray_activated)
+        tray.show()
+        return tray
+
+    def _tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._toggle_window()
+
+    def _toggle_window(self):
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+            return
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_desktop(self):
+        self._quitting = True
+        self.close()
+        QApplication.quit()
 
     @staticmethod
     def _table(*columns):
@@ -103,6 +143,8 @@ class DaemonWindow(QMainWindow):
             "disconnected": "Daemon disconnected. Displayed readings may be out of date.",
             "stopped": "Daemon connection closed",
         }[status])
+        if self._tray is not None:
+            self._tray.setToolTip(f"Process Lasso Linux — {self.connection_status.text()}")
 
     def _show_runtime(self, frame):
         if self._runtime is not None and frame.instance != self._runtime:
@@ -120,6 +162,7 @@ class DaemonWindow(QMainWindow):
                 p.pid, p.name or p.comm, str(p.uids[0]), round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1), p.nice,
                 "—" if p.gpu_percent is None else round(p.gpu_percent, 1),
                 "—" if p.gpu_memory_used is None else round(p.gpu_memory_used / 2**20, 1),
+                {None: "—", "throttled": "Throttled", "restoring": "Restoring"}[p.probalance_status],
                 self._policy_text(p.planned_policy),
             )
             for p in frame.processes or ()
@@ -130,6 +173,9 @@ class DaemonWindow(QMainWindow):
             self.cpu.update_cpu(cpu)
         else:
             self.cpu.clear_history()
+        if self._tray is not None and self._connected:
+            summary = f"CPU avg {sum(cpu) / len(cpu):.0f}%" if cpu else "CPU sample unavailable"
+            self._tray.setToolTip(f"Process Lasso Linux — {summary}")
         self.resources.update_snapshot({
             "ram": asdict(hardware.ram) if hardware and hardware.ram else {},
             "gpus": [asdict(gpu) for gpu in hardware.gpus or ()] if hardware else [],
@@ -254,5 +300,11 @@ class DaemonWindow(QMainWindow):
         self.action_status.show()
 
     def closeEvent(self, event):
+        if self._tray is not None:
+            if not self._quitting and QSystemTrayIcon.isSystemTrayAvailable():
+                self.hide()
+                event.ignore()
+                return
+            self._tray.hide()
         self._bridge.stop()
         super().closeEvent(event)

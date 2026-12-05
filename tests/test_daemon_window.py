@@ -7,7 +7,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox
+from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox, QSystemTrayIcon
 
 from daemon_client import (
     DaemonGame, DaemonHardware, DaemonProcess, DaemonScheduler, RuntimeSnapshot,
@@ -118,7 +118,10 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertTrue(self.bridge.stopped)
 
     def test_renders_daemon_frames_and_resets_cpu_on_restart(self):
-        process = DaemonProcess(54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5, 0.0)
+        process = DaemonProcess(
+            54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5, 0.0,
+            probalance_status="throttled",
+        )
         game = DaemonGame("session", 1000, 54, "Test Game")
         self.bridge.runtime_received.emit(RuntimeSnapshot(
             "first", 1, 5, (process,), DaemonHardware((1.0, None), None, None), (game,),
@@ -127,6 +130,7 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(self.window.processes.item(0, 0).data(0), 54)
         self.assertEqual(self.window.processes.item(0, 6).data(0), 0.0)
         self.assertEqual(self.window.processes.item(0, 7).text(), "—")
+        self.assertEqual(self.window.processes.item(0, 8).text(), "Throttled")
         self.assertEqual(self.window.games.item(0, 0).text(), "Test Game")
         self.assertIn("cache", self.window.scheduler_status.text())
         self.assertEqual(self.window.cpu._history, [1.0])
@@ -177,6 +181,37 @@ class DaemonWindowTests(unittest.TestCase):
         ])
         self.bridge.process_control_result.emit(OSError("some threads changed"))
         self.assertIn("some threads changed", self.window.action_status.text())
+
+    def test_tray_close_keeps_connection_and_quit_stops_it(self):
+        bridge = FakeBridge()
+        with mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+            window = DaemonWindow(bridge=bridge, start_minimized=True)
+            self.assertFalse(window.isVisible())
+            window._tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
+            self.assertTrue(window.isVisible())
+            window.close()
+            self.assertFalse(window.isVisible())
+            self.assertFalse(bridge.stopped)
+
+            bridge.runtime_received.emit(RuntimeSnapshot(
+                "runtime", 1, 0, (), DaemonHardware((20.0, None, 50.0), None, None),
+            ))
+            self.assertIn("CPU avg 35%", window._tray.toolTip())
+            bridge.status_changed.emit("disconnected")
+            self.assertIn("disconnected", window._tray.toolTip())
+            with mock.patch.object(QApplication, "quit") as quit_app:
+                window._tray.contextMenu().actions()[1].trigger()
+            quit_app.assert_called_once_with()
+            self.assertTrue(bridge.stopped)
+
+    def test_minimized_without_tray_can_close_normally(self):
+        bridge = FakeBridge()
+        with mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False):
+            window = DaemonWindow(bridge=bridge, start_minimized=True)
+            self.assertTrue(window.isMinimized())
+            self.assertIsNone(window._tray)
+            window.close()
+            self.assertTrue(bridge.stopped)
 
     def test_shared_startup_uses_no_legacy_backend(self):
         for argv, installed in [

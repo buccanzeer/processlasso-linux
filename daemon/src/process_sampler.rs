@@ -13,7 +13,8 @@
 //! limits its effects to reads and in-memory state. The daemon controls the sampling cadence.
 
 use crate::{
-    cpu_list::parse_cpu_ranges, hardware::GpuProcessSample, process_policy::EffectivePolicy,
+    cpu_list::parse_cpu_ranges, hardware::GpuProcessSample, probalance::ProBalanceStatus,
+    process_policy::EffectivePolicy,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -53,6 +54,9 @@ pub struct ProcessSample {
     #[serde(skip)]
     pub is_zombie: bool,
     pub nice: i32,
+    /// Observed leader-only temporary nice state; absent without corroborated journal ownership.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probalance_status: Option<ProBalanceStatus>,
     /// Resident bytes from stat RSS pages and the host page size.
     pub mem_rss: u64,
     /// One fully occupied core is 100%; a new identity starts at zero.
@@ -427,6 +431,7 @@ impl LinuxProcessSampler {
                 uids,
                 is_zombie: stat.is_zombie,
                 nice: stat.nice,
+                probalance_status: None,
                 mem_rss,
                 cpu_percent,
                 gpu_percent: gpu.utilization,
@@ -916,6 +921,7 @@ mod tests {
         assert_eq!(second[0].cpu_percent, 150.0);
         assert_eq!(first[0].cpu_percent, 0.0);
         let serialized = serde_json::to_value(&second[0]).unwrap();
+        assert!(serialized.get("probalance_status").is_none());
         assert_eq!(serialized["pid"], 42);
         assert!(serialized.get("cmdline").is_none());
     }

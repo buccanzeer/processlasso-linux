@@ -321,11 +321,21 @@ until the state can be loaded safely.
 Before changing a thread, the daemon saves its original, expected, and intended values in the
 private boot-local journal. The helper uses the target account's ordinary credentials. For an
 automatic assignment, the target's soft `RLIMIT_NICE` must allow both the assigned value and
-restoration to the recorded original. If the target account lacks the soft-limit headroom for both the requested value and restoration,
-the helper skips that thread and leaves its current priority unchanged.
-Restoration is conditional on the live value still matching the daemon's recorded state, and a
-later permissions or resource-limit change can defer restoration. The helper checks ownership
+restoration to the recorded original. If the target account lacks the soft-limit headroom for both
+the requested value and restoration, the helper skips that thread and leaves its current priority
+unchanged. Restoration is conditional on the live value still matching the daemon's recorded state,
+and a later permissions or resource-limit change can defer restoration. The helper checks ownership
 and lifetimes before the numeric write and verifies the result afterward.
+
+Each process row may also include `probalance_status`: `throttled` or `restoring`. The daemon projects
+these values only for an enrolled process leader whose current nice observation matches the same
+process lifetime's owned journal state, while automatic nice reconciliation remains available and
+there is no manual nice claim. `throttled` means the observed leader value confirms the journaled
+temporary target above its underlying saved target or original. `restoring` means the journal records
+a release toward that underlying target and the observed leader still has the temporary value. Other
+rows omit the field; the desktop displays an em dash. This is observed journal status, not a live
+indication that the process currently meets the CPU threshold, and worker-thread state is not
+projected in the process row.
 [Linux target nice limit](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux/+/1bce1a664ac25d37a327c433a01bc347f0a81bd6/kernel/sched/syscalls.c)
 
 A manual nice change hands ownership back to that account for the process lifetime. The automatic
@@ -431,15 +441,23 @@ enforcement for already-running processes remains pending.
 
 Run `python main.py --daemon` with the daemon socket already available. The installed mode marker
 also selects the shared desktop. The Processes and Games tabs show daemon samples and the last
-observed scheduler preference. On disconnect, the desktop marks the readings as stale and tries to
-reconnect. Closing the preview stops its connections. Monitoring continues in the daemon.
+observed scheduler preference. The process table includes a ProBalance column when the daemon can
+corroborate leader status from the owned nice journal. On disconnect, the desktop marks readings as
+stale and tries to reconnect. When a system tray is available, the tray menu can show or hide the
+window or quit the desktop; closing the window hides it while keeping its daemon connections active.
+The tray tooltip reports the connection state, then the average available CPU sample while connected.
+Without a system tray, `--minimized` starts the window minimized. Monitoring continues in the daemon.
 
-The Shared settings tab exposes the committed settings as JSON. Edit the document and select
-**Save shared settings** to publish a new revision. Settings committed by other accounts appear live.
-If another account saves while you edit, the editor keeps your draft and the daemon rejects a save
-based on the previous revision. Copy your changes before selecting **Discard draft and load latest**.
-Structured settings controls, process priority and affinity controls, and the tray interface are
-still pending.
+The Shared settings tab provides **Structured settings** and **Advanced JSON** views over one draft.
+Structured settings group general monitor, CPU, feature, and scheduler values; ProBalance settings;
+game defaults; saved process rules; and game profiles. They preserve unknown keys and values until
+they are edited, validate changed fields, and keep invalid raw input in the draft. Process rules and
+game profiles can be added, edited, removed, and reordered; profile IDs remain stable. Advanced JSON
+edits the same settings object directly. Switch views to carry a valid draft between them, then select
+**Save shared settings** to publish changed top-level sections as one revision-checked update. Settings
+committed by other accounts appear live. If another account saves while you edit, the editor keeps
+your draft and the daemon rejects a save based on the previous revision. Select **Discard draft and
+load latest** to replace both views with the newest snapshot.
 
 ## Import an existing account's settings
 

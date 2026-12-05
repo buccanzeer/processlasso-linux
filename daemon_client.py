@@ -48,6 +48,7 @@ class DaemonProcess:
     gpu_memory_used: int | None = None
     name: str | None = None
     planned_policy: DaemonPolicy | None = None
+    probalance_status: str | None = None
 
     @classmethod
     def from_wire(cls, row):
@@ -75,11 +76,14 @@ class DaemonProcess:
         if name is not None and (not isinstance(name, str) or not name):
             raise DaemonProtocolError("Invalid daemon process name")
         policy = row.get("planned_policy")
+        status = row.get("probalance_status")
+        if status not in (None, "throttled", "restoring"):
+            raise DaemonProtocolError("Invalid daemon ProBalance status")
         return cls(
             row["pid"], row["start_time_ticks"], row["parent_pid"], comm, tuple(uids),
             row["nice"], row["mem_rss"], float(cpu),
             None if gpu_percent is None else float(gpu_percent), gpu_memory_used, name,
-            None if policy is None else DaemonPolicy.from_wire(policy),
+            None if policy is None else DaemonPolicy.from_wire(policy), status,
         )
 
 

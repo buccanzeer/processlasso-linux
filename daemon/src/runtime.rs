@@ -397,6 +397,9 @@ impl Runtime {
             games_verified,
             &controls,
         );
+        if let Some(samples) = samples.as_deref_mut() {
+            automatic_policy.project_probalance_status(samples, &owners, allowed, &controls);
+        }
         let allowed = allowed.clone();
         let runtime = Arc::new(Self {
             instance: instance.clone(),
@@ -528,6 +531,10 @@ impl Runtime {
                             controls: &controls,
                             probalance: &settings.probalance,
                         });
+                    }
+                    if let Some(samples) = samples.as_deref_mut() {
+                        automatic_policy
+                            .project_probalance_status(samples, &owners, &allowed, &controls);
                     }
                     // Preserve generation ordering rather than wrap to an identifier clients have seen.
                     let Some(next) = generation.checked_add(1) else {
@@ -824,6 +831,7 @@ mod tests {
             uids: [0; 4],
             is_zombie: false,
             nice: 0,
+            probalance_status: None,
             mem_rss: 0,
             cpu_percent: 0.0,
             gpu_percent: None,
@@ -832,11 +840,13 @@ mod tests {
         let mut preview = [ProcessSample {
             comm: "worker".into(),
             name: Some("x".repeat(MAX_JSON)),
+            probalance_status: Some(processlasso_daemon::probalance::ProBalanceStatus::Throttled),
             ..sample.clone()
         }];
         let trimmed = encode_previews(frame, Some(&mut preview));
         let public: serde_json::Value = serde_json::from_slice(&trimmed).unwrap();
         assert_eq!(public["processes"][0]["comm"], "worker");
+        assert_eq!(public["processes"][0]["probalance_status"], "throttled");
         assert!(public["processes"][0].get("name").is_none());
 
         let oversized = encode(Frame {

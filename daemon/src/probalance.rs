@@ -12,6 +12,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// PLL-STATUS-001 observed leader nice state, corroborated by its owned recovery journal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProBalanceStatus {
+    Throttled,
+    Restoring,
+}
+
 /// Temporary least-priority adjustment composed over the saved target or original baseline.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -5,7 +5,7 @@
 //! third-party changes rebase the active rule, and ten corrections suppress an unchanged rule.
 //! Removing a rule restores only values that still match owned intent. The shared journal owns boot
 //! and identity validation, atomic replacement, and uncertain-save handling.
-use crate::probalance::TemporaryNiceAdjustment;
+use crate::probalance::{ProBalanceStatus, TemporaryNiceAdjustment};
 use crate::process_nice::{ConditionalNiceWrite, MAX_CONDITIONAL_NICE_WRITES};
 use crate::process_policy::NicePolicy;
 use crate::process_sampler::{OwnedThreads, ProcessIdentity};
@@ -77,6 +77,45 @@ impl NicePolicyLedger {
     /// Return process lifetimes with recovery or drift-suppression state.
     pub fn processes(&self) -> Vec<(u32, ProcessIdentity)> {
         self.journal.processes()
+    }
+
+    /// Project PLL-STATUS-001 leader status in one journal pass from exact owner/lifetime observations.
+    /// Uncertain persistence, external values, suppressed rows, and untouched apply intents stay absent.
+    pub fn observed_statuses(
+        &self,
+        observations: &HashMap<(u32, ProcessIdentity), i32>,
+    ) -> HashMap<(u32, ProcessIdentity), ProBalanceStatus> {
+        if self.journal.check_writable().is_err() {
+            return HashMap::new();
+        }
+        self.journal
+            .state
+            .records
+            .iter()
+            .filter_map(|row| {
+                if row.thread != row.leader || row.suppressed {
+                    return None;
+                }
+                let scope = row.owner();
+                let actual = *observations.get(&scope)?;
+                let underlying = effective_target(row.rule.as_ref(), None, row.original);
+                let status = if row.adjustment.is_some()
+                    && row.target > underlying
+                    && actual == row.target
+                {
+                    ProBalanceStatus::Throttled
+                } else if row.adjustment.is_none()
+                    && row.recovery_from == Some(actual)
+                    && row.expected == actual
+                    && actual != row.target
+                {
+                    ProBalanceStatus::Restoring
+                } else {
+                    return None;
+                };
+                Some((scope, status))
+            })
+            .collect()
     }
 
     /// Relinquish all nice baselines for an authenticated manual takeover.
@@ -478,6 +517,92 @@ mod tests {
             floor: -20,
             ceiling: 19,
         }
+    }
+
+    /// Observed leader values corroborate applied targets; denied and foreign scopes stay absent.
+    #[test]
+    fn probalance_status_requires_owned_observed_leader_target() {
+        let mut f = Fixture::new();
+        let overlay = Some(TemporaryNiceAdjustment {
+            adjustment: 10,
+            floor: 15,
+        });
+        f.ledger
+            .reconcile_with_adjustment(1000, f.leader, &threads(&[0, 0], true), None, overlay)
+            .unwrap();
+        let status = |f: &Fixture, uid, leader, value| {
+            f.ledger
+                .observed_statuses(&HashMap::from([((uid, leader), value)]))
+                .get(&(uid, leader))
+                .copied()
+        };
+        // The helper has only a pending intent; the leader observation still shows no adjustment.
+        assert_eq!(status(&f, 1000, f.leader, 0), None);
+        assert_eq!(status(&f, 1000, f.leader, 7), None);
+        assert_eq!(status(&f, 1001, f.leader, 10), None);
+        let replacement = ProcessIdentity {
+            start_time_ticks: 999,
+            ..f.leader
+        };
+        assert_eq!(status(&f, 1000, replacement, 10), None);
+        let worker = ProcessIdentity {
+            pid: 12,
+            start_time_ticks: 101,
+        };
+        assert_eq!(status(&f, 1000, worker, 10), None);
+        // A fresh exact leader observation is sufficient corroboration, even before its next page.
+        assert_eq!(
+            status(&f, 1000, f.leader, 10),
+            Some(ProBalanceStatus::Throttled)
+        );
+        f.ledger.journal.state.records[0].suppressed = true;
+        assert_eq!(status(&f, 1000, f.leader, 10), None);
+        f.ledger.journal.state.records[0].suppressed = false;
+        f.ledger.journal.uncertain = true;
+        assert_eq!(status(&f, 1000, f.leader, 10), None);
+    }
+
+    /// Corroborated held values report restoration until the underlying target is observed.
+    #[test]
+    fn probalance_status_reports_pending_release_and_reopen_without_claiming_demand() {
+        let mut f = Fixture::new();
+        let overlay = Some(TemporaryNiceAdjustment {
+            adjustment: 10,
+            floor: 15,
+        });
+        f.ledger
+            .reconcile_with_adjustment(1000, f.leader, &threads(&[0], true), None, overlay)
+            .unwrap();
+        f.ledger
+            .reconcile_with_adjustment(1000, f.leader, &threads(&[10], true), None, overlay)
+            .unwrap();
+        f.reconcile(&[10], Some(&offset(3)));
+        f.reopen();
+        let statuses = |f: &Fixture, value| {
+            f.ledger
+                .observed_statuses(&HashMap::from([((1000, f.leader), value)]))
+        };
+        assert_eq!(
+            statuses(&f, 10).get(&(1000, f.leader)),
+            Some(&ProBalanceStatus::Restoring)
+        );
+        assert!(statuses(&f, 3).is_empty());
+        assert!(statuses(&f, 7).is_empty());
+        f.reconcile(&[3], Some(&offset(3)));
+        assert!(statuses(&f, 3).is_empty());
+        f.ledger.relinquish(1000, f.leader).unwrap();
+        f.ledger
+            .reconcile_with_adjustment(1000, f.leader, &threads(&[19], true), None, overlay)
+            .unwrap();
+        assert!(statuses(&f, 19).is_empty());
+        assert_eq!(
+            serde_json::to_value(ProBalanceStatus::Throttled).unwrap(),
+            "throttled"
+        );
+        assert_eq!(
+            serde_json::to_value(ProBalanceStatus::Restoring).unwrap(),
+            "restoring"
+        );
     }
 
     /// Overlay edits and denied recovery preserve a single original through restart.

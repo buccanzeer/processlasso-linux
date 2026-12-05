@@ -142,6 +142,38 @@ impl AutomaticPolicy {
         }
     }
 
+    /// Publish only observed leader status for enrolled, verified owners without manual nice claims.
+    /// PLL-STATUS-001 uses one journal traversal regardless of process or tracked-thread count.
+    pub(crate) fn project_probalance_status(
+        &self,
+        samples: &mut [ProcessSample],
+        owners: &HashMap<ProcessIdentity, u32>,
+        allowed: &HashSet<u32>,
+        controls: &ProcessControls,
+    ) {
+        let observations: HashMap<_, _> = samples
+            .iter()
+            .filter_map(|sample| {
+                let uid = *owners.get(&sample.identity)?;
+                (allowed.contains(&uid)
+                    && controls.can_reconcile_automatic()
+                    && !controls.has_override(uid, sample.identity, PolicyField::Nice))
+                .then_some(((uid, sample.identity), sample.nice))
+            })
+            .collect();
+        let statuses = self
+            .nice
+            .as_ref()
+            .map(|ledger| ledger.observed_statuses(&observations))
+            .unwrap_or_default();
+        for sample in samples {
+            sample.probalance_status = owners
+                .get(&sample.identity)
+                .and_then(|uid| statuses.get(&(*uid, sample.identity)))
+                .copied();
+        }
+    }
+
     fn reconcile_once(&mut self, pass: &PolicyPass<'_>) -> io::Result<()> {
         // Timers advance for every successful sample page, independently of process rotation.
         self.probalance.begin_scan();

@@ -418,6 +418,7 @@ mod tests {
             planned_policy: None,
             uids: [uid; 4],
             nice: 0,
+            probalance_status: None,
             mem_rss: 0,
             cpu_percent: 0.0,
             gpu_percent: None,
