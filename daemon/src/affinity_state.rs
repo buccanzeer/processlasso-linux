@@ -13,11 +13,11 @@
 use crate::cpu_list::canonical_cpu_ranges as value;
 use crate::process_nice::{ConditionalAffinityWrite, MAX_CONDITIONAL_AFFINITY_WRITES};
 use crate::process_sampler::{OwnedThreads, ProcessIdentity};
+use crate::thread_journal::{identity, owner, ThreadJournal, ThreadRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 
 type Value = Vec<(u16, u16)>;
 
@@ -42,8 +42,6 @@ struct Rule {
     always: bool,
     mask: Value,
 }
-const MAX_RECORDS: usize = 65_536;
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Exact owner, process and thread lifetime plus recovery intent; suppression owns no value.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -62,102 +60,40 @@ struct Record {
     suppressed: bool,
 }
 
-/// Versioned boot-local envelope, with explicit byte and record bounds.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct State {
-    version: u8,
-    boot: String,
-    records: Vec<Record>,
-}
-
-/// Owns serialized recovery state; ambiguous replacement freezes mutations until reopen.
+/// Owns policy reconciliation and delegates durable recovery storage (PLL-STATUS-001).
 pub struct AffinityLedger {
-    path: PathBuf,
-    state: State,
-    uncertain: bool,
+    journal: ThreadJournal<Record>,
 }
 
 impl AffinityLedger {
     /// Load validated bounded state for this boot, retaining unreadable-file errors.
     pub fn open(path: PathBuf, boot: &str) -> io::Result<Self> {
-        let empty = State {
-            version: 1,
-            boot: boot.into(),
-            records: vec![],
-        };
-        validate(&empty)?;
-        let mut state = match File::open(&path) {
-            Ok(file) => {
-                let mut bytes = vec![];
-                file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > MAX_BYTES {
-                    return Err(invalid("affinity ledger too large"));
-                }
-                let saved: State = serde_json::from_slice(&bytes).map_err(invalid)?;
-                validate(&saved)?;
-                if saved.boot == boot {
-                    saved
-                } else {
-                    empty
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => empty,
-            Err(error) => return Err(error),
-        };
-        normalize(&mut state);
         Ok(Self {
-            path,
-            state,
-            uncertain: false,
+            journal: ThreadJournal::open(path, boot, "affinity-policy")?,
         })
     }
 
     /// Report debt or drift suppression for this exact owner and process lifetime.
     pub fn contains_process(&self, uid: u32, identity: ProcessIdentity) -> bool {
-        self.state
-            .records
-            .iter()
-            .any(|r| r.uid == uid && r.leader == identity)
+        self.journal.contains_process(uid, identity)
     }
 
     /// Enumerate unique owner/process lifetimes requiring reconciliation or liveness checks.
     pub fn processes(&self) -> Vec<(u32, ProcessIdentity)> {
-        let mut seen = HashSet::new();
-        self.state
-            .records
-            .iter()
-            .filter_map(|r| seen.insert((r.uid, r.leader)).then_some((r.uid, r.leader)))
-            .collect()
+        self.journal.processes()
     }
 
     /// Durably abandon ownership after authenticated manual takeover, without restoring.
     pub fn relinquish(&mut self, uid: u32, identity: ProcessIdentity) -> io::Result<()> {
-        let mut next = self.state.clone();
-        next.records
-            .retain(|r| r.uid != uid || r.leader != identity);
-        self.commit(next)
+        self.journal.relinquish(uid, identity)
     }
 
     /// Remove confirmed dead owner/process lifetimes, evaluating the predicate once per key.
     pub fn retain_processes(
         &mut self,
-        mut keep: impl FnMut(u32, ProcessIdentity) -> bool,
+        keep: impl FnMut(u32, ProcessIdentity) -> bool,
     ) -> io::Result<()> {
-        self.check_writable()?;
-        let mut decisions = HashMap::new();
-        let mut all_live = true;
-        for r in &self.state.records {
-            all_live &= *decisions
-                .entry((r.uid, r.leader))
-                .or_insert_with(|| keep(r.uid, r.leader));
-        }
-        if all_live {
-            return Ok(());
-        }
-        let mut next = self.state.clone();
-        next.records.retain(|r| decisions[&(r.uid, r.leader)]);
-        self.commit(next)
+        self.journal.retain_processes(keep)
     }
 
     /// Check one bounded ordered page of tracked threads for independently verified exit.
@@ -169,43 +105,10 @@ impl AffinityLedger {
         leader: ProcessIdentity,
         after: Option<(u32, u64)>,
         budget: usize,
-        mut keep: impl FnMut(ProcessIdentity) -> bool,
+        keep: impl FnMut(ProcessIdentity) -> bool,
     ) -> io::Result<Option<(u32, u64)>> {
-        self.check_writable()?;
-        let group = (uid, leader.pid, leader.start_time_ticks);
-        let group_key = |row: &Record| (row.uid, row.leader.pid, row.leader.start_time_ticks);
-        let thread_key = |row: &Record| (row.thread.pid, row.thread.start_time_ticks);
-        let start = self
-            .state
-            .records
-            .partition_point(|row| group_key(row) < group);
-        let end = self
-            .state
-            .records
-            .partition_point(|row| group_key(row) <= group);
-        let group_records = &self.state.records[start..end];
-        let start =
-            group_records.partition_point(|row| after.is_some_and(|key| thread_key(row) <= key));
-        let end = start.saturating_add(budget).min(group_records.len());
-        let page = &group_records[start..end];
-        let next = if end < group_records.len() {
-            page.last().map(thread_key)
-        } else {
-            None
-        };
-        let ended: HashSet<_> = page
-            .iter()
-            .map(|row| row.thread)
-            .filter(|thread| !keep(*thread))
-            .collect();
-        if !ended.is_empty() {
-            let mut successor = self.state.clone();
-            successor
-                .records
-                .retain(|row| group_key(row) != group || !ended.contains(&row.thread));
-            self.commit(successor)?;
-        }
-        Ok(next)
+        self.journal
+            .reap_thread_page(uid, leader, after, budget, keep)
     }
 
     /// Plan conditional PLL-STATUS-001 writes from one owner's fresh thread observations.
@@ -223,7 +126,7 @@ impl AffinityLedger {
         demand: AffinityDemand<'_>,
         online: &[(u16, u16)],
     ) -> io::Result<Vec<ConditionalAffinityWrite>> {
-        self.check_writable()?;
+        self.journal.check_writable()?;
         let rule = match demand {
             AffinityDemand::Always(mask) => Some(Rule {
                 always: true,
@@ -259,7 +162,7 @@ impl AffinityLedger {
                 ));
             }
         }
-        let mut next = self.state.clone();
+        let mut next = self.journal.state.clone();
         if threads.complete {
             next.records
                 .retain(|r| r.uid != uid || r.leader != leader || observed.contains(&r.thread));
@@ -434,68 +337,11 @@ impl AffinityLedger {
             next.records.push(r);
         }
         next.records.extend(owned.into_values());
-        self.commit(next)?;
+        self.journal.commit(next)?;
         Ok(writes)
     }
-
-    /// Refuse all mutation after a possibly committed replacement error.
-    fn check_writable(&self) -> io::Result<()> {
-        if self.uncertain {
-            Err(io::Error::other(
-                "restart required after uncertain affinity ledger save",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Validate and publish a changed snapshot only after successful durable replacement.
-    fn commit(&mut self, next: State) -> io::Result<()> {
-        self.commit_with(next, persist)
-    }
-
-    /// Inject replacement for focused failure tests; post-rename errors freeze further actions.
-    fn commit_with(
-        &mut self,
-        mut next: State,
-        save: impl FnOnce(&Path, &State) -> Result<(), (io::Error, bool)>,
-    ) -> io::Result<()> {
-        self.check_writable()?;
-        normalize(&mut next);
-        validate(&next)?;
-        if next == self.state {
-            return Ok(());
-        }
-        if let Err((error, renamed)) = save(&self.path, &next) {
-            self.uncertain = renamed;
-            return Err(error);
-        }
-        self.state = next;
-        Ok(())
-    }
 }
 
-/// Canonicalize row order so identical recovery state avoids redundant durable replacement.
-fn normalize(state: &mut State) {
-    state.records.sort_unstable_by_key(|r| {
-        (
-            r.uid,
-            r.leader.pid,
-            r.leader.start_time_ticks,
-            r.thread.pid,
-            r.thread.start_time_ticks,
-        )
-    });
-}
-
-/// Validate Linux same-account owner IDs used by the helper contract.
-fn owner(uid: u32) -> bool {
-    uid != 0 && uid != u32::MAX
-}
-/// Validate boot-local numeric process/thread lifetime keys.
-fn identity(id: ProcessIdentity) -> bool {
-    id.pid > 0 && id.pid <= i32::MAX as u32 && id.start_time_ticks > 0
-}
 /// Retain a known mask's offline bits on observation-only confirmation.
 fn observed_owned_mask(record: &Record, actual: &Value, online: &[(u16, u16)]) -> Value {
     [&record.target, &record.expected]
@@ -532,46 +378,25 @@ fn boundary(actual: &[(u16, u16)], allowed: &[(u16, u16)]) -> Value {
         inside
     }
 }
-/// Reject malformed envelopes, unsupported values, duplicate lifetime keys and resource overflow.
-fn validate(state: &State) -> io::Result<()> {
-    if state.version != 1
-        || state.boot.is_empty()
-        || state.boot.len() > 128
-        || state.boot.chars().any(char::is_control)
-        || state.records.len() > MAX_RECORDS
-    {
-        return Err(invalid("invalid affinity ledger envelope"));
+/// Expose lifetime keys and policy-specific validity to storage (PLL-STATUS-001).
+impl ThreadRecord for Record {
+    /// Return the record's exact owner/process key (PLL-STATUS-001).
+    fn owner(&self) -> (u32, ProcessIdentity) {
+        (self.uid, self.leader)
     }
-    let mut seen = HashSet::new();
-    for r in &state.records {
-        if !owner(r.uid)
-            || !identity(r.leader)
-            || !identity(r.thread)
-            || (r.thread.pid == r.leader.pid && r.thread != r.leader)
-            || !value(&r.original)
-            || !value(&r.expected)
-            || !value(&r.target)
-            || r.rule.as_ref().is_some_and(|v| !value(&v.mask))
-            || r.attempts > 10
-            || (r.suppressed && r.rule.is_none())
-            || !seen.insert((r.uid, r.leader, r.thread))
-        {
-            return Err(invalid("invalid affinity ledger record"));
-        }
+    /// Return the record's exact thread key (PLL-STATUS-001).
+    fn thread(&self) -> ProcessIdentity {
+        self.thread
     }
-    Ok(())
-}
-/// Serialize bounded state and atomically replace its private recovery file.
-fn persist(path: &Path, state: &State) -> Result<(), (io::Error, bool)> {
-    let bytes = serde_json::to_vec(state).map_err(|e| (invalid(e), false))?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err((invalid("affinity ledger too large"), false));
+    /// Validate restorable policy values and recovery invariants (PLL-STATUS-001).
+    fn valid(&self) -> bool {
+        value(&self.original)
+            && value(&self.expected)
+            && value(&self.target)
+            && !self.rule.as_ref().is_some_and(|r| !value(&r.mask))
+            && self.attempts <= 10
+            && (!self.suppressed || self.rule.is_some())
     }
-    crate::private_state::replace(path, &bytes, "affinity-policy")
-}
-/// Convert validation and decoding failures into stable affinity errors.
-fn invalid(error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
 #[cfg(test)]
@@ -685,8 +510,8 @@ mod tests {
                     .len(),
                 1
             );
-            assert_eq!(s.state.records[0].attempts, attempt + 1);
-            s = AffinityLedger::open(s.path.clone(), "boot-a").unwrap();
+            assert_eq!(s.journal.state.records[0].attempts, attempt + 1);
+            s = AffinityLedger::open(s.journal.path.clone(), "boot-a").unwrap();
         }
         s.reconcile(1000, p, &threads(&[(0, 3)]), rule, ONLINE)
             .unwrap();
@@ -694,7 +519,7 @@ mod tests {
             .reconcile(1000, p, &threads(ONLINE), rule, ONLINE)
             .unwrap()
             .is_empty());
-        assert!(s.state.records[0].suppressed);
+        assert!(s.journal.state.records[0].suppressed);
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// Owned edits keep the full original through restart, offline restoration and CPU return.
@@ -709,7 +534,7 @@ mod tests {
             ONLINE,
         )
         .unwrap();
-        let mut s = AffinityLedger::open(s.path.clone(), "boot-a").unwrap();
+        let mut s = AffinityLedger::open(s.journal.path.clone(), "boot-a").unwrap();
         s.reconcile(
             1000,
             p,
@@ -718,7 +543,7 @@ mod tests {
             ONLINE,
         )
         .unwrap();
-        assert_eq!(s.state.records[0].original, ONLINE);
+        assert_eq!(s.journal.state.records[0].original, ONLINE);
         assert_eq!(
             s.reconcile(
                 1000,
@@ -880,12 +705,12 @@ mod tests {
             .unwrap();
         s.reconcile(1000, p, &threads(&[(4, 7)]), rule, ONLINE)
             .unwrap();
-        let owned = s.state.clone();
+        let owned = s.journal.state.clone();
         assert!(s
             .reconcile(1000, p, &threads(&[(0, 1)]), rule, &[(0, 3)])
             .unwrap()
             .is_empty());
-        assert!(s.state == owned);
+        assert!(s.journal.state == owned);
         assert_eq!(
             s.reconcile(1000, p, &threads(&[(4, 7)]), AffinityDemand::Absent, ONLINE)
                 .unwrap()[0]
@@ -898,7 +723,7 @@ mod tests {
     #[test]
     fn failed_save_and_freeze() {
         let (dir, mut s, p) = fixture();
-        s.path = dir.join("missing").join("affinity.json");
+        s.journal.path = dir.join("missing").join("affinity.json");
         assert!(s
             .reconcile(
                 1000,
@@ -908,8 +733,8 @@ mod tests {
                 ONLINE
             )
             .is_err());
-        assert!(s.state.records.is_empty());
-        s.path = dir.join("affinity.json");
+        assert!(s.journal.state.records.is_empty());
+        s.journal.path = dir.join("affinity.json");
         s.reconcile(
             1000,
             p,
@@ -918,9 +743,10 @@ mod tests {
             ONLINE,
         )
         .unwrap();
-        let mut next = s.state.clone();
+        let mut next = s.journal.state.clone();
         next.records.clear();
         assert!(s
+            .journal
             .commit_with(next, |_, _| Err((io::Error::other("sync failed"), true)))
             .is_err());
         assert!(s.relinquish(1000, p).is_err());

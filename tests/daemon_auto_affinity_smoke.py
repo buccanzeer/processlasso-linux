@@ -1,7 +1,7 @@
 """Exercise automatic affinity, Game Mode exemptions, and restart-safe restoration.
 
 Run from the repository root as a regular user with subordinate UID/GID mappings:
-    PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private \
+    PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
         python tests/daemon_auto_affinity_smoke.py DAEMON HELPER
 """
 
@@ -109,8 +109,7 @@ for command in sys.stdin:
 
 
 def check(binary, helper):
-    if os.getuid() != 0:
-        raise SystemExit("Use an unprivileged mapped-user and private-mount namespace")
+    activation.require_private_pid_namespace()
     allowed = os.sched_getaffinity(0)
     if len(allowed) < 3:
         raise SystemExit("The affinity smoke needs at least three CPUs in the actual allowed mask")

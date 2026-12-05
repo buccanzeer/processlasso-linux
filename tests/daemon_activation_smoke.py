@@ -1,7 +1,7 @@
 """Verify a root-owned listener handed to a non-root daemon in private namespaces.
 
 Run as a regular user with subordinate UID/GID mappings from the repository root:
-    PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private \
+    PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
         python tests/daemon_activation_smoke.py PATH_TO_BUILT_DAEMON [PATH_TO_BUILT_HELPER]
 """
 
@@ -353,9 +353,14 @@ def daemon_enrollment_rejection(_client):
             return json.loads(reader.readline())
 
 
+def require_private_pid_namespace():
+    """Keep automatic policies from seeing processes in other mapped-user fixtures."""
+    if os.getuid() != 0 or os.getpid() != 1 or os.readlink("/proc/self") != "1":
+        raise SystemExit("Use the documented mapped-user, mount, and PID namespace invocation")
+
+
 def run(binary, helper=None):
-    if os.getuid() != 0:
-        raise SystemExit("Use a mapped user and private mount namespace")
+    require_private_pid_namespace()
     service, alice, bob, outsider = fixture_ids("/proc/self/uid_map", 4)
     service_gid, users_gid = fixture_ids("/proc/self/gid_map", 2)
     with tempfile.TemporaryDirectory(prefix="pll-activation-") as root:

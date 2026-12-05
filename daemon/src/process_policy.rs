@@ -10,7 +10,7 @@
 //! calls, or policy writes. It validates and resolves policy data for callers to consume.
 use std::{collections::HashMap, sync::Arc};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{casefold::casefold, cpu_list::parse_cpu_ranges};
@@ -44,8 +44,8 @@ pub struct AffinityPolicy {
 
 /// Typed nice parameters preserve the absolute and original-baseline offset forms used by
 /// `rules.py`.
-#[derive(Clone, Debug, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum NicePolicy {
     Absolute {
         value: i32,

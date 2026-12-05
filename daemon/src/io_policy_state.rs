@@ -11,15 +11,15 @@
 //! this module performs no process discovery or kernel operations.
 use crate::process_nice::{ConditionalIoWrite, MAX_CONDITIONAL_IO_WRITES};
 use crate::process_sampler::{OwnedThreads, ProcessIdentity};
+use crate::thread_journal::{identity, owner, ThreadJournal, ThreadRecord};
+#[cfg(test)]
+use crate::thread_journal::{validate as validate_snapshot, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 
 type Value = (u8, u8);
-const MAX_RECORDS: usize = 65_536;
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Exact owner, process and thread lifetime plus recovery intent; suppression owns no value.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -36,102 +36,40 @@ struct Record {
     suppressed: bool,
 }
 
-/// Versioned boot-local envelope, with explicit byte and record bounds.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct State {
-    version: u8,
-    boot: String,
-    records: Vec<Record>,
-}
-
-/// Owns serialized recovery state; ambiguous replacement freezes mutations until reopen.
+/// Owns policy reconciliation and delegates durable recovery storage (PLL-STATUS-001).
 pub struct IoPolicyLedger {
-    path: PathBuf,
-    state: State,
-    uncertain: bool,
+    journal: ThreadJournal<Record>,
 }
 
 impl IoPolicyLedger {
     /// Load validated bounded state for this boot, retaining unreadable-file errors.
     pub fn open(path: PathBuf, boot: &str) -> io::Result<Self> {
-        let empty = State {
-            version: 1,
-            boot: boot.into(),
-            records: vec![],
-        };
-        validate(&empty)?;
-        let mut state = match File::open(&path) {
-            Ok(file) => {
-                let mut bytes = vec![];
-                file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > MAX_BYTES {
-                    return Err(invalid("I/O ledger too large"));
-                }
-                let saved: State = serde_json::from_slice(&bytes).map_err(invalid)?;
-                validate(&saved)?;
-                if saved.boot == boot {
-                    saved
-                } else {
-                    empty
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => empty,
-            Err(error) => return Err(error),
-        };
-        normalize(&mut state);
         Ok(Self {
-            path,
-            state,
-            uncertain: false,
+            journal: ThreadJournal::open(path, boot, "io-policy")?,
         })
     }
 
     /// Report debt or drift suppression for this exact owner and process lifetime.
     pub fn contains_process(&self, uid: u32, identity: ProcessIdentity) -> bool {
-        self.state
-            .records
-            .iter()
-            .any(|r| r.uid == uid && r.leader == identity)
+        self.journal.contains_process(uid, identity)
     }
 
     /// Enumerate unique owner/process lifetimes requiring reconciliation or liveness checks.
     pub fn processes(&self) -> Vec<(u32, ProcessIdentity)> {
-        let mut seen = HashSet::new();
-        self.state
-            .records
-            .iter()
-            .filter_map(|r| seen.insert((r.uid, r.leader)).then_some((r.uid, r.leader)))
-            .collect()
+        self.journal.processes()
     }
 
     /// Durably abandon ownership after authenticated manual takeover, without restoring.
     pub fn relinquish(&mut self, uid: u32, identity: ProcessIdentity) -> io::Result<()> {
-        let mut next = self.state.clone();
-        next.records
-            .retain(|r| r.uid != uid || r.leader != identity);
-        self.commit(next)
+        self.journal.relinquish(uid, identity)
     }
 
     /// Remove confirmed dead owner/process lifetimes, evaluating the predicate once per key.
     pub fn retain_processes(
         &mut self,
-        mut keep: impl FnMut(u32, ProcessIdentity) -> bool,
+        keep: impl FnMut(u32, ProcessIdentity) -> bool,
     ) -> io::Result<()> {
-        self.check_writable()?;
-        let mut decisions = HashMap::new();
-        let mut all_live = true;
-        for r in &self.state.records {
-            all_live &= *decisions
-                .entry((r.uid, r.leader))
-                .or_insert_with(|| keep(r.uid, r.leader));
-        }
-        if all_live {
-            return Ok(());
-        }
-        let mut next = self.state.clone();
-        next.records.retain(|r| decisions[&(r.uid, r.leader)]);
-        self.commit(next)
+        self.journal.retain_processes(keep)
     }
 
     /// Check one bounded ordered page of tracked threads for independently verified exit.
@@ -143,43 +81,10 @@ impl IoPolicyLedger {
         leader: ProcessIdentity,
         after: Option<(u32, u64)>,
         budget: usize,
-        mut keep: impl FnMut(ProcessIdentity) -> bool,
+        keep: impl FnMut(ProcessIdentity) -> bool,
     ) -> io::Result<Option<(u32, u64)>> {
-        self.check_writable()?;
-        let group = (uid, leader.pid, leader.start_time_ticks);
-        let group_key = |row: &Record| (row.uid, row.leader.pid, row.leader.start_time_ticks);
-        let thread_key = |row: &Record| (row.thread.pid, row.thread.start_time_ticks);
-        let start = self
-            .state
-            .records
-            .partition_point(|row| group_key(row) < group);
-        let end = self
-            .state
-            .records
-            .partition_point(|row| group_key(row) <= group);
-        let group_records = &self.state.records[start..end];
-        let start =
-            group_records.partition_point(|row| after.is_some_and(|key| thread_key(row) <= key));
-        let end = start.saturating_add(budget).min(group_records.len());
-        let page = &group_records[start..end];
-        let next = if end < group_records.len() {
-            page.last().map(thread_key)
-        } else {
-            None
-        };
-        let ended: HashSet<_> = page
-            .iter()
-            .map(|row| row.thread)
-            .filter(|thread| !keep(*thread))
-            .collect();
-        if !ended.is_empty() {
-            let mut successor = self.state.clone();
-            successor
-                .records
-                .retain(|row| group_key(row) != group || !ended.contains(&row.thread));
-            self.commit(successor)?;
-        }
-        Ok(next)
+        self.journal
+            .reap_thread_page(uid, leader, after, budget, keep)
     }
 
     /// Reconcile one owner's process lifetime and return a bounded batch of conditional writes.
@@ -198,7 +103,7 @@ impl IoPolicyLedger {
         threads: &OwnedThreads,
         desired: Option<Value>,
     ) -> io::Result<Vec<ConditionalIoWrite>> {
-        self.check_writable()?;
+        self.journal.check_writable()?;
         if !owner(uid) || !identity(leader) || desired.is_some_and(|v| !value(v)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -219,7 +124,7 @@ impl IoPolicyLedger {
                 ));
             }
         }
-        let mut next = self.state.clone();
+        let mut next = self.journal.state.clone();
         if threads.complete {
             next.records
                 .retain(|r| r.uid != uid || r.leader != leader || observed.contains(&r.thread));
@@ -322,113 +227,41 @@ impl IoPolicyLedger {
             next.records.push(r);
         }
         next.records.extend(owned.into_values());
-        self.commit(next)?;
+        self.journal.commit(next)?;
         Ok(writes)
     }
-
-    /// Refuse all mutation after a possibly committed replacement error.
-    fn check_writable(&self) -> io::Result<()> {
-        if self.uncertain {
-            Err(io::Error::other(
-                "restart required after uncertain I/O ledger save",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Validate and publish a changed snapshot only after successful durable replacement.
-    fn commit(&mut self, next: State) -> io::Result<()> {
-        self.commit_with(next, persist)
-    }
-
-    /// Inject replacement for focused failure tests; post-rename errors freeze further actions.
-    fn commit_with(
-        &mut self,
-        mut next: State,
-        save: impl FnOnce(&Path, &State) -> Result<(), (io::Error, bool)>,
-    ) -> io::Result<()> {
-        self.check_writable()?;
-        normalize(&mut next);
-        validate(&next)?;
-        if next == self.state {
-            return Ok(());
-        }
-        if let Err((error, renamed)) = save(&self.path, &next) {
-            self.uncertain = renamed;
-            return Err(error);
-        }
-        self.state = next;
-        Ok(())
-    }
 }
 
-/// Canonicalize row order so identical recovery state avoids redundant durable replacement.
-fn normalize(state: &mut State) {
-    state.records.sort_unstable_by_key(|r| {
-        (
-            r.uid,
-            r.leader.pid,
-            r.leader.start_time_ticks,
-            r.thread.pid,
-            r.thread.start_time_ticks,
-        )
-    });
-}
-
-/// Validate Linux same-account owner IDs used by the helper contract.
-fn owner(uid: u32) -> bool {
-    uid != 0 && uid != u32::MAX
-}
-/// Validate boot-local numeric process/thread lifetime keys.
-fn identity(id: ProcessIdentity) -> bool {
-    id.pid > 0 && id.pid <= i32::MAX as u32 && id.start_time_ticks > 0
-}
 /// Accept exactly restorable canonical Linux none, best-effort, and idle values.
 fn value(v: Value) -> bool {
     matches!(v, (0 | 3, 0) | (2, 0..=7))
 }
-/// Reject malformed envelopes, unsupported values, duplicate lifetime keys and resource overflow.
-fn validate(state: &State) -> io::Result<()> {
-    if state.version != 1
-        || state.boot.is_empty()
-        || state.boot.len() > 128
-        || state.boot.chars().any(char::is_control)
-        || state.records.len() > MAX_RECORDS
-    {
-        return Err(invalid("invalid I/O ledger envelope"));
+/// Expose lifetime keys and policy-specific validity to storage (PLL-STATUS-001).
+impl ThreadRecord for Record {
+    /// Return the record's exact owner/process key (PLL-STATUS-001).
+    fn owner(&self) -> (u32, ProcessIdentity) {
+        (self.uid, self.leader)
     }
-    let mut seen = HashSet::new();
-    for r in &state.records {
-        if !owner(r.uid)
-            || !identity(r.leader)
-            || !identity(r.thread)
-            || (r.thread.pid == r.leader.pid && r.thread != r.leader)
-            || !value(r.original)
-            || !value(r.expected)
-            || !value(r.target)
-            || r.rule.is_some_and(|v| !value(v))
-            || r.target != r.rule.unwrap_or(r.original)
-            || (r.confirmed && r.expected != r.target)
-            || (r.suppressed && r.rule.is_none())
-            || !seen.insert((r.uid, r.leader, r.thread))
-        {
-            return Err(invalid("invalid I/O ledger record"));
-        }
+    /// Return the record's exact thread key (PLL-STATUS-001).
+    fn thread(&self) -> ProcessIdentity {
+        self.thread
     }
-    Ok(())
+    /// Validate restorable policy values and recovery invariants (PLL-STATUS-001).
+    fn valid(&self) -> bool {
+        value(self.original)
+            && value(self.expected)
+            && value(self.target)
+            && !self.rule.is_some_and(|v| !value(v))
+            && self.target == self.rule.unwrap_or(self.original)
+            && (!self.confirmed || self.expected == self.target)
+            && (!self.suppressed || self.rule.is_some())
+    }
 }
-/// Serialize bounded state and atomically replace its private recovery file.
-fn persist(path: &Path, state: &State) -> Result<(), (io::Error, bool)> {
-    let bytes = serde_json::to_vec(state).map_err(|e| (invalid(e), false))?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err((invalid("I/O ledger too large"), false));
-    }
-    crate::private_state::replace(path, &bytes, "io-policy")
-}
-/// Convert validation and decoding failures into stable I/O errors.
-fn invalid(error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+
+/// Validate test snapshots through the shared envelope contract (PLL-STATUS-001).
+#[cfg(test)]
+fn validate(state: &Snapshot<Record>) -> io::Result<()> {
+    validate_snapshot(state, "io-policy")
 }
 
 #[cfg(test)]
@@ -500,8 +333,9 @@ mod tests {
             None
         );
         assert_eq!(probes.len(), 4);
-        assert_eq!(ledger.state.records.len(), 3);
+        assert_eq!(ledger.journal.state.records.len(), 3);
         assert!(ledger
+            .journal
             .state
             .records
             .iter()
@@ -517,7 +351,7 @@ mod tests {
             s.reconcile(1000, p, &original, Some((2, 4))).unwrap().len(),
             2
         );
-        let mut s = IoPolicyLedger::open(s.path.clone(), "boot-a").unwrap();
+        let mut s = IoPolicyLedger::open(s.journal.path.clone(), "boot-a").unwrap();
         assert_eq!(
             s.reconcile(1000, p, &original, Some((2, 4))).unwrap().len(),
             2
@@ -529,13 +363,13 @@ mod tests {
             .is_empty());
         let edit = s.reconcile(1000, p, &applied, Some((3, 0))).unwrap();
         assert_eq!(edit.len(), 2);
-        let mut s = IoPolicyLedger::open(s.path.clone(), "boot-a").unwrap();
+        let mut s = IoPolicyLedger::open(s.journal.path.clone(), "boot-a").unwrap();
         let restored = s
             .reconcile(1000, p, &threads(&[Some((3, 0)), Some((3, 0))], true), None)
             .unwrap();
         assert_eq!(restored[0].target, (0, 0));
         assert_eq!(restored[1].target, (2, 7));
-        let mut s = IoPolicyLedger::open(s.path.clone(), "boot-a").unwrap();
+        let mut s = IoPolicyLedger::open(s.journal.path.clone(), "boot-a").unwrap();
         assert!(s.reconcile(1000, p, &original, None).unwrap().is_empty());
         assert!(!s.contains_process(1000, p));
         std::fs::remove_dir_all(dir).unwrap();
@@ -553,16 +387,16 @@ mod tests {
             .reconcile(1000, p, &drift, Some((2, 4)))
             .unwrap()
             .is_empty());
-        let mut s = IoPolicyLedger::open(s.path.clone(), "boot-a").unwrap();
+        let mut s = IoPolicyLedger::open(s.journal.path.clone(), "boot-a").unwrap();
         assert!(s
             .reconcile(1000, p, &drift, Some((2, 4)))
             .unwrap()
             .is_empty());
         let writes = s.reconcile(1000, p, &drift, Some((3, 0))).unwrap();
         assert_eq!(writes[0].expected, (2, 6));
-        assert_eq!(s.state.records[0].original, (2, 6));
+        assert_eq!(s.journal.state.records[0].original, (2, 6));
         s.relinquish(1000, p).unwrap();
-        assert!(!IoPolicyLedger::open(s.path.clone(), "boot-a")
+        assert!(!IoPolicyLedger::open(s.journal.path.clone(), "boot-a")
             .unwrap()
             .contains_process(1000, p));
         std::fs::remove_dir_all(dir).unwrap();
@@ -604,10 +438,10 @@ mod tests {
             .reconcile(1000, p, &threads(&[None], false), None)
             .unwrap()
             .is_empty());
-        assert_eq!(s.state.records.len(), 2);
+        assert_eq!(s.journal.state.records.len(), 2);
         s.reconcile(1000, p, &threads(&[None], true), None).unwrap();
-        assert_eq!(s.state.records.len(), 1);
-        assert!(IoPolicyLedger::open(s.path.clone(), "boot-b")
+        assert_eq!(s.journal.state.records.len(), 1);
+        assert!(IoPolicyLedger::open(s.journal.path.clone(), "boot-b")
             .unwrap()
             .processes()
             .is_empty());
@@ -620,17 +454,18 @@ mod tests {
     #[test]
     fn persistence_failure_and_freeze() {
         let (dir, mut s, p) = fixture();
-        s.path = dir.join("missing").join("io.json");
+        s.journal.path = dir.join("missing").join("io.json");
         assert!(s
             .reconcile(1000, p, &threads(&[Some((0, 0))], true), Some((2, 4)))
             .is_err());
-        assert!(s.state.records.is_empty());
-        s.path = dir.join("io.json");
+        assert!(s.journal.state.records.is_empty());
+        s.journal.path = dir.join("io.json");
         s.reconcile(1000, p, &threads(&[Some((0, 0))], true), Some((2, 4)))
             .unwrap();
-        let mut next = s.state.clone();
+        let mut next = s.journal.state.clone();
         next.records.clear();
         assert!(s
+            .journal
             .commit_with(next, |_, _| Err((io::Error::other("sync failure"), true)))
             .is_err());
         assert!(s
@@ -651,8 +486,8 @@ mod tests {
             .unwrap();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].expected, (2, 6));
-        assert_eq!(s.state.records[0].original, (2, 6));
-        assert!(!s.state.records[0].suppressed);
+        assert_eq!(s.journal.state.records[0].original, (2, 6));
+        assert!(!s.journal.state.records[0].suppressed);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -667,9 +502,10 @@ mod tests {
             Some((2, 4)),
         )
         .unwrap();
-        let mut reversed = s.state.clone();
+        let mut reversed = s.journal.state.clone();
         reversed.records.reverse();
-        s.commit_with(reversed, |_, _| panic!("unchanged state must not persist"))
+        s.journal
+            .commit_with(reversed, |_, _| panic!("unchanged state must not persist"))
             .unwrap();
         // Removing the directory makes unintended persistence fail deterministically.
         std::fs::remove_dir_all(dir).unwrap();
@@ -708,7 +544,7 @@ mod tests {
         duplicates.observations[1].identity.pid = duplicates.observations[0].identity.pid;
         duplicates.observations[1].identity.start_time_ticks += 1;
         assert!(s.reconcile(1000, p, &duplicates, Some((2, 4))).is_err());
-        let mut malformed = s.state.clone();
+        let mut malformed = s.journal.state.clone();
         malformed.records.push(malformed.records[0].clone());
         assert!(validate(&malformed).is_err());
         std::fs::remove_dir_all(dir).unwrap();

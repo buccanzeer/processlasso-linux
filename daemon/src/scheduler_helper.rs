@@ -11,10 +11,11 @@ use crate::cpu_list::MAX_CPU_RANGES;
 use crate::local_accounts::enrolled_accounts;
 use crate::process_nice::{
     set_owned_process_affinity, set_owned_process_conditional_affinity,
-    set_owned_process_conditional_io, set_owned_process_ionice, set_owned_process_nice,
-    validate_affinity_ranges, validate_conditional_affinity, validate_conditional_io,
-    ConditionalAffinityWrite, ConditionalIoWrite, MAX_CONDITIONAL_AFFINITY_WRITES,
-    MAX_CONDITIONAL_IO_WRITES,
+    set_owned_process_conditional_io, set_owned_process_conditional_nice, set_owned_process_ionice,
+    set_owned_process_nice, validate_affinity_ranges, validate_conditional_affinity,
+    validate_conditional_io, validate_conditional_nice, ConditionalAffinityWrite,
+    ConditionalIoWrite, ConditionalNiceWrite, MAX_CONDITIONAL_AFFINITY_WRITES,
+    MAX_CONDITIONAL_IO_WRITES, MAX_CONDITIONAL_NICE_WRITES,
 };
 use crate::process_sampler::ProcessIdentity;
 use crate::process_signal::{
@@ -72,14 +73,16 @@ impl SchedulerBackend for SchedulerHelperBackend {
 
 /// Typed process action sent to the helper after daemon authentication.
 ///
-/// Conditional affinity and I/O variants carry exact thread lifetimes with expected and target
-/// values. The helper verifies enrollment and account ownership before bounded conditional writes.
+/// Conditional nice, affinity, and I/O variants carry exact thread lifetimes with original,
+/// expected, and target values. The helper verifies enrollment and account ownership before
+/// bounded conditional writes.
 #[derive(Clone)]
 pub enum ProcessOperation {
     Signal(ProcessSignal),
     Nice(i32),
     Affinity(Vec<u16>),
     Ionice { class: u8, level: u8 },
+    ConditionalNice(Vec<ConditionalNiceWrite>),
     ConditionalIo(Vec<ConditionalIoWrite>),
     ConditionalAffinity(Vec<ConditionalAffinityWrite>),
 }
@@ -159,6 +162,24 @@ fn encode_process_request(
                     request.extend_from_slice(&start.to_le_bytes());
                     request.extend_from_slice(&end.to_le_bytes());
                 }
+            }
+        }
+        ProcessOperation::ConditionalNice(writes) => {
+            validate_conditional_nice(&writes)?;
+            if identity.start_time_ticks == 0 {
+                return Err(invalid("invalid leader lifetime"));
+            }
+            request[4] = 8;
+            request.extend_from_slice(&(writes.len() as u32).to_le_bytes());
+            for write in writes {
+                request.extend_from_slice(&write.thread.pid.to_le_bytes());
+                request.extend_from_slice(&write.thread.start_time_ticks.to_le_bytes());
+                request.extend_from_slice(&[
+                    write.expected as i8 as u8,
+                    write.target as i8 as u8,
+                    write.original as i8 as u8,
+                    0,
+                ]);
             }
         }
         ProcessOperation::ConditionalIo(writes) => {
@@ -482,6 +503,9 @@ fn serve_connection(
         let enrolled = enrolled_accounts(daemon_uid)?;
         let gid = *enrolled.get(&uid).ok_or(io::ErrorKind::PermissionDenied)?;
         match operation {
+            ProcessOperation::ConditionalNice(writes) => {
+                set_owned_process_conditional_nice(identity, uid, gid, writes)
+            }
             ProcessOperation::ConditionalIo(writes) => {
                 set_owned_process_conditional_io(identity, uid, gid, writes)
             }
@@ -513,12 +537,14 @@ fn serve_frame(
         stream.read_exact(&mut request[8..])?;
     }
     let mut payload = Vec::new();
-    if magic == PROCESS_MAGIC && matches!(request[4], 4 | 6 | 7) {
+    if magic == PROCESS_MAGIC && matches!(request[4], 4 | 6 | 7 | 8) {
         let mut count = [0; 4];
         stream.read_exact(&mut count)?;
         let count = u32::from_le_bytes(count) as usize;
         let (maximum, width) = if request[4] == 7 {
             (MAX_CONDITIONAL_AFFINITY_PAYLOAD, 1)
+        } else if request[4] == 8 {
+            (MAX_CONDITIONAL_NICE_WRITES, 16)
         } else if request[4] == 6 {
             (MAX_CONDITIONAL_IO_WRITES, 16)
         } else {
@@ -634,12 +660,38 @@ fn execute_process_payload(
     payload: &[u8],
     perform: impl FnOnce(u32, ProcessIdentity, ProcessOperation) -> io::Result<()>,
 ) -> io::Result<()> {
-    if request[..4] != PROCESS_MAGIC || (!matches!(request[4], 4 | 6 | 7) && !payload.is_empty()) {
+    if request[..4] != PROCESS_MAGIC
+        || (!matches!(request[4], 4 | 6 | 7 | 8) && !payload.is_empty())
+    {
         return Err(invalid("invalid process action payload"));
     }
     let operation = match (request[4], &request[5..8]) {
         (7, [0, 0, 0]) => {
             ProcessOperation::ConditionalAffinity(decode_conditional_affinity(payload)?)
+        }
+        (8, [0, 0, 0]) => {
+            let (entries, trailing) = payload.as_chunks::<16>();
+            if entries.is_empty()
+                || entries.len() > MAX_CONDITIONAL_NICE_WRITES
+                || !trailing.is_empty()
+                || entries.iter().any(|entry| entry[15] != 0)
+            {
+                return Err(invalid("invalid conditional nice payload"));
+            }
+            let writes: Vec<_> = entries
+                .iter()
+                .map(|entry| ConditionalNiceWrite {
+                    thread: ProcessIdentity {
+                        pid: u32::from_le_bytes(entry[..4].try_into().unwrap()),
+                        start_time_ticks: u64::from_le_bytes(entry[4..12].try_into().unwrap()),
+                    },
+                    expected: i32::from(entry[12] as i8),
+                    target: i32::from(entry[13] as i8),
+                    original: i32::from(entry[14] as i8),
+                })
+                .collect();
+            validate_conditional_nice(&writes)?;
+            ProcessOperation::ConditionalNice(writes)
         }
         (6, [0, 0, 0]) => {
             let (entries, trailing) = payload.as_chunks::<16>();
@@ -692,7 +744,7 @@ fn execute_process_payload(
     if uid == 0 || uid == u32::MAX || pid == 0 || pid > i32::MAX as u32 {
         return Err(invalid("invalid process action identity"));
     }
-    if matches!(request[4], 6 | 7) && start_time_ticks == 0 {
+    if matches!(request[4], 6..=8) && start_time_ticks == 0 {
         return Err(invalid("invalid leader lifetime"));
     }
     perform(
@@ -742,6 +794,71 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    /// Kind 8 bounds count before allocation and rejects truncation and trailing data.
+    #[test]
+    fn conditional_nice_frame_bounds() {
+        let identity = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 8,
+        };
+        let write = ConditionalNiceWrite {
+            thread: identity,
+            original: 0,
+            expected: 0,
+            target: 5,
+        };
+        let frame = encode_process_request(
+            1001,
+            identity,
+            ProcessOperation::ConditionalNice(vec![write]),
+        )
+        .unwrap();
+        let mut oversized = frame.clone();
+        oversized[24..28].copy_from_slice(&65u32.to_le_bytes());
+        let mut zero = frame.clone();
+        zero[24..28].copy_from_slice(&0u32.to_le_bytes());
+        let mut reserved = frame.clone();
+        reserved[43] = 1;
+        for input in [
+            oversized,
+            zero,
+            reserved,
+            frame[..43].to_vec(),
+            [frame.clone(), vec![0]].concat(),
+        ] {
+            let mut wire = Wire {
+                input: io::Cursor::new(input),
+                output: vec![],
+            };
+            let mut backend = Backend {
+                mode: Preference::Cache,
+                writes: 0,
+            };
+            let result = serve_frame(&mut wire, &mut backend, |_, _, _| {
+                panic!("invalid dispatch")
+            });
+            assert!(result.is_err() || wire.output.get(4) == Some(&3));
+            assert_eq!(backend.writes, 0);
+        }
+        let mut wire = Wire {
+            input: io::Cursor::new(frame),
+            output: vec![],
+        };
+        let mut backend = Backend {
+            mode: Preference::Cache,
+            writes: 0,
+        };
+        serve_frame(&mut wire, &mut backend, |_, _, op| {
+            let ProcessOperation::ConditionalNice(actual) = op else {
+                panic!("wrong operation")
+            };
+            assert_eq!(actual, vec![write]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&wire.output, b"PLP1\0\0\0\0");
+    }
+
     /// The wire bounds count before allocation and rejects truncation and trailing bytes.
     #[test]
     fn conditional_io_wire_bounds() {
@@ -1327,5 +1444,86 @@ mod tests {
         let (_client, server) = UnixStream::pair().unwrap();
         assert!(validate_listener(server.as_raw_fd()).is_err());
         assert!(validate_listener(-1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod conditional_nice_tests {
+    use super::*;
+
+    /// Build one signed-boundary kind 8 frame for PLP1 validation tests (PLL-STATUS-001).
+    fn frame() -> (Vec<u8>, ConditionalNiceWrite) {
+        let write = ConditionalNiceWrite {
+            thread: ProcessIdentity {
+                pid: 41,
+                start_time_ticks: 101,
+            },
+            original: -20,
+            expected: 19,
+            target: -1,
+        };
+        let frame = encode_process_request(
+            1001,
+            ProcessIdentity {
+                pid: 40,
+                start_time_ticks: 100,
+            },
+            ProcessOperation::ConditionalNice(vec![write]),
+        )
+        .unwrap();
+        (frame, write)
+    }
+
+    /// Kind 8 roundtrips signed values and dispatches only after a complete bounded frame.
+    #[test]
+    fn nice_wire_roundtrip() {
+        let (frame, write) = frame();
+        assert_eq!(frame.len(), 44);
+        assert_eq!(frame[4], 8);
+        assert_eq!(&frame[24..28], &1u32.to_le_bytes());
+        assert_eq!(&frame[40..44], &[19, 255, 236, 0]);
+        execute_process_payload(
+            frame[..24].try_into().unwrap(),
+            &frame[28..],
+            |uid, identity, op| {
+                assert_eq!(uid, 1001);
+                assert_eq!(identity.pid, 40);
+                let ProcessOperation::ConditionalNice(actual) = op else {
+                    panic!("wrong operation")
+                };
+                assert_eq!(actual, vec![write]);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    /// Invalid reserved bytes, lifetimes, values and payload bounds refuse dispatch.
+    #[test]
+    fn nice_wire_refuses_malformed() {
+        let (frame, _) = frame();
+        let header: [u8; 24] = frame[..24].try_into().unwrap();
+        let good = frame[28..].to_vec();
+        let reject = |header, payload: &[u8]| {
+            assert!(
+                execute_process_payload(header, payload, |_, _, _| panic!("invalid dispatch"))
+                    .is_err()
+            );
+        };
+        reject(header, &[]);
+        reject(header, &good[..15]);
+        reject(header, &good.repeat(MAX_CONDITIONAL_NICE_WRITES + 1));
+        reject(header, &good.repeat(2));
+        for (index, value) in [(12, 20), (13, 235), (14, 20), (15, 1)] {
+            let mut bad = good.clone();
+            bad[index] = value;
+            reject(header, &bad);
+        }
+        let mut bad = header;
+        bad[16..24].fill(0);
+        reject(bad, &good);
+        let mut bad = header;
+        bad[5] = 1;
+        reject(bad, &good);
     }
 }

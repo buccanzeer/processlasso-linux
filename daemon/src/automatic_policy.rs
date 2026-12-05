@@ -2,8 +2,8 @@
 //!
 //! The runtime owns ordering and provides one process sample plus verified Game Mode evidence.
 //! Each field keeps an independent private journal and sends typed writes through the same
-//! credential-dropped helper. One bounded thread page is shared by affinity and I/O reconciliation;
-//! a field's recovery failure leaves the other field available.
+//! credential-dropped helper. One bounded thread page is shared by affinity, I/O, and nice
+//! reconciliation; a field's recovery failure leaves the other fields available.
 //!
 //! # Boundaries
 //!
@@ -18,8 +18,11 @@ use processlasso_daemon::{
     cpu_list::parse_cpu_ranges,
     io_policy_state::IoPolicyLedger,
     manual_overrides::PolicyField,
-    process_nice::{MAX_CONDITIONAL_AFFINITY_WRITES, MAX_CONDITIONAL_IO_WRITES},
-    process_policy::AffinityKind,
+    nice_policy_state::NicePolicyLedger,
+    process_nice::{
+        MAX_CONDITIONAL_AFFINITY_WRITES, MAX_CONDITIONAL_IO_WRITES, MAX_CONDITIONAL_NICE_WRITES,
+    },
+    process_policy::{AffinityKind, NicePolicy},
     process_sampler::{
         LinuxProcessSampler, OwnedThreadCursor, OwnedThreads, ProcessIdentity, ProcessSample,
     },
@@ -32,21 +35,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-const THREAD_OBSERVATION_BUDGET: usize =
-    if MAX_CONDITIONAL_AFFINITY_WRITES < MAX_CONDITIONAL_IO_WRITES {
-        MAX_CONDITIONAL_AFFINITY_WRITES
-    } else {
-        MAX_CONDITIONAL_IO_WRITES
-    };
+const THREAD_OBSERVATION_BUDGET: usize = MAX_CONDITIONAL_NICE_WRITES;
+const _: () = assert!(
+    THREAD_OBSERVATION_BUDGET <= MAX_CONDITIONAL_AFFINITY_WRITES
+        && THREAD_OBSERVATION_BUDGET <= MAX_CONDITIONAL_IO_WRITES
+);
 const ERROR_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
 type Scope = (u32, ProcessIdentity);
 
-/// Private boot-local state files for manual, affinity, and I/O process controls.
+/// Private boot-local state files for manual, affinity, nice, and I/O process controls.
 pub(crate) struct ProcessStatePaths {
     pub manual: PathBuf,
     pub affinity: PathBuf,
     pub io: PathBuf,
+    pub nice: PathBuf,
 }
 
 /// One coherent set of process, enrollment, Game Mode, and manual-ownership observations.
@@ -65,6 +68,7 @@ struct ThreadProgress {
     cursor: Option<OwnedThreadCursor>,
     io_reap: Option<(u32, u64)>,
     affinity_reap: Option<(u32, u64)>,
+    nice_reap: Option<(u32, u64)>,
 }
 
 /// One selected lifetime and its independent effective automatic fields.
@@ -72,8 +76,10 @@ struct Candidate<'a> {
     scope: Scope,
     io: Option<(u8, u8)>,
     affinity: AffinityDemand<'a>,
+    nice: Option<&'a NicePolicy>,
     track_io: bool,
     track_affinity: bool,
+    track_nice: bool,
 }
 
 impl Candidate<'_> {
@@ -87,6 +93,7 @@ impl Candidate<'_> {
 pub(crate) struct AutomaticPolicy {
     io: Option<IoPolicyLedger>,
     affinity: Option<AffinityLedger>,
+    nice: Option<NicePolicyLedger>,
     last: Option<(u32, u64)>,
     progress: HashMap<Scope, ThreadProgress>,
     next_error_report: Instant,
@@ -98,15 +105,17 @@ impl AutomaticPolicy {
     /// A field whose recovery file cannot be opened or validated stays unavailable for automatic
     /// writes; other valid field ledgers remain usable.
     pub(crate) fn open(paths: Option<ProcessStatePaths>, boot: &str) -> (ProcessControls, Self) {
-        let (manual, io, affinity) = paths.map_or((None, None, None), |paths| {
+        let (manual, io, affinity, nice) = paths.map_or((None, None, None, None), |paths| {
             let io = open_ledger(IoPolicyLedger::open(paths.io, boot), "I/O priority");
             let affinity = open_ledger(AffinityLedger::open(paths.affinity, boot), "affinity");
-            (Some(paths.manual), io, affinity)
+            let nice = open_ledger(NicePolicyLedger::open(paths.nice, boot), "nice");
+            (Some(paths.manual), io, affinity, nice)
         });
         let controls = ProcessControls::open(manual, boot);
         let automatic = Self {
             io,
             affinity,
+            nice,
             last: None,
             progress: HashMap::new(),
             next_error_report: Instant::now(),
@@ -130,7 +139,7 @@ impl AutomaticPolicy {
 
     fn reconcile_once(&mut self, pass: &PolicyPass<'_>) -> io::Result<()> {
         if !pass.controls.can_reconcile_automatic()
-            || (self.io.is_none() && self.affinity.is_none())
+            || (self.io.is_none() && self.affinity.is_none() && self.nice.is_none())
         {
             self.progress.clear();
             return Ok(());
@@ -141,6 +150,7 @@ impl AutomaticPolicy {
         };
         let mut io = self.io.as_mut();
         let mut affinity = self.affinity.as_mut();
+        let mut nice = self.nice.as_mut();
         let io_pruning = io
             .as_deref_mut()
             .map(|ledger| ledger.retain_processes(still_owned))
@@ -149,6 +159,13 @@ impl AutomaticPolicy {
             .as_deref_mut()
             .map(|ledger| ledger.retain_processes(still_owned))
             .transpose();
+        let nice_pruning = nice
+            .as_deref_mut()
+            .map(|ledger| ledger.retain_processes(still_owned))
+            .transpose();
+        if nice_pruning.is_err() {
+            nice = None;
+        }
         if io_pruning.is_err() {
             io = None;
         }
@@ -161,6 +178,11 @@ impl AutomaticPolicy {
             .into_iter()
             .collect();
         let tracked_affinity: HashSet<_> = affinity
+            .as_ref()
+            .map_or_else(Vec::new, |ledger| ledger.processes())
+            .into_iter()
+            .collect();
+        let tracked_nice: HashSet<_> = nice
             .as_ref()
             .map_or_else(Vec::new, |ledger| ledger.processes())
             .into_iter()
@@ -194,9 +216,17 @@ impl AutomaticPolicy {
             } else {
                 AffinityDemand::Absent
             };
+            let nice_target = if nice.is_some() {
+                policy.and_then(|policy| policy.nice.as_ref())
+            } else {
+                None
+            };
+            let track_nice = tracked_nice.contains(&scope);
             let track_io = tracked_io.contains(&scope);
             let track_affinity = tracked_affinity.contains(&scope);
             let needs_visit = io_target.is_some()
+                || nice_target.is_some()
+                || track_nice
                 || track_io
                 || track_affinity
                 || matches!(
@@ -207,6 +237,8 @@ impl AutomaticPolicy {
                 scope,
                 io: io_target,
                 affinity: affinity_demand,
+                nice: nice_target,
+                track_nice,
                 track_io,
                 track_affinity,
             })
@@ -225,7 +257,10 @@ impl AutomaticPolicy {
             .or_else(|| candidates.min_by_key(Candidate::key));
         let Some(candidate) = candidate else {
             self.last = None;
-            return io_pruning.and(affinity_pruning).map(|_| ());
+            return io_pruning
+                .and(affinity_pruning)
+                .and(nice_pruning)
+                .map(|_| ());
         };
         self.last = Some(candidate.key());
         let scope = candidate.scope;
@@ -237,6 +272,8 @@ impl AutomaticPolicy {
         let manual_affinity = pass
             .controls
             .has_override(uid, identity, PolicyField::Affinity);
+        let manual_nice = pass.controls.has_override(uid, identity, PolicyField::Nice);
+        let nice_active = candidate.nice.is_some() || candidate.track_nice;
         let io_active = candidate.io.is_some() || candidate.track_io;
         let affinity_active = candidate.track_affinity
             || matches!(
@@ -245,13 +282,20 @@ impl AutomaticPolicy {
             );
         let mut finish_io = Ok(());
         let mut finish_affinity = Ok(());
+        let mut finish_nice = Ok(());
+        if manual_nice && candidate.track_nice {
+            finish_nice = nice.as_deref_mut().unwrap().relinquish(uid, identity);
+        }
         if manual_io && candidate.track_io {
             finish_io = io.as_deref_mut().unwrap().relinquish(uid, identity);
         }
         if manual_affinity && candidate.track_affinity {
             finish_affinity = affinity.as_deref_mut().unwrap().relinquish(uid, identity);
         }
-        if (io_active && !manual_io) || (affinity_active && !manual_affinity) {
+        if (io_active && !manual_io)
+            || (affinity_active && !manual_affinity)
+            || (nice_active && !manual_nice)
+        {
             let threads = pass.sampler.owned_thread_page(
                 identity,
                 uid,
@@ -267,6 +311,15 @@ impl AutomaticPolicy {
                 observed.contains(&thread)
                     || pass.sampler.thread_may_still_be_live(identity, thread, uid)
             };
+            if nice_active && !manual_nice {
+                finish_nice = reconcile_nice(
+                    nice.unwrap(),
+                    &candidate,
+                    &threads,
+                    &mut progress.nice_reap,
+                    still_owned,
+                );
+            }
             if io_active && !manual_io {
                 finish_io = reconcile_io(
                     io.unwrap(),
@@ -289,14 +342,17 @@ impl AutomaticPolicy {
         if progress.cursor.is_some()
             || progress.io_reap.is_some()
             || progress.affinity_reap.is_some()
+            || progress.nice_reap.is_some()
         {
             self.progress.insert(scope, progress);
         }
         io_pruning
             .and(affinity_pruning)
+            .and(nice_pruning)
             .map(|_| ())
             .and(finish_io)
             .and(finish_affinity)
+            .and(finish_nice)
     }
 }
 
@@ -348,6 +404,27 @@ fn reconcile_affinity(
     let writes = ledger.reconcile(uid, identity, threads, candidate.affinity, &online)?;
     if !writes.is_empty() {
         request_process_action(uid, identity, ProcessOperation::ConditionalAffinity(writes))?;
+    }
+    Ok(())
+}
+
+/// Reconcile saved nice using the shared observed page and exact conditional helper.
+fn reconcile_nice(
+    ledger: &mut NicePolicyLedger,
+    candidate: &Candidate<'_>,
+    threads: &OwnedThreads,
+    reap: &mut Option<(u32, u64)>,
+    still_owned: impl FnMut(ProcessIdentity) -> bool,
+) -> io::Result<()> {
+    let (uid, identity) = candidate.scope;
+    *reap = if !threads.complete && candidate.track_nice {
+        ledger.reap_thread_page(uid, identity, *reap, THREAD_OBSERVATION_BUDGET, still_owned)?
+    } else {
+        None
+    };
+    let writes = ledger.reconcile(uid, identity, threads, candidate.nice)?;
+    if !writes.is_empty() {
+        request_process_action(uid, identity, ProcessOperation::ConditionalNice(writes))?;
     }
     Ok(())
 }

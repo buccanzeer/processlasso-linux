@@ -185,7 +185,7 @@ The daemon requests scheduler writes through the root helper at the fixed
 daemon UID, and the daemon authenticates the helper as root. Systemd owns its listening socket.
 
 The daemon's `--runtime-state-dir DIR` option selects boot-local `sessions.json`, `scheduler.json`,
-`manual-overrides.json`, `affinity-policy.json`, and `io-policy.json` ledgers beneath an existing
+`manual-overrides.json`, `affinity-policy.json`, `nice-policy.json`, and `io-policy.json` ledgers beneath an existing
 directory. Without the option, development startup keeps the current sibling-file locations derived
 from `--state`. The service stores durable settings
 under `/var/lib/processlasso-linux` and boot-local ledgers under `/run/processlasso-linux/state`.
@@ -199,7 +199,7 @@ eligible processes. The daemon compiles saved exact-name rules from the committe
 resolves later rule values independently for each field. Default affinity applies as a proposal
 when a process has no explicit affinity rule and the daemon can verify that it is outside a game
 session. A manual change suppresses the corresponding planned field for that process lifetime.
-The system daemon applies I/O priority and affinity rules. Saved nice fields remain previews.
+The system daemon applies saved affinity, nice, and I/O priority rules.
 
 Matching uses the Linux task name and, where available, the executable basename for Wine or names
 truncated by Linux. The daemon reads the bounded first argument to derive that basename for a new
@@ -306,6 +306,34 @@ entry count; each entry carries a TID, start time, expected and target range cou
 inclusive u16 CPU ranges. The decoder validates payload, entry, and range bounds before allocating
 masks. The helper applies only the listed thread lifetimes.
 [Linux CPU affinity](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html)
+
+## Automatic niceness
+
+The daemon applies saved absolute or offset nice rules on the same monitor pass as affinity and I/O.
+Each offset is calculated from the thread's recorded original, then clamped to the configured floor
+and ceiling.
+The original stays with the exact thread lifetime across rule edits and daemon restart. The daemon
+can recover a new thread's inherited offset baseline when the already owned threads support one
+original for that target. It defers when multiple originals could explain the observed value. A missing
+nice ledger starts empty; an unreadable or invalid ledger leaves automatic nice writes unavailable
+until the state can be loaded safely.
+
+Before changing a thread, the daemon saves its original, expected, and intended values in the
+private boot-local journal. The helper uses the target account's ordinary credentials. For an
+automatic assignment, the target's soft `RLIMIT_NICE` must allow both the assigned value and
+restoration to the recorded original. If the target account lacks the soft-limit headroom for both the requested value and restoration,
+the helper skips that thread and leaves its current priority unchanged.
+Restoration is conditional on the live value still matching the daemon's recorded state, and a
+later permissions or resource-limit change can defer restoration. The helper checks ownership
+and lifetimes before the numeric write and verifies the result afterward.
+[Linux target nice limit](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux/+/1bce1a664ac25d37a327c433a01bc347f0a81bd6/kernel/sched/syscalls.c)
+
+A manual nice change hands ownership back to that account for the process lifetime. The automatic
+rule rebases on a genuine external change and stops correcting after ten attempts for the same
+configured rule. Rule removal restores only still-owned values. Manual nice claims take precedence
+and relinquish automatic ownership for that process lifetime. Temporary ProBalance demand is not
+integrated yet; its planned integration will use this policy owner rather than writing nice values
+independently.
 
 ## Manual process actions
 
@@ -461,17 +489,21 @@ package_root=$(mktemp -d /tmp/processlasso-stage.XXXXXX)
 bash scripts/stage-shared-runtime.sh "$package_root" daemon/target/release
 ```
 
-The activation smoke check creates a private user and mount namespace and uses subordinate UID/GID
-mappings. Run it as a regular user from the repository root. It checks root-owned socket activation,
+The activation smoke check uses subordinate UID/GID mappings and private user, mount, and PID
+namespaces. The private process table keeps tests from applying policies to each other's fixtures. Run it as a regular user from the repository root. It checks root-owned socket activation,
 operation under the dedicated non-root service UID, daemon enrollment and socket group permissions,
 and state preservation across a daemon restart. When given the helper binary, it also checks
 signals to disposable same-account processes and rejects stale, foreign, and unenrolled actions.
 
 ```sh
-PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private \
+PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
     python tests/daemon_activation_smoke.py daemon/target/release/processlasso-daemon \
     daemon/target/release/processlasso-privileged
 ```
+
+Use the same namespace flags to run the automatic policy fixtures in `tests/daemon_auto_affinity_smoke.py`,
+`tests/daemon_auto_io_smoke.py`, and `tests/daemon_auto_nice_smoke.py` with the daemon and helper binaries.
+The niceness fixture needs an inherited hard `RLIMIT_NICE` of at least 20.
 
 These commands build and stage files and run the isolated smoke fixture. Production deployment is
 planned as one human-facing install command that provisions

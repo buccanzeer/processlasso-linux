@@ -5,8 +5,8 @@
 //! The child permanently adopts the target account's user and group IDs, clears supplementary
 //! groups and capabilities, and verifies those credentials before acting. Signals use the pidfd;
 //! nice and manual affinity use bounded task-directory passes, while conditional I/O and affinity
-//! use only their supplied thread lifetimes. The child permanently adopts the target account's IDs;
-//! each listed thread receives ownership and lifetime checks plus value readback. A control failure
+//! use only their supplied thread lifetimes. Each listed thread receives ownership and lifetime
+//! checks plus value readback. A control failure
 //! after successful writes reports aggregate incomplete application
 //! through a dedicated status stage, while a child timeout or another failure can leave the final
 //! state unconfirmed. The parent receives a fixed-size stage and errno record and does not retry
@@ -53,6 +53,10 @@ pub fn signal_owned_process(
 #[derive(Clone, Copy)]
 pub(crate) enum ChildOperation<'a> {
     Signal(i32),
+    ConditionalNice(
+        ProcessIdentity,
+        &'a [crate::process_nice::ConditionalNiceWrite],
+    ),
     ConditionalIo(
         ProcessIdentity,
         &'a [crate::process_nice::ConditionalIoWrite],
@@ -364,6 +368,9 @@ unsafe fn control_child(
     }
     let signal = match operation {
         ChildOperation::Signal(signal) => signal,
+        ChildOperation::ConditionalNice(identity, writes) => {
+            crate::process_nice::conditional_nice_child(pidfd, report_fd, identity, uid, writes);
+        }
         ChildOperation::ConditionalIo(identity, writes) => {
             crate::process_nice::conditional_io_child(pidfd, report_fd, identity, uid, writes);
         }

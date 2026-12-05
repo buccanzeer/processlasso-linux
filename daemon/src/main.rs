@@ -629,6 +629,7 @@ fn run(mut options: Options) -> Result<(), String> {
             manual: path("manual-overrides.json"),
             affinity: path("affinity-policy.json"),
             io: path("io-policy.json"),
+            nice: path("nice-policy.json"),
         }
     });
     let store = Store::open(options.state)?;

@@ -119,6 +119,182 @@ pub fn set_owned_process_ionice(
     )
 }
 
+/// Maximum exact nice writes per journal batch (PLL-STATUS-001).
+pub const MAX_CONDITIONAL_NICE_WRITES: usize = 64;
+
+/// Exact TID lifetime, captured original nice, expected current nice and requested target.
+/// Values are signed Linux nice values in -20..=19 (PLL-STATUS-001).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConditionalNiceWrite {
+    pub thread: ProcessIdentity,
+    pub original: i32,
+    pub expected: i32,
+    pub target: i32,
+}
+
+/// Reject unbounded batches, duplicate TIDs, invalid lifetimes and nice values before fork.
+pub(crate) fn validate_conditional_nice(writes: &[ConditionalNiceWrite]) -> io::Result<()> {
+    if writes.is_empty() || writes.len() > MAX_CONDITIONAL_NICE_WRITES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid conditional nice count",
+        ));
+    }
+    for (index, write) in writes.iter().enumerate() {
+        if write.thread.pid == 0
+            || write.thread.pid > i32::MAX as u32
+            || write.thread.start_time_ticks == 0
+            || [write.original, write.expected, write.target]
+                .iter()
+                .any(|v| !(-20..=19).contains(v))
+            || writes[..index]
+                .iter()
+                .any(|prior| prior.thread.pid == write.thread.pid)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid conditional nice entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Apply only journaled exact nice writes under account credentials (PLL-STATUS-001).
+/// Non-restoration writes require the target task's soft RLIMIT_NICE to cover both original and
+/// target; restoration relies on ordinary kernel permissions. Kernel comparisons are non-atomic.
+pub fn set_owned_process_conditional_nice(
+    identity: ProcessIdentity,
+    uid: u32,
+    gid: u32,
+    writes: Vec<ConditionalNiceWrite>,
+) -> io::Result<()> {
+    validate_conditional_nice(&writes)?;
+    run_owned_process(
+        identity,
+        uid,
+        gid,
+        ChildOperation::ConditionalNice(identity, &writes),
+    )
+}
+
+/// Attempt listed lifetimes independently and report PartialNice after any successful write.
+pub(crate) unsafe fn conditional_nice_child(
+    pidfd: i32,
+    report_fd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    writes: &[ConditionalNiceWrite],
+) -> ! {
+    let mut wrote = false;
+    let mut error = None;
+    for write in writes {
+        if let Err(value) = apply_conditional_nice(pidfd, identity, uid, write, &mut wrote) {
+            error.get_or_insert(value);
+        }
+    }
+    if let Err(value) = verify_leader(pidfd, identity, uid) {
+        error.get_or_insert(value);
+    }
+    if let Some(value) = error {
+        child_report(
+            report_fd,
+            if wrote { PARTIAL_NICE_STAGE } else { 17 },
+            value,
+        );
+    }
+    child_report(report_fd, 0, 0)
+}
+
+/// Read a signed nice value, distinguishing valid -1 from errno (PLL-STATUS-001).
+unsafe fn read_nice(tid: u32) -> Result<i32, i32> {
+    *libc::__errno_location() = 0;
+    let value = libc::getpriority(libc::PRIO_PROCESS, tid);
+    match errno() {
+        0 => Ok(value),
+        error => Err(error),
+    }
+}
+
+/// Return the soft-limit floor covering the original and target nice values (PLL-STATUS-001).
+fn required_nice_limit(original: i32, target: i32) -> libc::rlim_t {
+    (20 - original.min(target)) as libc::rlim_t
+}
+
+/// Check exact lifetimes around target-task limit queries and numeric nice syscalls.
+unsafe fn apply_conditional_nice(
+    pidfd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    write: &ConditionalNiceWrite,
+    wrote: &mut bool,
+) -> Result<(), i32> {
+    apply_nice_values(
+        write,
+        wrote,
+        || verify_exact_thread(pidfd, identity, uid, write.thread),
+        || read_nice(write.thread.pid),
+        || {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            if libc::prlimit(
+                write.thread.pid as libc::pid_t,
+                libc::RLIMIT_NICE,
+                std::ptr::null(),
+                &mut limit,
+            ) != 0
+            {
+                return Err(errno());
+            }
+            Ok(limit.rlim_cur)
+        },
+        |target| {
+            if libc::setpriority(libc::PRIO_PROCESS, write.thread.pid, target) != 0 {
+                return Err(errno());
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Compare expected nice, require reversible limits for new targets, and verify each write.
+/// Exact restoration skips the prospective limit gate and retains kernel permission checks.
+fn apply_nice_values(
+    write: &ConditionalNiceWrite,
+    wrote: &mut bool,
+    mut check: impl FnMut() -> Result<(), i32>,
+    mut read: impl FnMut() -> Result<i32, i32>,
+    mut limit: impl FnMut() -> Result<libc::rlim_t, i32>,
+    mut set: impl FnMut(i32) -> Result<(), i32>,
+) -> Result<(), i32> {
+    check()?;
+    if read()? != write.expected {
+        return Err(libc::EAGAIN);
+    }
+    check()?;
+    if write.expected == write.target {
+        return Ok(());
+    }
+    if write.target != write.original
+        && limit()? < required_nice_limit(write.original, write.target)
+    {
+        return Err(libc::EPERM);
+    }
+    check()?;
+    if read()? != write.expected {
+        return Err(libc::EAGAIN);
+    }
+    check()?;
+    set(write.target)?;
+    *wrote = true;
+    check()?;
+    let actual = read()?;
+    check()?;
+    if actual != write.target {
+        return Err(libc::EIO);
+    }
+    Ok(())
+}
+
 /// Maximum exact affinity writes per journal batch (PLL-STATUS-001).
 pub const MAX_CONDITIONAL_AFFINITY_WRITES: usize = 64;
 /// One exact conditional affinity update for a TID lifetime (PLL-STATUS-001).
@@ -1330,5 +1506,243 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         result.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod conditional_nice_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// Supply one valid exact nice entry for validation and actuator checks.
+    fn write() -> ConditionalNiceWrite {
+        ConditionalNiceWrite {
+            thread: ProcessIdentity {
+                pid: 42,
+                start_time_ticks: 1,
+            },
+            original: 0,
+            expected: 0,
+            target: 5,
+        }
+    }
+
+    /// Validate signed ranges, unique task lifetimes and the hard batch cap.
+    #[test]
+    fn nice_entry_validation() {
+        let good = write();
+        assert!(validate_conditional_nice(&[good]).is_ok());
+        assert!(validate_conditional_nice(&[]).is_err());
+        assert!(validate_conditional_nice(&[good, good]).is_err());
+        assert!(validate_conditional_nice(&vec![good; 65]).is_err());
+        for bad in [
+            ConditionalNiceWrite {
+                original: -21,
+                ..good
+            },
+            ConditionalNiceWrite {
+                expected: 20,
+                ..good
+            },
+            ConditionalNiceWrite {
+                target: -21,
+                ..good
+            },
+            ConditionalNiceWrite {
+                thread: ProcessIdentity {
+                    pid: 0,
+                    start_time_ticks: 1,
+                },
+                ..good
+            },
+            ConditionalNiceWrite {
+                thread: ProcessIdentity {
+                    pid: u32::MAX,
+                    start_time_ticks: 1,
+                },
+                ..good
+            },
+            ConditionalNiceWrite {
+                thread: ProcessIdentity {
+                    pid: 42,
+                    start_time_ticks: 0,
+                },
+                ..good
+            },
+        ] {
+            assert!(validate_conditional_nice(&[bad]).is_err());
+        }
+    }
+
+    /// The required soft limit covers both original restoration and requested priority.
+    #[test]
+    fn nice_limit_math() {
+        for original in -20..=19 {
+            for target in -20..=19 {
+                assert_eq!(
+                    required_nice_limit(original, target),
+                    (20 - original.min(target)) as libc::rlim_t
+                );
+            }
+        }
+        assert_eq!(required_nice_limit(0, 5), 20);
+        assert_eq!(required_nice_limit(5, -10), 30);
+        assert_eq!(required_nice_limit(19, 19), 1);
+    }
+
+    /// Missing restoration headroom and unexpected values refuse all writes.
+    #[test]
+    fn nice_refusal_before_write() {
+        let mut wrote = false;
+        assert_eq!(
+            apply_nice_values(
+                &write(),
+                &mut wrote,
+                || Ok(()),
+                || Ok(1),
+                || panic!("mismatch reads no limit"),
+                |_| panic!("mismatch writes")
+            ),
+            Err(libc::EAGAIN)
+        );
+        assert_eq!(
+            apply_nice_values(
+                &write(),
+                &mut wrote,
+                || Ok(()),
+                || Ok(0),
+                || Ok(19),
+                |_| panic!("insufficient headroom writes")
+            ),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            apply_nice_values(
+                &write(),
+                &mut wrote,
+                || Err(libc::ESRCH),
+                || panic!("stale reads"),
+                || panic!("stale limit"),
+                |_| panic!("stale writes")
+            ),
+            Err(libc::ESRCH)
+        );
+        assert!(!wrote);
+    }
+
+    /// Sufficient target-task limit permits a verified write; restoration bypasses its limit.
+    #[test]
+    fn nice_write_and_restore() {
+        for entry in [
+            write(),
+            ConditionalNiceWrite {
+                original: 0,
+                expected: 5,
+                target: 0,
+                ..write()
+            },
+        ] {
+            let current = Cell::new(entry.expected);
+            let mut wrote = false;
+            apply_nice_values(
+                &entry,
+                &mut wrote,
+                || Ok(()),
+                || Ok(current.get()),
+                || {
+                    assert_ne!(entry.target, entry.original);
+                    Ok(20)
+                },
+                |target| {
+                    current.set(target);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(wrote);
+            assert_eq!(current.get(), entry.target);
+        }
+    }
+
+    /// Successful writes retain partial status on readback failure and permission errors propagate.
+    #[test]
+    fn nice_failed_readback_and_restoration_permission() {
+        let mut wrote = false;
+        assert_eq!(
+            apply_nice_values(
+                &write(),
+                &mut wrote,
+                || Ok(()),
+                || Ok(0),
+                || Ok(20),
+                |_| Ok(())
+            ),
+            Err(libc::EIO)
+        );
+        assert!(wrote);
+        let restore = ConditionalNiceWrite {
+            expected: 5,
+            target: 0,
+            ..write()
+        };
+        wrote = false;
+        assert_eq!(
+            apply_nice_values(
+                &restore,
+                &mut wrote,
+                || Ok(()),
+                || Ok(5),
+                || panic!("restoration queries limit"),
+                |_| Err(libc::EACCES)
+            ),
+            Err(libc::EACCES)
+        );
+        assert!(!wrote);
+    }
+
+    /// A live calling thread accepts an exact no-op without changing priority or querying limits.
+    #[test]
+    fn same_thread_noop_and_stale_refusal() {
+        unsafe {
+            let pid = libc::getpid() as u32;
+            let tid = libc::syscall(libc::SYS_gettid) as u32;
+            let uid = libc::getuid();
+            let identity = ProcessIdentity {
+                pid,
+                start_time_ticks: task_identity(pid, pid, uid).unwrap(),
+            };
+            let thread = ProcessIdentity {
+                pid: tid,
+                start_time_ticks: task_identity(pid, tid, uid).unwrap(),
+            };
+            let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32;
+            assert!(fd >= 0);
+            let value = read_nice(tid).unwrap();
+            let entry = ConditionalNiceWrite {
+                thread,
+                original: value,
+                expected: value,
+                target: value,
+            };
+            let mut wrote = false;
+            assert_eq!(
+                apply_conditional_nice(fd, identity, uid, &entry, &mut wrote),
+                Ok(())
+            );
+            let stale = ConditionalNiceWrite {
+                thread: ProcessIdentity {
+                    start_time_ticks: thread.start_time_ticks + 1,
+                    ..thread
+                },
+                ..entry
+            };
+            assert_eq!(
+                apply_conditional_nice(fd, identity, uid, &stale, &mut wrote),
+                Err(libc::ESRCH)
+            );
+            assert!(!wrote);
+            assert_eq!(read_nice(tid).unwrap(), value);
+            libc::close(fd);
+        }
     }
 }

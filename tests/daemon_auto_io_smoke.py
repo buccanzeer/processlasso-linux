@@ -1,7 +1,7 @@
 """Exercise persistent automatic I/O policy on disposable mapped-user threads.
 
 Run from the repository root as a regular user with subordinate UID/GID mappings:
-    PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private \
+    PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
         python tests/daemon_auto_io_smoke.py DAEMON HELPER
 """
 
@@ -100,8 +100,7 @@ def wait_for_plan(uid, gid, pid, expected, revision=0):
 
 
 def check(binary, helper):
-    if os.getuid() != 0:
-        raise SystemExit("Use an unprivileged mapped-user and private-mount namespace")
+    activation.require_private_pid_namespace()
     service, alice, bob, outsider = activation.fixture_ids("/proc/self/uid_map", 4)
     service_gid, users_gid = activation.fixture_ids("/proc/self/gid_map", 2)
     with tempfile.TemporaryDirectory(prefix="pll-auto-io-") as root:
