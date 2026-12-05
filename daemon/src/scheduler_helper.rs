@@ -7,10 +7,14 @@
 //!
 //! This module uses the fixed systemd socket endpoint and one bounded versioned frame per
 //! connection. Requests carry typed preferences or exact process lifetimes and typed actions.
+use crate::cpu_list::MAX_CPU_RANGES;
 use crate::local_accounts::enrolled_accounts;
 use crate::process_nice::{
-    set_owned_process_affinity, set_owned_process_conditional_io, set_owned_process_ionice,
-    set_owned_process_nice, validate_conditional_io, ConditionalIoWrite, MAX_CONDITIONAL_IO_WRITES,
+    set_owned_process_affinity, set_owned_process_conditional_affinity,
+    set_owned_process_conditional_io, set_owned_process_ionice, set_owned_process_nice,
+    validate_affinity_ranges, validate_conditional_affinity, validate_conditional_io,
+    ConditionalAffinityWrite, ConditionalIoWrite, MAX_CONDITIONAL_AFFINITY_WRITES,
+    MAX_CONDITIONAL_IO_WRITES,
 };
 use crate::process_sampler::ProcessIdentity;
 use crate::process_signal::{
@@ -27,6 +31,11 @@ use std::time::Duration;
 const SOCKET_PATH: &str = "/run/processlasso-linux/scheduler.sock";
 const TIMEOUT: Duration = Duration::from_millis(500);
 const MAGIC: [u8; 4] = *b"PLL1";
+/// Kind 7 extension: byte length:u32, then entry count:u32 and repeated TID/start, expected/target
+/// range counts, and inclusive u16 range pairs. Full-domain masks admit at most 32768 ranges each.
+/// (PLL-STATUS-001).
+const MAX_CONDITIONAL_AFFINITY_PAYLOAD: usize =
+    4 + MAX_CONDITIONAL_AFFINITY_WRITES * (20 + 8 * MAX_CPU_RANGES);
 const PROCESS_MAGIC: [u8; 4] = *b"PLP1";
 
 /// Daemon-side PLL-STATUS-001 backend; each operation uses an independently authenticated connection.
@@ -63,8 +72,8 @@ impl SchedulerBackend for SchedulerHelperBackend {
 
 /// Typed process action sent to the helper after daemon authentication.
 ///
-/// `ConditionalIo` carries exact thread lifetimes with expected and target values. The helper
-/// verifies enrollment and account ownership before attempting each bounded conditional write.
+/// Conditional affinity and I/O variants carry exact thread lifetimes with expected and target
+/// values. The helper verifies enrollment and account ownership before bounded conditional writes.
 #[derive(Clone)]
 pub enum ProcessOperation {
     Signal(ProcessSignal),
@@ -72,6 +81,7 @@ pub enum ProcessOperation {
     Affinity(Vec<u16>),
     Ionice { class: u8, level: u8 },
     ConditionalIo(Vec<ConditionalIoWrite>),
+    ConditionalAffinity(Vec<ConditionalAffinityWrite>),
 }
 
 /// Request a typed action under the authenticated account's credentials.
@@ -115,10 +125,11 @@ pub fn process_action_was_rejected(err: &io::Error) -> bool {
         .is_some_and(|source| source.is::<ProcessNotApplied>())
 }
 
-/// Encode PLL-STATUS-001 actions with bounded affinity or exact conditional I/O payloads.
+/// Encode PLL-STATUS-001 actions with bounded CPU lists or conditional per-thread controls.
 ///
-/// Conditional entries carry one TID/start-time pair plus expected and target class/level bytes;
-/// helper decoding and validation happen before the account-credential worker is created.
+/// Conditional affinity carries a TID/start-time pair, expected and target range counts, and
+/// inclusive u16 range pairs. The helper validates the full framed payload before creating the
+/// account-credential worker.
 fn encode_process_request(
     uid: u32,
     identity: ProcessIdentity,
@@ -127,6 +138,29 @@ fn encode_process_request(
     let mut request = vec![0; 24];
     request[..4].copy_from_slice(&PROCESS_MAGIC);
     match operation {
+        ProcessOperation::ConditionalAffinity(writes) => {
+            validate_conditional_affinity(&writes)?;
+            if identity.start_time_ticks == 0 {
+                return Err(invalid("invalid leader lifetime"));
+            }
+            request[4] = 7;
+            let length = 4 + writes
+                .iter()
+                .map(|w| 20 + 4 * (w.expected.len() + w.target.len()))
+                .sum::<usize>();
+            request.extend_from_slice(&(length as u32).to_le_bytes());
+            request.extend_from_slice(&(writes.len() as u32).to_le_bytes());
+            for write in writes {
+                request.extend_from_slice(&write.thread.pid.to_le_bytes());
+                request.extend_from_slice(&write.thread.start_time_ticks.to_le_bytes());
+                request.extend_from_slice(&(write.expected.len() as u32).to_le_bytes());
+                request.extend_from_slice(&(write.target.len() as u32).to_le_bytes());
+                for (start, end) in write.expected.iter().chain(&write.target) {
+                    request.extend_from_slice(&start.to_le_bytes());
+                    request.extend_from_slice(&end.to_le_bytes());
+                }
+            }
+        }
         ProcessOperation::ConditionalIo(writes) => {
             validate_conditional_io(&writes)?;
             if identity.start_time_ticks == 0 {
@@ -451,6 +485,9 @@ fn serve_connection(
             ProcessOperation::ConditionalIo(writes) => {
                 set_owned_process_conditional_io(identity, uid, gid, writes)
             }
+            ProcessOperation::ConditionalAffinity(writes) => {
+                set_owned_process_conditional_affinity(identity, uid, gid, writes)
+            }
             ProcessOperation::Signal(signal) => signal_owned_process(identity, uid, gid, signal),
             ProcessOperation::Nice(nice) => set_owned_process_nice(identity, uid, gid, nice),
             ProcessOperation::Affinity(cpus) => {
@@ -476,11 +513,13 @@ fn serve_frame(
         stream.read_exact(&mut request[8..])?;
     }
     let mut payload = Vec::new();
-    if magic == PROCESS_MAGIC && matches!(request[4], 4 | 6) {
+    if magic == PROCESS_MAGIC && matches!(request[4], 4 | 6 | 7) {
         let mut count = [0; 4];
         stream.read_exact(&mut count)?;
         let count = u32::from_le_bytes(count) as usize;
-        let (maximum, width) = if request[4] == 6 {
+        let (maximum, width) = if request[4] == 7 {
+            (MAX_CONDITIONAL_AFFINITY_PAYLOAD, 1)
+        } else if request[4] == 6 {
             (MAX_CONDITIONAL_IO_WRITES, 16)
         } else {
             (65536, 2)
@@ -525,6 +564,61 @@ fn serve_frame(
     stream.write_all(&[magic[0], magic[1], magic[2], magic[3], status, value, 0, 0])
 }
 
+/// Decode bounded kind 7 bytes, validating all counts before allocating masks (PLL-STATUS-001).
+fn decode_conditional_affinity(payload: &[u8]) -> io::Result<Vec<ConditionalAffinityWrite>> {
+    if payload.len() < 4 || payload.len() > MAX_CONDITIONAL_AFFINITY_PAYLOAD {
+        return Err(invalid("invalid conditional affinity payload length"));
+    }
+    let count = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+    if !(1..=MAX_CONDITIONAL_AFFINITY_WRITES).contains(&count) || payload.len() < 4 + count * 28 {
+        return Err(invalid("invalid conditional affinity count"));
+    }
+    let mut bytes = &payload[4..];
+    let mut writes = Vec::with_capacity(count);
+    for _ in 0..count {
+        if bytes.len() < 20 {
+            return Err(invalid("truncated conditional affinity entry"));
+        }
+        let thread = ProcessIdentity {
+            pid: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            start_time_ticks: u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
+        };
+        let expected_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let target_count = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        if !(1..=MAX_CPU_RANGES).contains(&expected_count)
+            || !(1..=MAX_CPU_RANGES).contains(&target_count)
+            || bytes.len() - 20 < (expected_count + target_count) * 4
+        {
+            return Err(invalid("invalid conditional affinity range count"));
+        }
+        bytes = &bytes[20..];
+        let mut read_ranges = |count: usize| -> io::Result<Vec<(u16, u16)>> {
+            let mut ranges = Vec::with_capacity(count);
+            for pair in bytes[..count * 4].as_chunks::<4>().0 {
+                ranges.push((
+                    u16::from_le_bytes(pair[..2].try_into().unwrap()),
+                    u16::from_le_bytes(pair[2..].try_into().unwrap()),
+                ));
+            }
+            bytes = &bytes[count * 4..];
+            validate_affinity_ranges(&ranges)?;
+            Ok(ranges)
+        };
+        let expected = read_ranges(expected_count)?;
+        let target = read_ranges(target_count)?;
+        writes.push(ConditionalAffinityWrite {
+            thread,
+            expected,
+            target,
+        });
+    }
+    if !bytes.is_empty() {
+        return Err(invalid("trailing conditional affinity entries"));
+    }
+    validate_conditional_affinity(&writes)?;
+    Ok(writes)
+}
+
 /// Decode fixed PLP1 fixtures before consulting account or process state.
 #[cfg(test)]
 fn execute_process(
@@ -540,10 +634,13 @@ fn execute_process_payload(
     payload: &[u8],
     perform: impl FnOnce(u32, ProcessIdentity, ProcessOperation) -> io::Result<()>,
 ) -> io::Result<()> {
-    if request[..4] != PROCESS_MAGIC || (!matches!(request[4], 4 | 6) && !payload.is_empty()) {
+    if request[..4] != PROCESS_MAGIC || (!matches!(request[4], 4 | 6 | 7) && !payload.is_empty()) {
         return Err(invalid("invalid process action payload"));
     }
     let operation = match (request[4], &request[5..8]) {
+        (7, [0, 0, 0]) => {
+            ProcessOperation::ConditionalAffinity(decode_conditional_affinity(payload)?)
+        }
         (6, [0, 0, 0]) => {
             let (entries, trailing) = payload.as_chunks::<16>();
             if entries.is_empty()
@@ -595,7 +692,7 @@ fn execute_process_payload(
     if uid == 0 || uid == u32::MAX || pid == 0 || pid > i32::MAX as u32 {
         return Err(invalid("invalid process action identity"));
     }
-    if request[4] == 6 && start_time_ticks == 0 {
+    if matches!(request[4], 6 | 7) && start_time_ticks == 0 {
         return Err(invalid("invalid leader lifetime"));
     }
     perform(
@@ -704,6 +801,111 @@ mod tests {
         })
         .unwrap();
         assert_eq!(wire.output[4], 0);
+    }
+
+    /// Kind seven preserves full-domain masks and refuses malformed frames before dispatch.
+    #[test]
+    fn conditional_affinity_protocol() {
+        let identity = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 8,
+        };
+        let writes = vec![ConditionalAffinityWrite {
+            thread: ProcessIdentity {
+                pid: 43,
+                start_time_ticks: 9,
+            },
+            expected: vec![(0, u16::MAX)],
+            target: vec![(0, 0), (u16::MAX, u16::MAX)],
+        }];
+        let frame = encode_process_request(
+            1001,
+            identity,
+            ProcessOperation::ConditionalAffinity(writes.clone()),
+        )
+        .unwrap();
+        assert_eq!(frame[4], 7);
+        assert_eq!(
+            u32::from_le_bytes(frame[24..28].try_into().unwrap()) as usize,
+            frame.len() - 28
+        );
+        let mut backend = Backend {
+            mode: Preference::Cache,
+            writes: 0,
+        };
+        let mut wire = Wire {
+            input: io::Cursor::new(frame.clone()),
+            output: vec![],
+        };
+        serve_frame(&mut wire, &mut backend, |_, actual, operation| {
+            assert_eq!(actual, identity);
+            let ProcessOperation::ConditionalAffinity(actual) = operation else {
+                panic!("wrong action")
+            };
+            assert_eq!(actual, writes);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(wire.output[4], 0);
+        let mut bad_count = frame.clone();
+        bad_count[28..32].copy_from_slice(&65u32.to_le_bytes());
+        let mut bad_range_count = frame.clone();
+        bad_range_count[44..48].copy_from_slice(&32769u32.to_le_bytes());
+        let mut bad_length = frame.clone();
+        bad_length[24..28]
+            .copy_from_slice(&((MAX_CONDITIONAL_AFFINITY_PAYLOAD + 1) as u32).to_le_bytes());
+        let mut bad_reserved = frame.clone();
+        bad_reserved[5] = 1;
+        let mut stale = frame.clone();
+        stale[16..24].fill(0);
+        let mut overlap = frame.clone();
+        overlap[60..62].copy_from_slice(&0u16.to_le_bytes());
+        for bytes in [
+            bad_count,
+            bad_range_count,
+            bad_length,
+            bad_reserved,
+            stale,
+            overlap,
+            frame[..frame.len() - 1].to_vec(),
+            [frame, vec![0]].concat(),
+        ] {
+            let mut wire = Wire {
+                input: io::Cursor::new(bytes),
+                output: vec![],
+            };
+            let result = serve_frame(&mut wire, &mut backend, |_, _, _| {
+                panic!("invalid dispatch")
+            });
+            assert!(result.is_err() || wire.output.get(4) == Some(&3));
+        }
+    }
+
+    /// The admitted byte bound includes 64 entries with two maximally fragmented u16 masks.
+    #[test]
+    fn conditional_affinity_maximum_protocol() {
+        let ranges: Vec<_> = (0..=u16::MAX).step_by(2).map(|cpu| (cpu, cpu)).collect();
+        let writes: Vec<_> = (1..=64)
+            .map(|pid| ConditionalAffinityWrite {
+                thread: ProcessIdentity {
+                    pid,
+                    start_time_ticks: 1,
+                },
+                expected: ranges.clone(),
+                target: ranges.clone(),
+            })
+            .collect();
+        let frame = encode_process_request(
+            1001,
+            ProcessIdentity {
+                pid: 1,
+                start_time_ticks: 1,
+            },
+            ProcessOperation::ConditionalAffinity(writes.clone()),
+        )
+        .unwrap();
+        assert_eq!(frame.len(), 28 + MAX_CONDITIONAL_AFFINITY_PAYLOAD);
+        assert_eq!(decode_conditional_affinity(&frame[28..]).unwrap(), writes);
     }
 
     /// Kind six roundtrips unsorted exact lifetimes and rejects malformed entries (PLL-STATUS-001).

@@ -14,7 +14,7 @@
 //! stale development socket before restarting. Production adopts the manager-owned listening socket
 //! and snapshots root-managed local enrollment before starting workers.
 mod activation;
-mod automatic_io;
+mod automatic_policy;
 mod launch_placement;
 mod process_control;
 mod runtime;
@@ -618,17 +618,18 @@ fn run(mut options: Options) -> Result<(), String> {
             (PathBuf::from(registry), PathBuf::from(scheduler))
         }
     };
-    let manual_overrides_path = options.systemd_socket.then(|| {
-        options.runtime_state_dir.as_ref().map_or_else(
-            || options.state.with_extension("manual-overrides.json"),
-            |directory| directory.join("manual-overrides.json"),
-        )
-    });
-    let automatic_io_path = options.systemd_socket.then(|| {
-        options.runtime_state_dir.as_ref().map_or_else(
-            || options.state.with_extension("io-policy.json"),
-            |directory| directory.join("io-policy.json"),
-        )
+    let process_state_paths = options.systemd_socket.then(|| {
+        let path = |name: &str| {
+            options.runtime_state_dir.as_ref().map_or_else(
+                || options.state.with_extension(name),
+                |directory| directory.join(name),
+            )
+        };
+        automatic_policy::ProcessStatePaths {
+            manual: path("manual-overrides.json"),
+            affinity: path("affinity-policy.json"),
+            io: path("io-policy.json"),
+        }
     });
     let store = Store::open(options.state)?;
     let runtime = runtime::Runtime::start(
@@ -637,8 +638,7 @@ fn run(mut options: Options) -> Result<(), String> {
         &options.allowed,
         scheduler_path,
         options.enable_scheduler_control,
-        manual_overrides_path,
-        automatic_io_path,
+        process_state_paths,
     )
     .map_err(|e| e.to_string())?;
     let store = Arc::new(Mutex::new(store));

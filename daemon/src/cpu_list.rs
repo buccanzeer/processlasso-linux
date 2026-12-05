@@ -1,5 +1,18 @@
 //! Parse CPU lists for launch placement and saved process policies.
 
+/// A u16 CPU space can have at most this many disjoint, nonadjacent ranges.
+pub(crate) const MAX_CPU_RANGES: usize = 32_768;
+
+/// Require normalized nonempty CPU ranges for recovery records and helper requests.
+pub(crate) fn canonical_cpu_ranges(ranges: &[(u16, u16)]) -> bool {
+    !ranges.is_empty()
+        && ranges.len() <= MAX_CPU_RANGES
+        && ranges.iter().all(|(first, last)| first <= last)
+        && ranges
+            .windows(2)
+            .all(|pair| u32::from(pair[0].1) + 1 < u32::from(pair[1].0))
+}
+
 /// Parse decimal CPU IDs and inclusive ranges, returning sorted disjoint ranges.
 ///
 /// Endpoints fit u16. Normalizing intervals before expansion keeps a compact broad

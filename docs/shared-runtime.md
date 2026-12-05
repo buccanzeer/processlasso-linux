@@ -184,9 +184,10 @@ The daemon requests scheduler writes through the root helper at the fixed
 `/run/processlasso-linux/scheduler.sock` socket. The helper accepts requests only from the configured
 daemon UID, and the daemon authenticates the helper as root. Systemd owns its listening socket.
 
-The daemon's `--runtime-state-dir DIR` option selects boot-local `sessions.json`,
-`scheduler.json`, `manual-overrides.json`, and `io-policy.json` ledgers beneath an existing directory. Without the option, development startup
-keeps the current sibling-file locations derived from `--state`. The service stores durable settings
+The daemon's `--runtime-state-dir DIR` option selects boot-local `sessions.json`, `scheduler.json`,
+`manual-overrides.json`, `affinity-policy.json`, and `io-policy.json` ledgers beneath an existing
+directory. Without the option, development startup keeps the current sibling-file locations derived
+from `--state`. The service stores durable settings
 under `/var/lib/processlasso-linux` and boot-local ledgers under `/run/processlasso-linux/state`.
 `RuntimeDirectoryPreserve=yes` retains runtime state across daemon stops and starts in the same boot.
 The daemon uses the runtime directory supplied by systemd and does not create it. [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RuntimeDirectoryPreserve=)
@@ -198,7 +199,7 @@ eligible processes. The daemon compiles saved exact-name rules from the committe
 resolves later rule values independently for each field. Default affinity applies as a proposal
 when a process has no explicit affinity rule and the daemon can verify that it is outside a game
 session. A manual change suppresses the corresponding planned field for that process lifetime.
-The system daemon applies I/O priority rules. Saved affinity and nice fields are still previews.
+The system daemon applies I/O priority and affinity rules. Saved nice fields remain previews.
 
 Matching uses the Linux task name and, where available, the executable basename for Wine or names
 truncated by Linux. The daemon reads the bounded first argument to derive that basename for a new
@@ -225,9 +226,8 @@ controls defer reconciliation, and incomplete scans do not prove that an unseen 
 
 Before a conditional write reaches the helper, the private boot-local ledger atomically records
 that thread's owner, process and thread lifetimes, original value, expected value, and target value.
-A rule edit keeps the original while the observed value remains owned. If a different external
-value is seen
-after the effective rule changes, that value becomes the new baseline. When a rule ends, the daemon
+A rule edit keeps the original while the observed value remains owned. If an external mask is seen
+at a rule edit, it becomes the new baseline. When a rule ends, the daemon
 restores the original only while the live value still matches its journaled expected or target value.
 It does not restore over a third-party value; drift under an unchanged effective target suppresses
 that rule for the affected thread until the effective I/O rule changes. A later rule change permits
@@ -255,6 +255,57 @@ inherit I/O priority at fork. The daemon tracks only thread lifetimes it observe
 does not infer ownership of a value inherited by an untracked task. Concurrent setters can race the
 helper's expected-value comparison, so conditional updates are not atomic with external changes.
 [Linux I/O context and inheritance](https://man7.org/linux/man-pages/man2/ioprio_set.2.html)
+
+## Automatic affinity
+
+The system daemon applies saved exact-name affinity rules for enrolled accounts. Each process
+lifetime and thread has its own boot-local original mask. The affinity ledger preserves the original
+mask, including offline CPU bits, while comparisons and writes use the currently online mask. Offline
+original CPUs remain recovery debt until they return online. The ledger saves original, expected,
+and target masks before submitting a conditional helper request. A missing ledger file
+starts empty; unreadable or invalid state disables automatic affinity writes without disabling a
+valid I/O ledger. Uncertain post-rename persistence freezes affinity-ledger changes until restart
+and reload.
+
+An **Always** affinity is an online CPU boundary. For each thread, an already narrower mask inside
+the boundary is preserved. A mask outside the boundary is intersected with it; when there is no
+intersection, the full boundary is used. External drift is corrected at most ten times for an
+unchanged configured Always rule, then that thread is suppressed until the configured rule changes.
+A changed rule starts a new baseline from the current observed mask when that mask is externally
+owned.
+
+A **Default** affinity writes the exact online CPU mask on process or thread discovery and when its
+effective target changes. It is deferred while Game Mode is active or Game Mode membership cannot be
+verified; an unavailable online CPU list also prevents a Default write. Deferred Default activity
+preserves pending recovery without changing thread masks. External Default drift suppresses that
+thread until the configured rule changes. An Always boundary remains independent of Game Mode
+evidence. Game Mode launch affinity is still a one-time placement before exec, while
+Default and Always rules are managed by the system daemon after process discovery.
+
+The runtime visits one process lifetime per successful monitor pass and shares one bounded page of
+up to 64 thread observations between affinity and I/O work. It rotates through process lifetimes
+and resumes large thread groups over later passes. Conditional helper batches carry at most 64 exact
+thread writes. A complete observation page or a separate exact liveness check can retire a confirmed
+thread exit; unreadable affinity observations leave that thread's recovery state pending. Manual
+Current affinity takes ownership for that process lifetime and discards automatic recovery without
+restoring it.
+
+The existing helper authenticates the daemon, verifies enrollment, then checks the leader and each
+listed thread's exact start time and all four Linux UID fields under the target account's ordinary
+credentials. It adds no target-account privilege and has no privileged fallback. A conditional write
+reads the full current kernel mask and proceeds only if it matches
+the journaled expected mask. The helper sets the target and verifies the full readback without
+looking up additional threads. If Linux narrows the mask because of a cpuset or CPU hotplug, the
+helper attempts to restore the expected mask only while that narrowed value is still present and the
+thread identity remains verified. A successful set followed by narrowing or an unexpected value
+still returns an incomplete result, even when the expected mask was restored. Concurrent changes
+can race the comparison, so the conditional write is not atomic with other setters.
+
+Conditional affinity uses helper kind 7. After the fixed request header, a byte length precedes an
+entry count; each entry carries a TID, start time, expected and target range counts, and canonical
+inclusive u16 CPU ranges. The decoder validates payload, entry, and range bounds before allocating
+masks. The helper applies only the listed thread lifetimes.
+[Linux CPU affinity](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html)
 
 ## Manual process actions
 

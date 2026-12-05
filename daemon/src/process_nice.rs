@@ -9,6 +9,7 @@
 //! incomplete result can follow successful writes, and a child deadline or other failure can leave
 //! the final state unconfirmed.
 
+use crate::cpu_list::canonical_cpu_ranges;
 use crate::process_sampler::ProcessIdentity;
 use crate::process_signal::{
     child_report, run_owned_process, ChildOperation, PARTIAL_AFFINITY_STAGE, PARTIAL_IONICE_STAGE,
@@ -18,7 +19,7 @@ use std::io;
 
 /// Size the syscall mask for every representable CPU ID in native kernel words.
 const CPU_MASK_WORDS: usize = (u16::MAX as usize + 1) / libc::c_ulong::BITS as usize;
-type CpuMask = [libc::c_ulong; CPU_MASK_WORDS];
+pub(crate) type CpuMask = [libc::c_ulong; CPU_MASK_WORDS];
 
 /// Set observed eligible threads to `nice` in -20..=19 (PLL-STATUS-001).
 ///
@@ -116,6 +117,241 @@ pub fn set_owned_process_ionice(
         gid,
         ChildOperation::Threads(identity, ThreadControl::IoNice(value)),
     )
+}
+
+/// Maximum exact affinity writes per journal batch (PLL-STATUS-001).
+pub const MAX_CONDITIONAL_AFFINITY_WRITES: usize = 64;
+/// One exact conditional affinity update for a TID lifetime (PLL-STATUS-001).
+///
+/// `expected` is the current canonical CPU mask required before writing `target`. Both masks use
+/// sorted, disjoint inclusive u16 ranges and are checked against the live value by the helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConditionalAffinityWrite {
+    pub thread: ProcessIdentity,
+    pub expected: Vec<(u16, u16)>,
+    pub target: Vec<(u16, u16)>,
+}
+
+/// Validate canonical nonempty ranges without expanding CPU IDs (PLL-STATUS-001).
+pub(crate) fn validate_affinity_ranges(ranges: &[(u16, u16)]) -> io::Result<()> {
+    if !canonical_cpu_ranges(ranges) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid affinity ranges",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate unique positive TIDs, lifetimes, count and canonical masks before fork.
+pub(crate) fn validate_conditional_affinity(writes: &[ConditionalAffinityWrite]) -> io::Result<()> {
+    if writes.is_empty() || writes.len() > MAX_CONDITIONAL_AFFINITY_WRITES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid conditional affinity count",
+        ));
+    }
+    for (index, write) in writes.iter().enumerate() {
+        if write.thread.pid == 0
+            || write.thread.pid > i32::MAX as u32
+            || write.thread.start_time_ticks == 0
+            || writes[..index]
+                .iter()
+                .any(|prior| prior.thread.pid == write.thread.pid)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid conditional affinity identity",
+            ));
+        }
+        validate_affinity_ranges(&write.expected)?;
+        validate_affinity_ranges(&write.target)?;
+    }
+    Ok(())
+}
+
+/// Borrowed preallocated masks for the allocation-free fork child (PLL-STATUS-001).
+pub(crate) struct PreparedAffinityWrite {
+    thread: ProcessIdentity,
+    expected: CpuMask,
+    target: CpuMask,
+}
+
+/// Pack validated inclusive ranges into the full kernel CPU domain before fork.
+fn ranges_mask(ranges: &[(u16, u16)]) -> CpuMask {
+    let mut mask = [0; CPU_MASK_WORDS];
+    for &(start, end) in ranges {
+        for cpu in start..=end {
+            mask[usize::from(cpu) / libc::c_ulong::BITS as usize] |=
+                1 << (usize::from(cpu) % libc::c_ulong::BITS as usize);
+        }
+    }
+    mask
+}
+
+/// Apply exact conditional masks under the enrolled account's credentials.
+///
+/// The helper validates the pinned leader and each listed TID's lifetime and all four UIDs. It
+/// writes a target only when the live full CPU mask equals `expected`, then verifies the result;
+/// it performs no thread discovery (PLL-STATUS-001).
+pub fn set_owned_process_conditional_affinity(
+    identity: ProcessIdentity,
+    uid: u32,
+    gid: u32,
+    writes: Vec<ConditionalAffinityWrite>,
+) -> io::Result<()> {
+    validate_conditional_affinity(&writes)?;
+    if identity.start_time_ticks == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid leader lifetime",
+        ));
+    }
+    let prepared: Vec<_> = writes
+        .iter()
+        .map(|write| PreparedAffinityWrite {
+            thread: write.thread,
+            expected: ranges_mask(&write.expected),
+            target: ranges_mask(&write.target),
+        })
+        .collect();
+    run_owned_process(
+        identity,
+        uid,
+        gid,
+        ChildOperation::ConditionalAffinity(identity, &prepared),
+    )
+}
+
+/// Attempt only listed threads, retaining explicit partial status after any successful write.
+pub(crate) unsafe fn conditional_affinity_child(
+    pidfd: i32,
+    report_fd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    writes: &[PreparedAffinityWrite],
+) -> ! {
+    let mut wrote = false;
+    let mut error = None;
+    for write in writes {
+        if let Err(value) = apply_conditional_affinity(pidfd, identity, uid, write, &mut wrote) {
+            error.get_or_insert(value);
+        }
+    }
+    if let Err(value) = verify_leader(pidfd, identity, uid) {
+        error.get_or_insert(value);
+    }
+    if let Some(value) = error {
+        child_report(
+            report_fd,
+            if wrote { PARTIAL_AFFINITY_STAGE } else { 20 },
+            value,
+        );
+    }
+    child_report(report_fd, 0, 0)
+}
+
+/// Read the exact full-domain kernel mask into zeroed stack storage (PLL-STATUS-001).
+unsafe fn read_affinity(tid: u32) -> Result<CpuMask, i32> {
+    let mut mask = [0; CPU_MASK_WORDS];
+    if libc::syscall(
+        libc::SYS_sched_getaffinity,
+        tid,
+        std::mem::size_of::<CpuMask>(),
+        mask.as_mut_ptr(),
+    ) < 0
+    {
+        return Err(errno());
+    }
+    Ok(mask)
+}
+
+/// Verify exact listed same-account lifetimes around conditional numeric-TID writes.
+/// A narrowed readback is restored only while unchanged and the lifetime remains verified;
+/// concurrent setters can still race the non-atomic kernel comparison (PLL-STATUS-001).
+unsafe fn apply_conditional_affinity(
+    pidfd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    write: &PreparedAffinityWrite,
+    wrote: &mut bool,
+) -> Result<(), i32> {
+    apply_affinity_values(
+        &write.expected,
+        &write.target,
+        wrote,
+        || verify_exact_thread(pidfd, identity, uid, write.thread),
+        || read_affinity(write.thread.pid),
+        |mask| {
+            if libc::syscall(
+                libc::SYS_sched_setaffinity,
+                write.thread.pid,
+                std::mem::size_of::<CpuMask>(),
+                mask.as_ptr(),
+            ) != 0
+            {
+                return Err(errno());
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Compare the full current mask, conditionally set the target, and read it back.
+///
+/// A narrowed subset is restored to `expected` only when the same subset is still present and the
+/// exact lifetimes remain valid. Unexpected values are left untouched. A successful set marks the
+/// result incomplete even when restoration succeeds, because a kernel write occurred (PLL-STATUS-001).
+fn apply_affinity_values(
+    expected: &CpuMask,
+    target: &CpuMask,
+    wrote: &mut bool,
+    mut check: impl FnMut() -> Result<(), i32>,
+    mut read: impl FnMut() -> Result<CpuMask, i32>,
+    mut set: impl FnMut(&CpuMask) -> Result<(), i32>,
+) -> Result<(), i32> {
+    check()?;
+    if read()? != *expected {
+        return Err(libc::EAGAIN);
+    }
+    check()?;
+    if expected == target {
+        return Ok(());
+    }
+    set(target)?;
+    *wrote = true;
+    check()?;
+    let actual = read()?;
+    check()?;
+    if actual != *target {
+        let narrowed = actual.iter().zip(target).all(|(a, t)| a & !t == 0);
+        if narrowed && read()? == actual {
+            check()?;
+            set(expected)?;
+            check()?;
+            let restored = read()?;
+            check()?;
+            if restored != *expected {
+                return Err(libc::EIO);
+            }
+        }
+        return Err(libc::EIO);
+    }
+    Ok(())
+}
+
+/// Validate the pinned leader plus one exact task lifetime and its four UIDs.
+unsafe fn verify_exact_thread(
+    pidfd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    thread: ProcessIdentity,
+) -> Result<(), i32> {
+    verify_leader(pidfd, identity, uid)?;
+    if task_identity(identity.pid, thread.pid, uid)? != thread.start_time_ticks {
+        return Err(libc::ESRCH);
+    }
+    Ok(())
 }
 
 /// Maximum exact journal entries accepted per automatic I/O batch (PLL-STATUS-001).
@@ -238,13 +474,7 @@ unsafe fn apply_conditional_io(
     wrote: &mut bool,
 ) -> Result<(), i32> {
     let tid = write.thread.pid;
-    let check = || {
-        verify_leader(pidfd, identity, uid)?;
-        if task_identity(identity.pid, tid, uid)? != write.thread.start_time_ticks {
-            return Err(libc::ESRCH);
-        }
-        Ok(())
-    };
+    let check = || verify_exact_thread(pidfd, identity, uid, write.thread);
     check()?;
     let packed = |(class, level): (u8, u8)| (i32::from(class) << 13) | i32::from(level);
     let actual = libc::syscall(libc::SYS_ioprio_get, 1, tid);
@@ -676,6 +906,144 @@ unsafe fn errno() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exact readback, expected mismatch and stale lifetime require no thread mutation.
+    #[test]
+    fn conditional_affinity_readback_without_writes() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let pid = std::process::id();
+        let uid = unsafe { libc::getuid() };
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        let leader = ProcessIdentity {
+            pid,
+            start_time_ticks: unsafe { task_identity(pid, pid, uid) }.unwrap(),
+        };
+        let thread = ProcessIdentity {
+            pid: tid,
+            start_time_ticks: unsafe { task_identity(pid, tid, uid) }.unwrap(),
+        };
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(raw >= 0);
+        let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+        let actual = unsafe { read_affinity(tid) }.unwrap();
+        let mut write = PreparedAffinityWrite {
+            thread,
+            expected: actual,
+            target: actual,
+        };
+        let mut wrote = false;
+        unsafe { apply_conditional_affinity(pidfd.as_raw_fd(), leader, uid, &write, &mut wrote) }
+            .unwrap();
+        assert!(!wrote);
+        write.expected[0] ^= 1;
+        assert_eq!(
+            unsafe {
+                apply_conditional_affinity(pidfd.as_raw_fd(), leader, uid, &write, &mut wrote)
+            },
+            Err(libc::EAGAIN)
+        );
+        write.expected = actual;
+        write.thread.start_time_ticks += 1;
+        assert_eq!(
+            unsafe {
+                apply_conditional_affinity(pidfd.as_raw_fd(), leader, uid, &write, &mut wrote)
+            },
+            Err(libc::ESRCH)
+        );
+        assert!(!wrote);
+        assert_eq!(unsafe { read_affinity(tid) }.unwrap(), actual);
+    }
+
+    /// Kernel adapter fixtures cover exact readback, narrowed restoration and external takeover.
+    #[test]
+    fn conditional_affinity_partial_readback() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        let expected = ranges_mask(&[(0, 0)]);
+        let target = ranges_mask(&[(1, 2)]);
+        let narrowed = ranges_mask(&[(1, 1)]);
+        let external = ranges_mask(&[(3, 3)]);
+        for (reads, stale_check, expected_sets, result) in [
+            (vec![expected, target], 0, vec![target], Ok(())),
+            (
+                vec![expected, narrowed, narrowed, expected],
+                0,
+                vec![target, expected],
+                Err(libc::EIO),
+            ),
+            (
+                vec![expected, narrowed, external],
+                0,
+                vec![target],
+                Err(libc::EIO),
+            ),
+            (vec![expected, external], 0, vec![target], Err(libc::EIO)),
+            (vec![expected], 3, vec![target], Err(libc::ESRCH)),
+            (
+                vec![expected, narrowed, narrowed],
+                5,
+                vec![target],
+                Err(libc::ESRCH),
+            ),
+        ] {
+            let reads = RefCell::new(VecDeque::from(reads));
+            let sets = RefCell::new(Vec::new());
+            let checks = Cell::new(0);
+            let mut wrote = false;
+            assert_eq!(
+                apply_affinity_values(
+                    &expected,
+                    &target,
+                    &mut wrote,
+                    || {
+                        checks.set(checks.get() + 1);
+                        if checks.get() == stale_check {
+                            Err(libc::ESRCH)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || Ok(reads.borrow_mut().pop_front().expect("unexpected read")),
+                    |mask| {
+                        sets.borrow_mut().push(*mask);
+                        Ok(())
+                    }
+                ),
+                result
+            );
+            assert!(wrote);
+            assert_eq!(*sets.borrow(), expected_sets);
+            assert!(reads.borrow().is_empty());
+        }
+    }
+
+    /// Inclusive masks span u16 CPUs; overlapping, adjacent, empty and duplicate entries fail.
+    #[test]
+    fn conditional_affinity_validation() {
+        let write = ConditionalAffinityWrite {
+            thread: ProcessIdentity {
+                pid: 42,
+                start_time_ticks: 8,
+            },
+            expected: vec![(0, u16::MAX)],
+            target: vec![(0, 0), (2, u16::MAX)],
+        };
+        validate_conditional_affinity(std::slice::from_ref(&write)).unwrap();
+        assert!(ranges_mask(&write.expected)
+            .iter()
+            .all(|word| *word == libc::c_ulong::MAX));
+        for ranges in [
+            vec![],
+            vec![(2, 1)],
+            vec![(0, 1), (1, 2)],
+            vec![(0, 1), (2, 3)],
+            vec![(3, 4), (0, 1)],
+        ] {
+            assert!(validate_affinity_ranges(&ranges).is_err());
+        }
+        assert!(validate_conditional_affinity(&[write.clone(), write.clone()]).is_err());
+        assert!(validate_conditional_affinity(&vec![write; 65]).is_err());
+    }
 
     /// Conditional comparison preserves a mismatched value and checks exact thread lifetime.
     #[test]

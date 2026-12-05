@@ -10,7 +10,7 @@
 //! ordering, cadence, and one latest complete frame. Client connections read replaceable publications, so
 //! subscriber lifetimes do not control sampling or retain intermediate generations.
 use crate::{
-    automatic_io::AutomaticIo,
+    automatic_policy::{AutomaticPolicy, PolicyPass, ProcessStatePaths},
     process_control::{ProcessAction, ProcessControls},
     scheduler_runtime::{SchedulerController, SchedulerSettings, SchedulerStatus},
     settings::{error, Store},
@@ -102,12 +102,11 @@ fn project_policies(
     samples: Option<&mut [ProcessSample]>,
     policies: &PolicySet,
     allowed: &HashSet<u32>,
-    sessions: &SessionRegistry,
+    games: &HashSet<ProcessIdentity>,
     games_verified: bool,
     controls: &ProcessControls,
 ) {
     let Some(samples) = samples else { return };
-    let games: HashSet<_> = sessions.member_identities().collect();
     for row in samples {
         let uid = row.uids[0];
         if row.is_zombie || uid == 0 || row.uids != [uid; 4] || !allowed.contains(&uid) {
@@ -354,8 +353,7 @@ impl Runtime {
         allowed: &HashSet<u32>,
         scheduler_path: PathBuf,
         enable_scheduler_control: bool,
-        manual_overrides_path: Option<PathBuf>,
-        automatic_io_path: Option<PathBuf>,
+        process_state_paths: Option<ProcessStatePaths>,
     ) -> io::Result<Arc<Self>> {
         let revision = settings.revision;
         let interval = settings.interval;
@@ -372,8 +370,8 @@ impl Runtime {
         let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let mut sessions = SessionRegistry::open(session_path, boot_id.trim().to_owned())?;
         sessions.retain_enrolled(allowed)?;
-        let mut controls = ProcessControls::open(manual_overrides_path, boot_id.trim());
-        let mut automatic_io = AutomaticIo::open(automatic_io_path, boot_id.trim());
+        let (mut controls, mut automatic_policy) =
+            AutomaticPolicy::open(process_state_paths, boot_id.trim());
         let mut scheduler = SchedulerController::new(
             enable_scheduler_control.then(SchedulerHelperBackend::system),
             scheduler_path,
@@ -383,6 +381,7 @@ impl Runtime {
         let mut samples = sampler.sample().ok();
         let mut previous_scan = samples.as_ref().and_then(|_| epoch_micros());
         let games_verified = reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
+        let game_members = sessions.member_identities().collect();
         let owners = process_owners(samples.as_deref());
         if samples.is_some() {
             controls.prune(&owners, &sampler);
@@ -391,7 +390,7 @@ impl Runtime {
             samples.as_deref_mut(),
             &settings.policies,
             allowed,
-            &sessions,
+            &game_members,
             games_verified,
             &controls,
         );
@@ -497,6 +496,7 @@ impl Runtime {
                     previous_scan = samples.as_ref().and_then(|_| epoch_micros());
                     let games_verified =
                         reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
+                    let game_members = sessions.member_identities().collect();
                     let owners = process_owners(samples.as_deref());
                     if samples.is_some() {
                         controls.prune(&owners, &sampler);
@@ -505,14 +505,22 @@ impl Runtime {
                         samples.as_deref_mut(),
                         &settings.policies,
                         &allowed,
-                        &sessions,
+                        &game_members,
                         games_verified,
                         &controls,
                     );
                     let settings_current =
                         worker.inputs.lock().unwrap().settings.revision == settings.revision;
                     if let Some(samples) = samples.as_deref().filter(|_| settings_current) {
-                        automatic_io.reconcile(&sampler, samples, &owners, &allowed, &controls);
+                        automatic_policy.reconcile(PolicyPass {
+                            sampler: &sampler,
+                            samples,
+                            owners: &owners,
+                            allowed: &allowed,
+                            game_members: &game_members,
+                            games_verified,
+                            controls: &controls,
+                        });
                     }
                     // Preserve generation ordering rather than wrap to an identifier clients have seen.
                     let Some(next) = generation.checked_add(1) else {

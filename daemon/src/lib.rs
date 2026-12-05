@@ -11,6 +11,7 @@
 //! to the AMD X3D driver and kernel sysfs. Private state replacement uses same-directory writes;
 //! callers validate payload bounds, and successful replacement syncs file contents and the directory.
 
+pub mod affinity_state;
 mod casefold;
 pub mod cpu_list;
 pub mod hardware;
