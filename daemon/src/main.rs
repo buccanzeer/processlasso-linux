@@ -15,16 +15,16 @@
 //! and snapshots root-managed local enrollment before starting workers.
 mod activation;
 mod launch_placement;
+mod process_control;
 mod runtime;
 mod scheduler_runtime;
 mod settings;
 use launch_placement::LaunchPlacementRequest;
+use process_control::ProcessAction;
 use processlasso_daemon::{
-    cpu_list::parse_cpu_list,
     local_accounts::{enrolled_accounts, ENROLLMENT_GROUP},
     process_sampler::ProcessIdentity,
     process_signal::ProcessSignal,
-    scheduler_helper::{request_process_action, ProcessOperation},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -294,29 +294,6 @@ enum Request {
     },
 }
 
-/// Resolve a manual affinity write against one current sysfs online mask (policy-semantics).
-fn prepare_affinity(cpulist: &str) -> io::Result<Vec<u16>> {
-    let online = fs::read_to_string("/sys/devices/system/cpu/online")?;
-    effective_affinity(cpulist, &online)
-}
-
-/// Return sorted configured-online CPU intersection; malformed or empty targets cannot dispatch.
-fn effective_affinity(cpulist: &str, online: &str) -> io::Result<Vec<u16>> {
-    let mut requested = parse_cpu_list(cpulist)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid CPU list"))?;
-    let online = parse_cpu_list(online)
-        .filter(|cpus| !cpus.is_empty())
-        .ok_or_else(|| io::Error::other("online CPU list unavailable"))?;
-    requested.retain(|cpu| online.binary_search(cpu).is_ok());
-    if requested.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no selected CPUs are online",
-        ));
-    }
-    Ok(requested)
-}
-
 /// Serve bounded version-1 requests for settings, runtime snapshots, games and process actions.
 ///
 /// A successful `register_game` reply returns its session ID and marker token only to that caller.
@@ -422,7 +399,7 @@ fn connection(
                 instance,
                 *pid,
                 *start_time_ticks,
-                Ok(ProcessOperation::Signal(*signal)),
+                ProcessAction::Signal(*signal),
                 "process_signaled",
             )),
             Request::ReniceProcess {
@@ -435,7 +412,7 @@ fn connection(
                 instance,
                 *pid,
                 *start_time_ticks,
-                Ok(ProcessOperation::Nice(*nice)),
+                ProcessAction::Nice(*nice),
                 "process_reniced",
             )),
             Request::SetProcessAffinity {
@@ -448,7 +425,7 @@ fn connection(
                 instance,
                 *pid,
                 *start_time_ticks,
-                prepare_affinity(cpulist).map(ProcessOperation::Affinity),
+                ProcessAction::Affinity(cpulist.clone()),
                 "process_affinity_set",
             )),
             Request::SetProcessIonice {
@@ -462,10 +439,10 @@ fn connection(
                 instance,
                 *pid,
                 *start_time_ticks,
-                Ok(ProcessOperation::Ionice {
+                ProcessAction::IoPriority {
                     class: *class,
                     level: *level,
-                }),
+                },
                 "process_ionice_set",
             )),
             _ => None,
@@ -480,22 +457,15 @@ fn connection(
                     "process_action_unavailable",
                     "process actions require the system helper",
                 )
-            } else if !runtime.authorize_process(instance, identity, peer.uid) {
-                error(
-                    "process_action_denied",
-                    "process selection is stale or is not owned by your account",
-                )
             } else {
-                match operation
-                    .and_then(|operation| request_process_action(peer.uid, identity, operation))
-                {
+                match runtime.process_action(instance, identity, peer.uid, operation) {
                     Ok(()) => {
                         Arc::new(format!("{{\"version\":1,\"type\":\"{reply}\"}}\n").into_bytes())
                     }
                     Err(err) => match err.kind() {
                         io::ErrorKind::PermissionDenied => error(
                             "process_action_denied",
-                            "ownership changed or Linux refused the requested process action",
+                            "process selection is stale, belongs to another account, or was refused by Linux",
                         ),
                         io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
                             error("invalid_process_action", "invalid process action")
@@ -506,7 +476,7 @@ fn connection(
                         ),
                         _ => error(
                             "process_action_unavailable",
-                            "the helper could not confirm the full process action",
+                            "the daemon could not confirm the full process action",
                         ),
                     },
                 }
@@ -647,6 +617,12 @@ fn run(mut options: Options) -> Result<(), String> {
             (PathBuf::from(registry), PathBuf::from(scheduler))
         }
     };
+    let manual_overrides_path = options.systemd_socket.then(|| {
+        options.runtime_state_dir.as_ref().map_or_else(
+            || options.state.with_extension("manual-overrides.json"),
+            |directory| directory.join("manual-overrides.json"),
+        )
+    });
     let store = Store::open(options.state)?;
     let runtime = runtime::Runtime::start(
         runtime::PollingSettings::from_store(&store),
@@ -654,6 +630,7 @@ fn run(mut options: Options) -> Result<(), String> {
         &options.allowed,
         scheduler_path,
         options.enable_scheduler_control,
+        manual_overrides_path,
     )
     .map_err(|e| e.to_string())?;
     let store = Arc::new(Mutex::new(store));
@@ -798,25 +775,5 @@ mod option_tests {
             raw["level"] = value;
             assert!(serde_json::from_value::<Request>(raw).is_err());
         }
-    }
-    /// Manual writes intersect the configured CPU list with the current online mask.
-    #[test]
-    fn manual_affinity_uses_online_intersection() {
-        assert_eq!(
-            effective_affinity("0-5,9", "1-3,8-9\n").unwrap(),
-            vec![1, 2, 3, 9]
-        );
-        assert_eq!(
-            effective_affinity("7", "0-3").unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            effective_affinity("invalid", "0-3").unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            effective_affinity("0", "").unwrap_err().kind(),
-            io::ErrorKind::Other
-        );
     }
 }

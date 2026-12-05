@@ -1,15 +1,20 @@
 //! Provides a read-only Linux `/proc` sampler for PLL-STATUS-001 process snapshots.
 //!
 //! The API returns owned process identities, ownership IDs, command names, CPU percentages, nice
-//! values, and resident memory. Session recovery can read one bounded inherited game marker after
-//! rechecking process identity and ownership; other environment entries stay outside the API data.
+//! values, and resident memory. Targeted thread observations include nice values and optional
+//! affinity and I/O priority, including the default class, after ownership and lifetime checks.
+//! Session recovery can read
+//! one bounded inherited game marker after rechecking process identity and ownership; other
+//! environment entries stay outside the API data.
 //!
 //! # Boundaries
 //!
 //! The sampler reads `/proc` and host accounting units, keeps CPU baselines between calls, and
 //! limits its effects to reads and in-memory state. The daemon controls the sampling cadence.
 
-use crate::{hardware::GpuProcessSample, process_policy::EffectivePolicy};
+use crate::{
+    cpu_list::parse_cpu_ranges, hardware::GpuProcessSample, process_policy::EffectivePolicy,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -57,6 +62,32 @@ pub struct ProcessSample {
     pub gpu_percent: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_memory_used: Option<u64>,
+}
+
+/// One same-owner thread's boot-local identity, nice value, and optional observed controls.
+///
+/// `identity.pid` is the thread ID. Affinity is a sorted, merged list of inclusive CPU ranges;
+/// I/O priority is the Linux class and level, including default class `(0, 0)`. Each optional
+/// field is absent when its value is unavailable or cannot be parsed, independently of the other
+/// control field.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThreadObservation {
+    pub identity: ProcessIdentity,
+    pub nice: i32,
+    pub affinity: Option<Vec<(u16, u16)>>,
+    pub ionice: Option<(u8, u8)>,
+}
+
+/// Targeted observations for one verified process lifetime.
+///
+/// `complete` is true when every task entry was examined and its thread identity and ownership were
+/// validated within the budget. Optional control values may still be absent. Partial results
+/// preserve valid observations, while false completeness leaves unseen or unread threads unresolved
+/// for callers evaluating ownership.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OwnedThreads {
+    pub observations: Vec<ThreadObservation>,
+    pub complete: bool,
 }
 
 struct ProcessBaseline {
@@ -122,6 +153,89 @@ impl LinuxProcessSampler {
     pub fn owned_live_identity(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
         let (stat, uids) = read_process(&self.proc_root.join(pid.to_string()), pid)?;
         (uids == [uid; 4] && !stat.is_zombie).then_some(stat.identity)
+    }
+
+    /// Read targeted control observations for one same-owner leader lifetime (PLL-STATUS-001).
+    ///
+    /// The scan examines at most `budget` task entries, rechecking the leader and each thread's
+    /// lifetime and all four UIDs around reads. Authorization mismatch returns an incomplete empty
+    /// result. Per-entry failures mark the result incomplete while preserving valid observations;
+    /// failure to enumerate the task directory is returned as an I/O error. Missing or malformed
+    /// affinity and I/O-priority values remain independently absent in each observation.
+    pub fn owned_threads(
+        &self,
+        identity: ProcessIdentity,
+        uid: u32,
+        budget: usize,
+    ) -> io::Result<OwnedThreads> {
+        if self.owned_live_identity(identity.pid, uid) != Some(identity) {
+            return Ok(OwnedThreads::default());
+        }
+        let tasks = self.proc_root.join(identity.pid.to_string()).join("task");
+        let mut result = OwnedThreads {
+            observations: Vec::new(),
+            complete: true,
+        };
+        for (index, entry) in fs::read_dir(tasks)?.enumerate() {
+            if index >= budget {
+                result.complete = false;
+                break;
+            }
+            let Ok(entry) = entry else {
+                result.complete = false;
+                continue;
+            };
+            let tid = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| {
+                    (!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
+                        .then(|| name.parse::<u32>().ok())
+                        .flatten()
+                })
+                .filter(|&tid| tid > 0);
+            let observation = tid.and_then(|tid| {
+                if self.owned_live_identity(identity.pid, uid) != Some(identity) {
+                    return None;
+                }
+                let directory = entry.path();
+                let before = parse_stat(&read_proc_file(&directory.join("stat")).ok()?, tid)?;
+                let status = read_proc_file(&directory.join("status")).ok()?;
+                if before.is_zombie || parse_status(&status, tid)? != [uid; 4] {
+                    return None;
+                }
+                let affinity = parse_affinity(&status);
+                // Fixtures never query real host PIDs, even when their numeric IDs coincide.
+                let ionice = (self.proc_root == Path::new("/proc"))
+                    .then(|| thread_ionice(tid))
+                    .flatten();
+                let (after, uids) = read_process(&directory, tid)?;
+                if before.identity != after.identity
+                    || uids != [uid; 4]
+                    || after.is_zombie
+                    || self.owned_live_identity(identity.pid, uid) != Some(identity)
+                {
+                    return None;
+                }
+                Some(ThreadObservation {
+                    identity: after.identity,
+                    nice: after.nice,
+                    affinity,
+                    ionice,
+                })
+            });
+            match observation {
+                Some(observation) => result.observations.push(observation),
+                None => result.complete = false,
+            }
+        }
+        if self.owned_live_identity(identity.pid, uid) != Some(identity) {
+            return Ok(OwnedThreads::default());
+        }
+        result
+            .observations
+            .sort_unstable_by_key(|item| item.identity.pid);
+        Ok(result)
     }
 
     /// Preserve a known lifetime when one scan omitted it and its exit cannot be confirmed.
@@ -331,6 +445,41 @@ fn parse_stat(bytes: &[u8], pid: u32) -> Option<ProcessStat> {
     })
 }
 
+/// Parse a bounded CPU list into sorted merged inclusive ranges (PLL-STATUS-001).
+fn parse_affinity(bytes: &[u8]) -> Option<Vec<(u16, u16)>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut values = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    let value = values.next()?.trim();
+    if values.next().is_some() || value.is_empty() {
+        return None;
+    }
+    parse_cpu_ranges(value)
+}
+
+/// Read one positive TID's raw Linux I/O priority, including the default class.
+fn thread_ionice(tid: u32) -> Option<(u8, u8)> {
+    let tid = i32::try_from(tid).ok().filter(|&tid| tid > 0)?;
+    // IOPRIO_WHO_PROCESS=1 targets precisely this TID and ioprio_get has no write side effects.
+    let value = unsafe { libc::syscall(libc::SYS_ioprio_get, 1i32, tid) };
+    canonical_ionice(value)
+}
+
+/// Decode Linux I/O priority: default and idle require level zero; RT and best-effort allow
+/// levels 0–7 (PLL-STATUS-001).
+fn canonical_ionice(value: libc::c_long) -> Option<(u8, u8)> {
+    if value < 0 {
+        return None;
+    }
+    let class = value >> 13;
+    let level = value & 0x1fff;
+    match (class, level) {
+        (1 | 2, 0..=7) | (0 | 3, 0) => Some((class as u8, level as u8)),
+        _ => None,
+    }
+}
+
 /// Require exactly four Linux status UIDs and a matching process ID before exposing ownership.
 fn parse_status(bytes: &[u8], pid: u32) -> Option<[u32; 4]> {
     let text = std::str::from_utf8(bytes).ok()?;
@@ -364,6 +513,151 @@ mod tests {
     use std::time::Duration;
 
     static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+
+    /// Build one owned leader and its task fixtures with independently configurable UIDs.
+    fn thread_fixture(fixture: &Fixture, tid: u32, uids: [u32; 4]) {
+        fixture.process(tid, u64::from(tid) + 100, 15);
+        let source = fixture.0.join(tid.to_string());
+        let task = fixture.0.join("31/task").join(tid.to_string());
+        fs::create_dir_all(&task).unwrap();
+        fs::copy(source.join("stat"), task.join("stat")).unwrap();
+        fs::write(
+            task.join("status"),
+            format!(
+                "Pid: {tid}\nUid: {} {} {} {}\nCpus_allowed_list: 0-2,3,7-8\n",
+                uids[0], uids[1], uids[2], uids[3]
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Verify bounded owned records and optional controls without issuing fixture host syscalls.
+    #[test]
+    fn owned_threads_require_verified_leader_and_thread_ownership() {
+        let (fixture, sampler) = Fixture::new();
+        fixture.process(31, 131, 15);
+        let identity = ProcessIdentity {
+            pid: 31,
+            start_time_ticks: 131,
+        };
+        assert!(!sampler.owned_threads(identity, 1000, 10).unwrap().complete);
+        fs::write(
+            fixture.0.join("31/status"),
+            "Pid: 31\nUid: 1000 1000 1000 1000\n",
+        )
+        .unwrap();
+        thread_fixture(&fixture, 32, [1000; 4]);
+        let observed = sampler.owned_threads(identity, 1000, 10).unwrap();
+        assert!(observed.complete);
+        assert_eq!(
+            observed.observations,
+            vec![ThreadObservation {
+                identity: ProcessIdentity {
+                    pid: 32,
+                    start_time_ticks: 132
+                },
+                nice: -5,
+                affinity: Some(vec![(0, 3), (7, 8)]),
+                ionice: None,
+            }]
+        );
+        thread_fixture(&fixture, 33, [1000, 1001, 1000, 1000]);
+        let partial = sampler.owned_threads(identity, 1000, 10).unwrap();
+        assert!(!partial.complete);
+        assert_eq!(partial.observations, observed.observations);
+        let reused = ProcessIdentity {
+            start_time_ticks: 130,
+            ..identity
+        };
+        assert_eq!(
+            sampler.owned_threads(reused, 1000, 10).unwrap(),
+            OwnedThreads::default()
+        );
+    }
+
+    /// Budget limits and malformed or dead task records retain ambiguity for the planner.
+    #[test]
+    fn owned_threads_preserve_partial_failures_and_budget() {
+        let (fixture, sampler) = Fixture::new();
+        fixture.process(31, 131, 15);
+        fs::write(
+            fixture.0.join("31/status"),
+            "Pid: 31\nUid: 1000 1000 1000 1000\n",
+        )
+        .unwrap();
+        let identity = ProcessIdentity {
+            pid: 31,
+            start_time_ticks: 131,
+        };
+        thread_fixture(&fixture, 32, [1000; 4]);
+        thread_fixture(&fixture, 33, [1000; 4]);
+        let limited = sampler.owned_threads(identity, 1000, 1).unwrap();
+        assert!(!limited.complete);
+        assert_eq!(limited.observations.len(), 1);
+        let zero = sampler.owned_threads(identity, 1000, 0).unwrap();
+        assert!(!zero.complete);
+        assert!(zero.observations.is_empty());
+        fs::remove_file(fixture.0.join("31/task/33/status")).unwrap();
+        let partial = sampler.owned_threads(identity, 1000, 10).unwrap();
+        assert!(!partial.complete);
+        assert_eq!(partial.observations.len(), 1);
+        let stat = fixture.0.join("31/task/32/stat");
+        let zombie = fs::read_to_string(&stat).unwrap().replace(") S ", ") Z ");
+        fs::write(&stat, zombie).unwrap();
+        let dead = sampler.owned_threads(identity, 1000, 10).unwrap();
+        assert!(!dead.complete);
+        assert!(dead.observations.is_empty());
+    }
+
+    /// Use the live /proc path and real read-only control calls for the current thread.
+    #[test]
+    fn owned_threads_read_current_thread_from_linux() {
+        let sampler = LinuxProcessSampler::system().unwrap();
+        let pid = std::process::id();
+        let uid = unsafe { libc::geteuid() };
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        let identity = sampler.owned_live_identity(pid, uid).unwrap();
+        let observations = sampler.owned_threads(identity, uid, 1024).unwrap();
+        let thread = observations
+            .observations
+            .iter()
+            .find(|thread| thread.identity.pid == tid)
+            .unwrap();
+        assert_eq!(thread.nice, unsafe {
+            libc::getpriority(libc::PRIO_PROCESS, tid)
+        });
+        assert!(thread
+            .affinity
+            .as_ref()
+            .is_some_and(|ranges| !ranges.is_empty()));
+        assert_eq!(thread.ionice, thread_ionice(tid));
+    }
+
+    /// Missing or malformed optional fields defer only their own control values.
+    #[test]
+    fn thread_control_parsers_reject_ambiguous_values() {
+        assert_eq!(
+            parse_affinity(b"Cpus_allowed_list: 4-5,0-2,2-3\n"),
+            Some(vec![(0, 5)])
+        );
+        for invalid in ["", "2-1", "65536", "0,,2", "1-2-3", "+1"] {
+            assert!(parse_affinity(format!("Cpus_allowed_list: {invalid}\n").as_bytes()).is_none());
+        }
+        assert!(parse_affinity(b"Cpus_allowed_list: 0\nCpus_allowed_list: 1\n").is_none());
+        assert_eq!(canonical_ionice((2 << 13) | 7), Some((2, 7)));
+        assert_eq!(canonical_ionice(3 << 13), Some((3, 0)));
+        assert_eq!(canonical_ionice(0), Some((0, 0)));
+        for value in [
+            -1,
+            1,
+            (1 << 13) | 8,
+            (3 << 13) | 1,
+            (4 << 13),
+            (2 << 13) | 0x100,
+        ] {
+            assert!(canonical_ionice(value).is_none());
+        }
+    }
 
     #[test]
     fn game_probe_extracts_only_marker_and_distinguishes_unreadable_proc_record() {

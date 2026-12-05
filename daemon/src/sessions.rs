@@ -10,9 +10,8 @@
 use crate::process_sampler::{ProcessIdentity, ProcessSample};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_SESSIONS: usize = 256;
@@ -379,36 +378,11 @@ fn random_hex() -> io::Result<String> {
 
 /// Replace state through a same-directory exclusive private file and report whether rename occurred.
 fn persist(path: &Path, state: &State) -> Result<(), (io::Error, bool)> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     let bytes = serde_json::to_vec(state).map_err(|err| (invalid(err), false))?;
     if bytes.len() as u64 > MAX_STATE_BYTES {
         return Err((invalid("session state too large"), false));
     }
-    let directory = File::open(parent).map_err(|err| (err, false))?;
-    let nonce = random_hex().map_err(|err| (err, false))?;
-    let temporary = parent.join(format!(".sessions-{nonce}.tmp"));
-    let mut created = false;
-    let mut renamed = false;
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        created = true;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        renamed = true;
-        directory.sync_all()
-    })();
-    if result.is_err() && created && !renamed {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(|err| (err, renamed))
+    crate::private_state::replace(path, &bytes, "sessions")
 }
 
 /// Convert validation and serialization failures to the registry's I/O error contract.
@@ -419,6 +393,7 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// Isolate private registry fixtures without adding external test dependencies.
     fn fixture() -> (PathBuf, SessionRegistry) {

@@ -6,10 +6,11 @@
 //!
 //! # Boundaries
 //!
-//! This module owns sampler, session-registry, and scheduler-controller lifetimes, cadence, bounded game-registration
-//! commands, and one latest complete frame. Client connections read replaceable publications, so
+//! This module owns samplers, game and scheduler controllers, manual process commands and their
+//! ordering, cadence, and one latest complete frame. Client connections read replaceable publications, so
 //! subscriber lifetimes do not control sampling or retain intermediate generations.
 use crate::{
+    process_control::{ProcessAction, ProcessControls},
     scheduler_runtime::{SchedulerController, SchedulerSettings, SchedulerStatus},
     settings::{error, Store},
     MAX_JSON,
@@ -45,6 +46,8 @@ fn epoch_micros() -> Option<u64> {
 
 const MAX_PENDING_REGISTRATIONS: usize = 16;
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PENDING_PROCESS_ACTIONS: usize = 8;
+const PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Latest immutable publication and effective cadence for the single sampler owner.
 pub(crate) struct Runtime {
@@ -100,6 +103,7 @@ fn project_policies(
     allowed: &HashSet<u32>,
     sessions: &SessionRegistry,
     games_verified: bool,
+    controls: &ProcessControls,
 ) {
     let Some(samples) = samples else { return };
     let games: HashSet<_> = sessions.member_identities().collect();
@@ -109,14 +113,45 @@ fn project_policies(
             continue;
         }
         let allow_default = games_verified && !games.contains(&row.identity);
-        row.planned_policy =
-            policies.resolve(row.name.as_deref().unwrap_or(&row.comm), allow_default);
+        row.planned_policy = policies
+            .resolve(row.name.as_deref().unwrap_or(&row.comm), allow_default)
+            .and_then(|policy| controls.planned(uid, row.identity, policy));
     }
 }
 
 struct RuntimeInputs {
     settings: PollingSettings,
     registrations: VecDeque<RegisterGame>,
+    process_actions: VecDeque<PendingProcessAction>,
+}
+
+/// A scoped manual command waiting to be dispatched by the polling owner.
+struct PendingProcessAction {
+    uid: u32,
+    identity: ProcessIdentity,
+    action: ProcessAction,
+    deadline: Instant,
+    reply: mpsc::SyncSender<io::Result<()>>,
+}
+
+impl PendingProcessAction {
+    /// Recheck live ownership after queuing, then give the socket handler one result.
+    fn dispatch(self, sampler: &LinuxProcessSampler, controls: &mut ProcessControls) {
+        let result = if Instant::now() >= self.deadline {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process action expired in queue",
+            ))
+        } else if sampler.owned_live_identity(self.identity.pid, self.uid) != Some(self.identity) {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "process lifetime changed",
+            ))
+        } else {
+            controls.apply(self.uid, self.identity, self.action, self.deadline)
+        };
+        let _ = self.reply.send(result);
+    }
 }
 
 struct RegisterGame {
@@ -318,6 +353,7 @@ impl Runtime {
         allowed: &HashSet<u32>,
         scheduler_path: PathBuf,
         enable_scheduler_control: bool,
+        manual_overrides_path: Option<PathBuf>,
     ) -> io::Result<Arc<Self>> {
         let revision = settings.revision;
         let interval = settings.interval;
@@ -334,6 +370,7 @@ impl Runtime {
         let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let mut sessions = SessionRegistry::open(session_path, boot_id.trim().to_owned())?;
         sessions.retain_enrolled(allowed)?;
+        let mut controls = ProcessControls::open(manual_overrides_path, boot_id.trim());
         let mut scheduler = SchedulerController::new(
             enable_scheduler_control.then(SchedulerHelperBackend::system),
             scheduler_path,
@@ -343,12 +380,17 @@ impl Runtime {
         let mut samples = sampler.sample().ok();
         let mut previous_scan = samples.as_ref().and_then(|_| epoch_micros());
         let games_verified = reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
+        let owners = process_owners(samples.as_deref());
+        if samples.is_some() {
+            controls.prune(&owners, &sampler);
+        }
         project_policies(
             samples.as_deref_mut(),
             &settings.policies,
             allowed,
             &sessions,
             games_verified,
+            &controls,
         );
         let allowed = allowed.clone();
         let runtime = Arc::new(Self {
@@ -375,12 +417,13 @@ impl Runtime {
                     },
                     samples.as_deref_mut(),
                 ),
-                owners: process_owners(samples.as_deref()),
+                owners,
             }),
             published: Condvar::new(),
             inputs: Mutex::new(RuntimeInputs {
                 settings,
                 registrations: VecDeque::new(),
+                process_actions: VecDeque::new(),
             }),
             changed: Condvar::new(),
         });
@@ -393,7 +436,7 @@ impl Runtime {
                 let mut last_scheduler = scheduler_settings;
                 let mut next_poll = Instant::now() + last_interval;
                 loop {
-                    let (settings, pending) = {
+                    let (settings, pending, action) = {
                         let current = worker.inputs.lock().unwrap();
                         let (mut current, _) = worker
                             .changed
@@ -404,12 +447,14 @@ impl Runtime {
                                     current.settings.interval == last_interval
                                         && current.settings.scheduler == last_scheduler
                                         && current.registrations.is_empty()
+                                        && current.process_actions.is_empty()
                                 },
                             )
                             .unwrap();
                         (
                             current.settings.clone(),
                             std::mem::take(&mut current.registrations),
+                            current.process_actions.pop_front(),
                         )
                     };
                     for registration in pending {
@@ -426,7 +471,10 @@ impl Runtime {
                         }
                         let _ = registration.reply.send(result);
                     }
-                    // Registration wakes leave the nominal process scan deadline alone.
+                    if let Some(action) = action {
+                        action.dispatch(&sampler, &mut controls);
+                    }
+                    // Command wakes leave the nominal process scan deadline alone.
                     if settings.interval == last_interval
                         && settings.scheduler == last_scheduler
                         && Instant::now() < next_poll
@@ -446,12 +494,17 @@ impl Runtime {
                     previous_scan = samples.as_ref().and_then(|_| epoch_micros());
                     let games_verified =
                         reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
+                    let owners = process_owners(samples.as_deref());
+                    if samples.is_some() {
+                        controls.prune(&owners, &sampler);
+                    }
                     project_policies(
                         samples.as_deref_mut(),
                         &settings.policies,
                         &allowed,
                         &sessions,
                         games_verified,
+                        &controls,
                     );
                     // Preserve generation ordering rather than wrap to an identifier clients have seen.
                     let Some(next) = generation.checked_add(1) else {
@@ -481,7 +534,7 @@ impl Runtime {
                     let publication = Publication {
                         generation,
                         frame,
-                        owners: process_owners(samples.as_deref()),
+                        owners,
                     };
                     *worker.latest.lock().unwrap() = publication;
                     worker.published.notify_all();
@@ -547,15 +600,49 @@ impl Runtime {
             })
     }
 
-    /// Reject selections from a prior daemon instance or an unverified process lifetime.
-    pub(crate) fn authorize_process(
+    /// Validate a published lifetime and submit one request with a bounded wait.
+    ///
+    /// The worker handles it once. A timed-out caller may have lost the result of an
+    /// in-flight write, so the caller must not replay the request.
+    pub(crate) fn process_action(
         &self,
         instance: &str,
         identity: ProcessIdentity,
         uid: u32,
-    ) -> bool {
-        instance == &*self.instance
-            && self.latest.lock().unwrap().owners.get(&identity) == Some(&uid)
+        action: ProcessAction,
+    ) -> io::Result<()> {
+        if instance != &*self.instance
+            || self.latest.lock().unwrap().owners.get(&identity) != Some(&uid)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid process selection",
+            ));
+        }
+        let deadline = Instant::now() + PROCESS_ACTION_TIMEOUT;
+        let (reply, result) = mpsc::sync_channel(1);
+        {
+            let mut inputs = self.inputs.lock().unwrap();
+            if inputs.process_actions.len() >= MAX_PENDING_PROCESS_ACTIONS {
+                return Err(io::Error::other("process action queue is full"));
+            }
+            inputs.process_actions.push_back(PendingProcessAction {
+                uid,
+                identity,
+                action,
+                deadline,
+                reply,
+            });
+            self.changed.notify_one();
+        }
+        result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "process action result unavailable",
+                ))
+            })
     }
 
     /// Return the current shared frame, waiting up to one second when `after` is still current.
@@ -604,6 +691,73 @@ mod tests {
             store.saved.settings.insert("monitor".into(), monitor);
             assert_eq!(interval(&store), Duration::from_millis(expected));
         }
+    }
+
+    /// Expired work never dispatches, and admission rejects stale and excess requests.
+    #[test]
+    fn manual_queue_bounds_and_expiration() {
+        let path = std::env::temp_dir()
+            .join(format!("pll-runtime-action-{}", std::process::id()))
+            .join("absent.json");
+        let store = Store::open(path).unwrap();
+        let identity = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let pending = |deadline, reply| PendingProcessAction {
+            identity,
+            uid: 1000,
+            action: ProcessAction::Nice(10),
+            deadline,
+            reply,
+        };
+        let runtime = Runtime {
+            instance: "current".into(),
+            latest: Mutex::new(Publication {
+                generation: 1,
+                frame: Arc::new(vec![]),
+                owners: HashMap::from([(identity, 1000)]),
+            }),
+            published: Condvar::new(),
+            inputs: Mutex::new(RuntimeInputs {
+                settings: PollingSettings::from_store(&store),
+                registrations: VecDeque::new(),
+                process_actions: (0..MAX_PENDING_PROCESS_ACTIONS)
+                    .map(|_| pending(Instant::now(), mpsc::sync_channel(1).0))
+                    .collect(),
+            }),
+            changed: Condvar::new(),
+        };
+        for (instance, uid) in [("stale", 1000), ("current", 1001)] {
+            assert_eq!(
+                runtime
+                    .process_action(instance, identity, uid, ProcessAction::Nice(4))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+            );
+        }
+        assert_eq!(
+            runtime
+                .process_action("current", identity, 1000, ProcessAction::Nice(4))
+                .unwrap_err()
+                .to_string(),
+            "process action queue is full",
+        );
+        assert_eq!(
+            runtime.inputs.lock().unwrap().process_actions.len(),
+            MAX_PENDING_PROCESS_ACTIONS
+        );
+
+        let (reply, result) = mpsc::sync_channel(1);
+        pending(Instant::now(), reply).dispatch(
+            &LinuxProcessSampler::system().unwrap(),
+            &mut ProcessControls::open(None, "fixture"),
+        );
+        assert_eq!(
+            result.try_recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 
     /// Check that failed process enumeration becomes null and oversized frames become bounded errors.

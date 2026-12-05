@@ -184,8 +184,8 @@ The daemon requests scheduler writes through the root helper at the fixed
 `/run/processlasso-linux/scheduler.sock` socket. The helper accepts requests only from the configured
 daemon UID, and the daemon authenticates the helper as root. Systemd owns its listening socket.
 
-The daemon's `--runtime-state-dir DIR` option selects boot-local `sessions.json` and
-`scheduler.json` ledgers beneath an existing directory. Without the option, development startup
+The daemon's `--runtime-state-dir DIR` option selects boot-local `sessions.json`,
+`scheduler.json`, and `manual-overrides.json` ledgers beneath an existing directory. Without the option, development startup
 keeps the current sibling-file locations derived from `--state`. The service stores durable settings
 under `/var/lib/processlasso-linux` and boot-local ledgers under `/run/processlasso-linux/state`.
 `RuntimeDirectoryPreserve=yes` retains runtime state across daemon stops and starts in the same boot.
@@ -197,7 +197,8 @@ The shared process table shows the daemon's proposed CPU affinity, niceness, and
 eligible processes. The daemon compiles saved exact-name rules from the committed revision and
 resolves later rule values independently for each field. Default affinity applies as a proposal
 when a process has no explicit affinity rule and the daemon can verify that it is outside a game
-session. This preview leaves process priorities and affinity unchanged.
+session. A manual change suppresses the corresponding planned field for that process lifetime.
+This preview leaves process priorities and affinity unchanged.
 
 Matching uses the Linux task name and, where available, the executable basename for Wine or names
 truncated by Linux. The daemon reads the bounded first argument to derive that basename for a new
@@ -212,6 +213,14 @@ In the shared desktop's Processes tab, right-click a process owned by your accou
 the daemon `instance`, `pid`, and `start_time_ticks` from the selected sample. A `signal_process`
 request accepts `terminate` or `kill` in `signal` and receives `process_signaled` on success. The
 daemon authorizes the request against its current sample and the kernel-authenticated account.
+The polling owner handles manual requests in order and rechecks the selected live process. A
+request that expires while waiting for dispatch cannot write to the process.
+
+Before sending a manual affinity, nice, or I/O priority change to the helper, the daemon saves a
+claim for that field in its private boot-local state. It keeps the claim after success, a partial
+write, or an unconfirmed result. A confirmed rejection before any write clears a newly added claim. The
+claim survives daemon restart and is removed when the owning process lifetime ends. If the daemon
+cannot save a claim, it refuses that change.
 
 For each action, the privileged helper rechecks local enrollment and opens a pidfd before verifying
 the live process lifetime and all four Linux UID fields. A short-lived child drops its groups,

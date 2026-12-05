@@ -75,16 +75,39 @@ pub fn request_process_action(
     identity: ProcessIdentity,
     operation: ProcessOperation,
 ) -> io::Result<()> {
-    let request = encode_process_request(uid, identity, operation)?;
-    if exchange(
-        &mut authenticated_helper().map_err(transport_error)?,
-        &request,
-        PROCESS_MAGIC,
-    )? != 0
-    {
+    let request = encode_process_request(uid, identity, operation).map_err(process_not_applied)?;
+    let mut stream = authenticated_helper()
+        .map_err(transport_error)
+        .map_err(process_not_applied)?;
+    if exchange(&mut stream, &request, PROCESS_MAGIC)? != 0 {
         return Err(invalid("invalid process action reply"));
     }
     Ok(())
+}
+
+/// A failure before sending an action or a verified helper refusal with no successful writes.
+#[derive(Debug)]
+struct ProcessNotApplied(io::Error);
+
+impl std::fmt::Display for ProcessNotApplied {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ProcessNotApplied {}
+
+fn process_not_applied(err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), ProcessNotApplied(err))
+}
+
+/// Return true only when dispatch did not occur or the helper verified a no-write refusal.
+///
+/// Malformed replies, partial application, and transport errors after dispatch return false because
+/// a process write may have occurred.
+pub fn process_action_was_rejected(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|source| source.is::<ProcessNotApplied>())
 }
 
 /// Encode PLL-STATUS-001 actions; affinity alone appends a bounded count and sorted CPU IDs.
@@ -353,27 +376,38 @@ fn exchange(stream: &mut UnixStream, request: &[u8], magic: [u8; 4]) -> io::Resu
     let mut reply = [0; 8];
     stream.read_exact(&mut reply).map_err(transport_error)?;
     let mut extra = [0];
-    if stream.read(&mut extra).map_err(transport_error)? != 0
-        || reply[..4] != magic
-        || reply[6..] != [0, 0]
-    {
+    if stream.read(&mut extra).map_err(transport_error)? != 0 {
         return Err(invalid("invalid privileged helper reply"));
     }
-    match reply[4] {
-        0 => Ok(reply[5]),
-        1 if reply[5] == 0 => Err(io::Error::new(
+    decode_reply(reply, magic)
+}
+
+/// Confirm the reply shape before distinguishing refusal from an uncertain write.
+fn decode_reply(reply: [u8; 8], magic: [u8; 4]) -> io::Result<u8> {
+    if reply[..4] != magic || reply[6..] != [0, 0] {
+        return Err(invalid("invalid privileged helper reply"));
+    }
+    let refusal = match reply[4] {
+        0 => return Ok(reply[5]),
+        1 if reply[5] == 0 => io::Error::new(
             io::ErrorKind::PermissionDenied,
             "privileged operation denied",
-        )),
-        2 if reply[5] == 0 => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "privileged operation unavailable",
-        )),
-        3 if reply[5] == 0 => Err(invalid("privileged operation invalid")),
-        4 if reply[5] == 0 => Err(io::Error::other("privileged operation failed")),
-        5 if magic == PROCESS_MAGIC && reply[5] == 0 => Err(io::ErrorKind::WouldBlock.into()),
-        _ => Err(invalid("invalid privileged helper status")),
-    }
+        ),
+        2 if reply[5] == 0 => {
+            io::Error::new(io::ErrorKind::NotFound, "privileged operation unavailable")
+        }
+        3 if reply[5] == 0 => invalid("privileged operation invalid"),
+        4 if reply[5] == 0 => return Err(io::Error::other("privileged operation failed")),
+        5 if magic == PROCESS_MAGIC && reply[5] == 0 => {
+            return Err(io::ErrorKind::WouldBlock.into())
+        }
+        _ => return Err(invalid("invalid privileged helper status")),
+    };
+    Err(if magic == PROCESS_MAGIC {
+        process_not_applied(refusal)
+    } else {
+        refusal
+    })
 }
 
 /// Serve one authenticated request against the exclusively owned typed backend.
@@ -833,6 +867,22 @@ mod tests {
                 panic!("invalid control dispatched")
             });
             assert_eq!(backend.writes, 0);
+        }
+    }
+
+    #[test]
+    fn verified_helper_refusal_is_distinct_from_ambiguous_failure() {
+        for code in 1..=3 {
+            let reply = [b'P', b'L', b'P', b'1', code, 0, 0, 0];
+            assert!(process_action_was_rejected(
+                &decode_reply(reply, PROCESS_MAGIC).unwrap_err()
+            ));
+        }
+        for (code, reserved) in [(1, 1), (3, 1), (4, 0), (5, 0), (9, 0)] {
+            let reply = [b'P', b'L', b'P', b'1', code, 0, 0, reserved];
+            assert!(!process_action_was_rejected(
+                &decode_reply(reply, PROCESS_MAGIC).unwrap_err()
+            ));
         }
     }
 
