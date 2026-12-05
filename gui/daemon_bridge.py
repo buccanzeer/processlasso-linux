@@ -21,7 +21,7 @@ class DaemonBridge(QObject):
     """Own two interruptible subscriptions and one request slot for a GUI client.
 
     Public methods run on the QObject's thread. Signals carry daemon snapshots
-    unchanged. Each request type emits its own result signal with the value or exception.
+    unchanged. Request results are emitted with the value or exception.
     PLL-STATUS-001 keeps network work off Qt and coalesces unread stream samples.
     """
 
@@ -31,6 +31,7 @@ class DaemonBridge(QObject):
     settings_result = pyqtSignal(object)
     process_signal_result = pyqtSignal(object)
     process_nice_result = pyqtSignal(object)
+    process_control_result = pyqtSignal(object)
 
     def __init__(self, client=None, parent=None):
         """Accept an injectable DaemonClient and optional Qt parent."""
@@ -102,6 +103,14 @@ class DaemonBridge(QObject):
         """Queue a nice change for an immutable daemon process selection."""
         return self._submit("nice", instance, process, nice)
 
+    def submit_process_affinity(self, instance, process, cpulist):
+        """Queue an affinity change for an immutable daemon process selection."""
+        return self._submit("affinity", instance, process, cpulist)
+
+    def submit_process_ionice(self, instance, process, io_class, level):
+        """Queue an I/O priority change for an immutable daemon process selection."""
+        return self._submit("ionice", instance, process, io_class, level)
+
     def _submit(self, kind, *arguments):
         """Accept one request only while both streams are connected."""
         with self._condition:
@@ -164,12 +173,14 @@ class DaemonBridge(QObject):
                     return
                 (kind, arguments), self._request = self._request, None
             try:
-                if kind == "settings":
-                    result = self._client.patch_settings(*arguments)
-                elif kind == "process":
-                    result = self._client.signal_process(*arguments)
-                else:
-                    result = self._client.renice_process(*arguments)
+                method = {
+                    "settings": "patch_settings",
+                    "process": "signal_process",
+                    "nice": "renice_process",
+                    "affinity": "set_process_affinity",
+                    "ionice": "set_process_ionice",
+                }[kind]
+                result = getattr(self._client, method)(*arguments)
             except Exception as exc:
                 result = exc
             with self._condition:
@@ -203,5 +214,7 @@ class DaemonBridge(QObject):
                 "settings": self.settings_result,
                 "process": self.process_signal_result,
                 "nice": self.process_nice_result,
+                "affinity": self.process_control_result,
+                "ionice": self.process_control_result,
             }[kind]
             output.emit(value)

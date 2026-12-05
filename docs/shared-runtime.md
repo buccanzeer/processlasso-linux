@@ -9,7 +9,8 @@ and legacy cutover are pending. Sampling continues while all clients are disconn
 The daemon accepts newline-delimited JSON version 1 on a local Unix socket. Each request is one
 JSON object followed by `\n`, with `version: 1` and a `type` selecting the request. Settings use
 `get`, `subscribe`, and `patch`. The runtime also accepts `get_runtime`, `subscribe_runtime`,
-`register_game`, `signal_process`, and `renice_process`.
+`register_game`, `signal_process`, `renice_process`, `set_process_affinity`, and
+`set_process_ionice`.
 Requests are limited to 1 MiB excluding the newline. Responses are newline-delimited JSON and
 include a version and response type. Unsupported versions, malformed requests, oversized input,
 and unauthorized peers receive protocol errors.
@@ -230,10 +231,27 @@ priority limit does not permit them. A reported partial change means some thread
 An unconfirmed result can also leave some threads changed. The desktop never automatically retries
 either result. [Linux setpriority](https://man7.org/linux/man-pages/man2/setpriority.2.html)
 
-Linux's nice syscall uses numeric thread IDs. The helper checks the sampled lifetime and reads
-live identity and ownership before a write. A narrow race remains if a thread exits or changes
-credentials between those checks and the syscall. The kernel checks permission under the requesting
-account's dropped credentials. [Linux per-thread scheduling](https://man7.org/linux/man-pages/man7/sched.7.html)
+Select **Change current affinity** and enter a CPU list such as `0-3,8`. The daemon filters the
+requested CPUs against the online CPU list and rejects a request with no online CPUs. The helper
+verifies the resulting mask for each eligible thread. A target's cpuset can constrain the mask
+further. The protocol accepts `cpulist` in `set_process_affinity` and returns
+`process_affinity_set` after verification. A partial result means some threads changed before an
+error; an unconfirmed result can also leave threads changed. The desktop does not automatically
+retry either result. [Linux CPU affinity](https://man7.org/linux/man-pages/man2/sched_setaffinity.2.html)
+
+Select **Change current I/O priority** to choose a Linux I/O class and level. Realtime and
+best-effort take levels 0 through 7. The default and idle classes use level 0. The kernel can
+deny a class change under ordinary account permissions. The protocol accepts integer `class`
+and `level` in `set_process_ionice` and returns `process_ionice_set` after verification. A partial
+result means some threads changed before an error; an unconfirmed result can also leave threads
+changed. The desktop does not automatically retry either result.
+[Linux I/O priority](https://man7.org/linux/man-pages/man2/ioprio_set.2.html)
+
+The nice, affinity, and I/O priority syscalls use numeric thread IDs. The helper checks the sampled
+lifetime and reads live identity and ownership before a write. A narrow race remains if a thread
+exits or changes credentials between those checks and the syscall. The kernel checks permission
+under the requesting account's dropped credentials.
+[Linux per-thread scheduling](https://man7.org/linux/man-pages/man7/sched.7.html)
 
 Standalone development mode can display samples and edit settings. Process actions require the
 system service and helper. The desktop never automatically retries a signal when its result is

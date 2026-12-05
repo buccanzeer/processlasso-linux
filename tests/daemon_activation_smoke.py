@@ -19,6 +19,8 @@ import sys
 import tempfile
 import time
 
+import psutil
+
 from daemon_client import DaemonClient, SettingsRejected
 
 
@@ -175,8 +177,8 @@ def signal_checks(alice, bob, service_gid, users_gid, directory):
         assert foreign.wait(timeout=3) == -signal.SIGKILL
 
 
-def renice_checks(alice, bob, service_gid, users_gid):
-    """Check verified multicore writes, kernel denial, and a real partial result."""
+def thread_control_checks(alice, bob, service_gid, users_gid):
+    """Check per-thread controls, owner denial, and a real partial nice result."""
     program = """
 import os, resource, threading, time
 os.setpriority(os.PRIO_PROCESS, 0, 0)
@@ -223,6 +225,37 @@ time.sleep(20)
             result = perform_as(alice, service_gid, change_to(10))
             assert result == {"rejected": "process_action_denied"}, result
             assert all(os.getpriority(os.PRIO_PROCESS, tid) == 18 for tid in tids)
+
+            original_masks = [os.sched_getaffinity(tid) for tid in tids]
+            cpu = min(set.intersection(*original_masks))
+
+            def set_affinity(client):
+                instance, process = select_process(client, target.pid)
+                client.set_process_affinity(instance, process, str(cpu))
+                return True
+
+            result = perform_as(bob, users_gid, set_affinity)
+            assert result == {"rejected": "process_action_denied"}, result
+            assert [os.sched_getaffinity(tid) for tid in tids] == original_masks
+            result = perform_as(alice, service_gid, set_affinity)
+            assert result is True, result
+            assert all(os.sched_getaffinity(tid) == {cpu} for tid in tids)
+
+            def set_ionice(io_class, level):
+                def issue(client):
+                    instance, process = select_process(client, target.pid)
+                    client.set_process_ionice(instance, process, io_class, level)
+                    return True
+                return issue
+
+            original_io = [psutil.Process(tid).ionice() for tid in tids]
+            result = perform_as(bob, users_gid, set_ionice(2, 3))
+            assert result == {"rejected": "process_action_denied"}, result
+            assert [psutil.Process(tid).ionice() for tid in tids] == original_io
+            for io_class, level in ((2, 3), (3, 0), (0, 0)):
+                result = perform_as(alice, service_gid, set_ionice(io_class, level))
+                assert result is True, result
+                assert all(psutil.Process(tid).ionice() == (io_class, level) for tid in tids)
         finally:
             target.terminate()
             target.wait(timeout=4)
@@ -257,6 +290,16 @@ def perform_as(uid, gid, operation):
     if isinstance(result, dict) and "error" in result:
         raise AssertionError(result["error"])
     return result
+
+
+def daemon_enrollment_rejection(_client):
+    # Enrollment is checked at accept time, before the peer sends a request.
+    # Read first to avoid racing the daemon's close with sendall.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(4)
+        connection.connect(str(SOCKET))
+        with connection.makefile("rb") as reader:
+            return json.loads(reader.readline())
 
 
 def run(binary, helper=None):
@@ -301,9 +344,8 @@ def run(binary, helper=None):
                     ).revision)
                     assert revision == 1
                     assert perform_as(bob, users_gid, lambda client: client.get_settings().revision) == 1
-                    assert perform_as(outsider, service_gid, lambda client: client.get_settings().revision) == {
-                        "rejected": "unauthorized",
-                    }
+                    rejection = perform_as(outsider, service_gid, daemon_enrollment_rejection)
+                    assert rejection["type"] == "error" and rejection["code"] == "unauthorized", rejection
                     SOCKET.chmod(0o660)
                     assert perform_as(bob, users_gid, lambda client: client.get_settings().revision) == 1
                     assert perform_as(outsider, service_gid, lambda client: client.get_settings().revision) == {
@@ -312,7 +354,7 @@ def run(binary, helper=None):
                     SOCKET.chmod(0o666)
                     if helper:
                         signal_checks(alice, bob, service_gid, users_gid, directory)
-                        renice_checks(alice, bob, service_gid, users_gid)
+                        thread_control_checks(alice, bob, service_gid, users_gid)
                         status = Path(f"/proc/{helper_pid}/status").read_text()
                         capability_line = next(line for line in status.splitlines() if line.startswith("CapEff:"))
                         assert int(capability_line.split()[1], 16) == (1 << 6) | (1 << 7)
@@ -324,6 +366,7 @@ def run(binary, helper=None):
                     assert SOCKET.stat().st_ino == inode and SOCKET.stat().st_mode & 0o777 == 0o666
     if helper:
         print("Helper signaled owned processes and rejected stale, foreign, and unenrolled requests.")
+        print("Affinity and I/O priority changed on both same-UID threads and were denied across UIDs.")
         print("Nice changes covered two live threads, a partial application, and Linux priority-limit denial.")
     print("Root-owned listener survived daemon restart. Non-root runtime preserved settings and enforced local enrollment.")
 

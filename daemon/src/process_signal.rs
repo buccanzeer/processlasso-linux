@@ -1,13 +1,14 @@
 //! Runs process controls with a pinned lifetime and dropped credentials (PLL-STATUS-001).
 //!
 //! The root helper opens a pidfd, checks the requested PID, owner, and boot-local start time,
-//! then forks a child to perform a signal or per-thread nice update. The child permanently adopts
-//! the target account's user and group IDs, clears supplementary groups and capabilities, and
-//! verifies those credentials before acting. Signals use the pidfd; nice updates use two bounded
-//! task-directory passes with per-thread validation and readback. Nice failures after successful
-//! writes report an incomplete result through a dedicated status stage, while child timeout or
-//! another failure can leave the final state unconfirmed. The parent receives a fixed-size stage
-//! and errno record and does not retry an action with root credentials.
+//! then forks a child to perform a signal or per-thread nice, affinity, or I/O priority update.
+//! The child permanently adopts the target account's user and group IDs, clears supplementary
+//! groups and capabilities, and verifies those credentials before acting. Signals use the pidfd;
+//! scheduling controls use two bounded task-directory passes with per-thread validation and
+//! readback. A control failure after
+//! successful writes reports an incomplete result through a dedicated status stage, while child
+//! timeout or another failure can leave the final state unconfirmed. The parent receives a
+//! fixed-size stage and errno record and does not retry an action with root credentials.
 //!
 //! # Boundaries
 //!
@@ -48,9 +49,9 @@ pub fn signal_owned_process(
 
 /// One credential-dropped action, carrying only copied inputs (PLL-STATUS-001).
 #[derive(Clone, Copy)]
-pub(crate) enum ChildOperation {
+pub(crate) enum ChildOperation<'a> {
     Signal(i32),
-    Nice(ProcessIdentity, i32),
+    Threads(ProcessIdentity, crate::process_nice::ThreadControl<'a>),
 }
 
 /// Validate a lifetime and run one action under permanent account credentials.
@@ -61,7 +62,7 @@ pub(crate) fn run_owned_process(
     identity: ProcessIdentity,
     uid: u32,
     gid: u32,
-    operation: ChildOperation,
+    operation: ChildOperation<'_>,
 ) -> io::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(io::Error::new(
@@ -148,6 +149,12 @@ pub(crate) fn run_owned_process(
     if stage == PARTIAL_NICE_STAGE {
         return Err(io::Error::new(io::ErrorKind::WouldBlock, PartialNice));
     }
+    if stage == PARTIAL_AFFINITY_STAGE {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, PartialAffinity));
+    }
+    if stage == PARTIAL_IONICE_STAGE {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, PartialIoNice));
+    }
     let operation = match stage {
         1 => "clear supplementary groups",
         2 => "set permanent group IDs",
@@ -167,6 +174,8 @@ pub(crate) fn run_owned_process(
         16 => "enumerate process threads",
         17 => "set thread nice (partial application possible)",
         18 => "read back thread nice (partial application possible)",
+        20 => "set/read back thread affinity (partial application possible)",
+        21 => "set/read back thread I/O priority (partial application possible)",
         _ => "invalid child status",
     };
     let error = io::Error::from_raw_os_error(if errno > 0 { errno } else { libc::EIO });
@@ -178,6 +187,32 @@ pub(crate) fn run_owned_process(
 
 /// Child report code reserved for an incomplete change after successful writes.
 pub(crate) const PARTIAL_NICE_STAGE: i32 = 19;
+/// Incomplete affinity after a successful numeric TID write.
+pub(crate) const PARTIAL_AFFINITY_STAGE: i32 = 22;
+/// Incomplete I/O priority after a successful numeric TID write.
+pub(crate) const PARTIAL_IONICE_STAGE: i32 = 23;
+
+/// Typed incomplete affinity result for helper response classification.
+#[derive(Debug)]
+pub(crate) struct PartialAffinity;
+impl std::fmt::Display for PartialAffinity {
+    /// Describe the incomplete affinity application.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("partial affinity application")
+    }
+}
+impl std::error::Error for PartialAffinity {}
+
+/// Typed incomplete I/O priority result for helper response classification.
+#[derive(Debug)]
+pub(crate) struct PartialIoNice;
+impl std::fmt::Display for PartialIoNice {
+    /// Describe the incomplete I/O priority application.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("partial I/O priority application")
+    }
+}
+impl std::error::Error for PartialIoNice {}
 
 #[derive(Debug)]
 pub(crate) struct PartialNice;
@@ -240,7 +275,7 @@ unsafe fn control_child(
     report_fd: i32,
     uid: u32,
     gid: u32,
-    operation: ChildOperation,
+    operation: ChildOperation<'_>,
 ) -> ! {
     arm_child_deadline(report_fd, 250_000_000);
     restrict_child_fds(pidfd, report_fd);
@@ -318,8 +353,8 @@ unsafe fn control_child(
     }
     let signal = match operation {
         ChildOperation::Signal(signal) => signal,
-        ChildOperation::Nice(identity, nice) => {
-            crate::process_nice::nice_child(pidfd, report_fd, identity, uid, nice);
+        ChildOperation::Threads(identity, control) => {
+            crate::process_nice::threads_child(pidfd, report_fd, identity, uid, &control);
         }
     };
     if libc::syscall(

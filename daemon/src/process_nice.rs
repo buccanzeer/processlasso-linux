@@ -1,17 +1,23 @@
-//! Per-thread nice control after permanently dropping to caller credentials (PLL-STATUS-001).
+//! Per-thread nice, affinity, and I/O priority controls under caller credentials (PLL-STATUS-001).
 //!
-//! The child validates task ownership and start times before numeric `setpriority` calls, then
-//! reads back each observed value. Because `setpriority` accepts numeric TIDs rather than pidfds,
-//! same-account PID/TID reuse between validation and a syscall remains possible. The child makes
-//! two task-directory passes, continuing after per-thread errors in the first pass so the second
-//! pass can catch threads created during it. Threads created later are outside this bounded scan.
-//! Kernel permissions and `RLIMIT_NICE` can refuse priority changes, including restoration after
-//! a raise. An incomplete result can follow successful writes, and a child deadline or other
-//! failure can leave the final state unconfirmed.
+//! Each operation checks task ownership and start times before numeric TID syscalls and reads
+//! back resulting values. Numeric TIDs leave a same-account reuse race between validation and syscall.
+//! The child makes two task-directory passes, continuing after per-thread errors in the first pass
+//! so the second can catch threads created during it; threads created later are outside this scan.
+//! Kernel permissions can refuse nice, affinity, or I/O priority changes and restoration. An
+//! incomplete result can follow successful writes, and a child deadline or other failure can leave
+//! the final state unconfirmed.
 
 use crate::process_sampler::ProcessIdentity;
-use crate::process_signal::{child_report, run_owned_process, ChildOperation, PARTIAL_NICE_STAGE};
+use crate::process_signal::{
+    child_report, run_owned_process, ChildOperation, PARTIAL_AFFINITY_STAGE, PARTIAL_IONICE_STAGE,
+    PARTIAL_NICE_STAGE,
+};
 use std::io;
+
+/// Size the syscall mask for every representable CPU ID in native kernel words.
+const CPU_MASK_WORDS: usize = (u16::MAX as usize + 1) / libc::c_ulong::BITS as usize;
+type CpuMask = [libc::c_ulong; CPU_MASK_WORDS];
 
 /// Set observed eligible threads to `nice` in -20..=19 (PLL-STATUS-001).
 ///
@@ -33,27 +39,127 @@ pub fn set_owned_process_nice(
             "nice must be in -20..=19",
         ));
     }
-    run_owned_process(identity, uid, gid, ChildOperation::Nice(identity, nice))
+    run_owned_process(
+        identity,
+        uid,
+        gid,
+        ChildOperation::Threads(identity, ThreadControl::Nice(nice)),
+    )
 }
 
-/// Enumerate two bounded task-directory passes with stack buffers after credential drop.
+/// Set every observed thread to the exact supplied online CPU set (PLL-STATUS-001).
 ///
-/// The pinned leader, authenticated UID, and validated nice value are copied inputs. The first
-/// pass continues after individual thread failures; the second pass checks threads created during
-/// the first. A later pass error or final leader validation failure reports the distinct partial
-/// stage if any write succeeded, indicating incomplete application. Without a successful write,
-/// the operation's errno stage is reported. The parent may still receive an unconfirmed outcome if
-/// the child deadline expires before its status record is read (PLL-STATUS-001).
-pub(crate) unsafe fn nice_child(
+/// The caller filters configured CPUs against the current online set. An empty set or duplicate
+/// CPU is invalid. Kernel cpuset restrictions or concurrent CPU changes that trim the mask produce
+/// a partial result after a successful write; the worker never silently accepts a reduced mask.
+pub fn set_owned_process_affinity(
+    identity: ProcessIdentity,
+    uid: u32,
+    gid: u32,
+    cpus: Vec<u16>,
+) -> io::Result<()> {
+    let mask = affinity_mask(&cpus)?;
+    run_owned_process(
+        identity,
+        uid,
+        gid,
+        ChildOperation::Threads(identity, ThreadControl::Affinity(&mask)),
+    )
+}
+
+/// Pack a nonempty unique u16 CPU set into the fixed Linux syscall mask before forking.
+fn affinity_mask(cpus: &[u16]) -> io::Result<CpuMask> {
+    if cpus.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CPU set must not be empty",
+        ));
+    }
+    let mut mask: CpuMask = [0; CPU_MASK_WORDS];
+    for &cpu in cpus {
+        let bits = libc::c_ulong::BITS as usize;
+        let word = &mut mask[usize::from(cpu) / bits];
+        let bit = 1 << (usize::from(cpu) % bits);
+        if *word & bit != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CPU set contains duplicates",
+            ));
+        }
+        *word |= bit;
+    }
+    Ok(mask)
+}
+
+/// Set each observed thread's Linux I/O class and level under account credentials.
+///
+/// Classes 0..=3 and levels 0..=7 are accepted; classes none (0) and idle (3) require
+/// canonical level zero. Kernel permissions may reject real-time or priority restoration.
+pub fn set_owned_process_ionice(
+    identity: ProcessIdentity,
+    uid: u32,
+    gid: u32,
+    class: u8,
+    level: u8,
+) -> io::Result<()> {
+    if class > 3 || level > 7 || ((class == 0 || class == 3) && level != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid I/O class or level",
+        ));
+    }
+    let value = (i32::from(class) << 13) | i32::from(level);
+    run_owned_process(
+        identity,
+        uid,
+        gid,
+        ChildOperation::Threads(identity, ThreadControl::IoNice(value)),
+    )
+}
+
+/// Validated syscall input; the borrowed fixed CPU mask survives in the fork snapshot.
+#[derive(Clone, Copy)]
+pub(crate) enum ThreadControl<'a> {
+    Nice(i32),
+    Affinity(&'a CpuMask),
+    IoNice(i32),
+}
+
+impl ThreadControl<'_> {
+    /// Return the incomplete-write report code for this control (PLL-STATUS-001).
+    fn partial_stage(&self) -> i32 {
+        match self {
+            Self::Nice(_) => PARTIAL_NICE_STAGE,
+            Self::Affinity(_) => PARTIAL_AFFINITY_STAGE,
+            Self::IoNice(_) => PARTIAL_IONICE_STAGE,
+        }
+    }
+
+    /// Return the syscall failure stage when no write succeeded.
+    fn failure_stage(&self) -> i32 {
+        match self {
+            Self::Nice(_) => 17,
+            Self::Affinity(_) => 20,
+            Self::IoNice(_) => 21,
+        }
+    }
+}
+
+/// Enumerate two bounded task-directory passes using only inherited inputs and stack buffers.
+///
+/// The first pass continues after per-thread failures. The second pass covers new threads
+/// and retries remaining failures. Failed verification after a successful write has a distinct
+/// partial result; a child deadline can leave the outcome unconfirmed.
+pub(crate) unsafe fn threads_child(
     pidfd: i32,
     report_fd: i32,
     identity: ProcessIdentity,
     uid: u32,
-    nice: i32,
+    control: &ThreadControl<'_>,
 ) -> ! {
     let mut wrote = false;
     for pass in 0..2 {
-        let error = match apply_pass(pidfd, identity, uid, nice, &mut wrote) {
+        let error = match apply_pass(pidfd, identity, uid, control, &mut wrote) {
             Ok(error) => {
                 if pass == 1 {
                     error
@@ -66,7 +172,11 @@ pub(crate) unsafe fn nice_child(
         if let Some(error) = error {
             child_report(
                 report_fd,
-                if wrote { PARTIAL_NICE_STAGE } else { 17 },
+                if wrote {
+                    control.partial_stage()
+                } else {
+                    control.failure_stage()
+                },
                 error,
             );
         }
@@ -74,7 +184,7 @@ pub(crate) unsafe fn nice_child(
     if let Err(error) = verify_leader(pidfd, identity, uid) {
         child_report(
             report_fd,
-            if wrote { PARTIAL_NICE_STAGE } else { 15 },
+            if wrote { control.partial_stage() } else { 15 },
             error,
         );
     }
@@ -86,7 +196,7 @@ unsafe fn apply_pass(
     pidfd: i32,
     identity: ProcessIdentity,
     uid: u32,
-    nice: i32,
+    control: &ThreadControl<'_>,
     wrote: &mut bool,
 ) -> Result<Option<i32>, i32> {
     verify_leader(pidfd, identity, uid)?;
@@ -98,7 +208,7 @@ unsafe fn apply_pass(
     if directory < 0 {
         return Err(errno());
     }
-    let result = walk_tasks(directory, pidfd, identity, uid, nice, wrote);
+    let result = walk_tasks(directory, pidfd, identity, uid, control, wrote);
     libc::close(directory);
     result
 }
@@ -109,7 +219,7 @@ unsafe fn walk_tasks(
     pidfd: i32,
     identity: ProcessIdentity,
     uid: u32,
-    nice: i32,
+    control: &ThreadControl<'_>,
     wrote: &mut bool,
 ) -> Result<Option<i32>, i32> {
     let mut entries = [0u8; 8192];
@@ -143,7 +253,7 @@ unsafe fn walk_tasks(
             let end = name.iter().position(|byte| *byte == 0).ok_or(libc::EIO)?;
             if let Some(tid) = decimal(&name[..end]).and_then(|value| u32::try_from(value).ok()) {
                 if tid > 0 && tid <= i32::MAX as u32 {
-                    match apply_thread(pidfd, identity, tid, uid, nice, wrote) {
+                    match apply_thread(pidfd, identity, tid, uid, control, wrote) {
                         Err(libc::ENOENT | libc::ESRCH) => {}
                         Err(error) => {
                             if first_error.is_none() {
@@ -165,7 +275,7 @@ unsafe fn apply_thread(
     identity: ProcessIdentity,
     tid: u32,
     uid: u32,
-    nice: i32,
+    control: &ThreadControl<'_>,
     wrote: &mut bool,
 ) -> Result<(), i32> {
     let start = task_identity(identity.pid, tid, uid)?;
@@ -173,24 +283,69 @@ unsafe fn apply_thread(
     if task_identity(identity.pid, tid, uid)? != start {
         return Err(libc::ESRCH);
     }
-    // This is the final proc check before the numeric syscall; a same-account reuse race remains.
-    if libc::setpriority(libc::PRIO_PROCESS, tid, nice) != 0 {
-        return Err(errno());
+    // Numeric TID syscalls retain the documented same-account reuse window.
+    match control {
+        ThreadControl::Nice(nice) => {
+            if libc::setpriority(libc::PRIO_PROCESS, tid, *nice) != 0 {
+                return Err(errno());
+            }
+        }
+        ThreadControl::Affinity(mask) => {
+            if libc::syscall(
+                libc::SYS_sched_setaffinity,
+                tid,
+                std::mem::size_of::<CpuMask>(),
+                mask.as_ptr(),
+            ) != 0
+            {
+                return Err(errno());
+            }
+        }
+        ThreadControl::IoNice(value) => {
+            if libc::syscall(libc::SYS_ioprio_set, 1, tid, *value) != 0 {
+                return Err(errno());
+            }
+        }
     }
     *wrote = true;
     if task_identity(identity.pid, tid, uid)? != start {
         return Err(libc::ESRCH);
     }
-    *libc::__errno_location() = 0;
-    let actual = libc::getpriority(libc::PRIO_PROCESS, tid);
-    let error = errno();
-    if error != 0 {
-        return Err(error);
-    }
+    let matches = match control {
+        ThreadControl::Nice(nice) => {
+            *libc::__errno_location() = 0;
+            let actual = libc::getpriority(libc::PRIO_PROCESS, tid);
+            let error = errno();
+            if error != 0 {
+                return Err(error);
+            }
+            actual == *nice
+        }
+        ThreadControl::Affinity(mask) => {
+            let mut actual: CpuMask = [0; CPU_MASK_WORDS];
+            if libc::syscall(
+                libc::SYS_sched_getaffinity,
+                tid,
+                std::mem::size_of::<CpuMask>(),
+                actual.as_mut_ptr(),
+            ) < 0
+            {
+                return Err(errno());
+            }
+            actual == **mask
+        }
+        ThreadControl::IoNice(value) => {
+            let actual = libc::syscall(libc::SYS_ioprio_get, 1, tid);
+            if actual < 0 {
+                return Err(errno());
+            }
+            actual == libc::c_long::from(*value)
+        }
+    };
     if task_identity(identity.pid, tid, uid)? != start {
         return Err(libc::ESRCH);
     }
-    if actual != nice {
+    if !matches {
         return Err(libc::EIO);
     }
     Ok(())
@@ -401,6 +556,72 @@ mod tests {
                     .kind(),
                 io::ErrorKind::InvalidInput
             );
+        }
+    }
+
+    /// Typed input validation runs before account validation or worker creation.
+    #[test]
+    fn rejects_invalid_affinity_and_ionice() {
+        let identity = ProcessIdentity {
+            pid: std::process::id(),
+            start_time_ticks: 1,
+        };
+        for cpus in [vec![], vec![1, 1]] {
+            assert_eq!(
+                set_owned_process_affinity(identity, 1, 1, cpus)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        for (class, level) in [(4, 0), (0, 1), (3, 1), (1, 8), (2, 255)] {
+            assert_eq!(
+                set_owned_process_ionice(identity, 1, 1, class, level)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let mask = affinity_mask(&[0, 7, 8, u16::MAX]).unwrap();
+        assert_eq!(mask[0], 385);
+        assert_eq!(mask[mask.len() - 1], 1 << (libc::c_ulong::BITS - 1));
+    }
+
+    /// Same-value per-thread writes exercise exact kernel readback without changing policy.
+    #[test]
+    fn current_thread_affinity_and_ionice_readback() {
+        let pid = std::process::id();
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        let uid = unsafe { libc::getuid() };
+        let identity = ProcessIdentity {
+            pid,
+            start_time_ticks: unsafe { task_identity(pid, pid, uid) }.unwrap(),
+        };
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(raw >= 0);
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+        let mut mask: CpuMask = [0; CPU_MASK_WORDS];
+        assert!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_sched_getaffinity,
+                    tid,
+                    std::mem::size_of::<CpuMask>(),
+                    mask.as_mut_ptr(),
+                )
+            } > 0
+        );
+        let priority = unsafe { libc::syscall(libc::SYS_ioprio_get, 1, tid) };
+        assert!(priority >= 0);
+        for control in [
+            ThreadControl::Affinity(&mask),
+            ThreadControl::IoNice(priority as i32),
+        ] {
+            let mut wrote = false;
+            unsafe { apply_thread(pidfd.as_raw_fd(), identity, tid, uid, &control, &mut wrote) }
+                .unwrap();
+            assert!(wrote);
         }
     }
 

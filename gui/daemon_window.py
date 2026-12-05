@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
 from gui.cpu_bars import CpuHistoryWidget
 from gui.daemon_bridge import DaemonBridge
 from gui.daemon_settings import SharedSettingsEditor
+from gui.dialogs import IoNiceDialog
 from gui.resource_summary import ResourceSummaryWidget
 
 
@@ -53,6 +54,7 @@ class DaemonWindow(QMainWindow):
         self._bridge.runtime_received.connect(self._show_runtime)
         self._bridge.process_signal_result.connect(self._signal_result)
         self._bridge.process_nice_result.connect(self._nice_result)
+        self._bridge.process_control_result.connect(self._control_result)
         self._connection_changed("connecting")
         self._bridge.start()
         if start_minimized:
@@ -166,16 +168,47 @@ class DaemonWindow(QMainWindow):
         # Capture the identity before opening modal menus; the table can refresh while they are open.
         instance = self._runtime
         menu = QMenu(self)
+        affinity = menu.addAction("Change current affinity…")
         renice = menu.addAction("Change current nice…")
+        ionice = menu.addAction("Change current I/O priority…")
         terminate = menu.addAction("Terminate process…")
         kill = menu.addAction("Force kill process…")
         action = menu.exec(self.processes.viewport().mapToGlobal(point))
-        if action is renice:
+        if action is affinity:
+            self._request_affinity(instance, process)
+        elif action is renice:
             self._request_nice(instance, process)
+        elif action is ionice:
+            self._request_ionice(instance, process)
         elif action is terminate:
             self._confirm_signal(instance, process, "terminate")
         elif action is kill:
             self._confirm_signal(instance, process, "kill")
+
+    def _request_affinity(self, instance, process):
+        cpulist, accepted = QInputDialog.getText(
+            self, "Change current affinity", f"CPUs for PID {process.pid} (e.g. 0-3,8)",
+        )
+        if accepted:
+            self._show_action_requested(
+                self._bridge.submit_process_affinity(instance, process, cpulist.strip()),
+                f"Affinity change requested for PID {process.pid}…",
+            )
+
+    def _request_ionice(self, instance, process):
+        dialog = IoNiceDialog(parent=self, title_suffix=f"PID {process.pid}")
+        if dialog.exec() == IoNiceDialog.DialogCode.Accepted:
+            io_class = dialog.get_ionice_class()
+            level = dialog.get_ionice_level() if io_class in (1, 2) else 0
+            self._show_action_requested(
+                self._bridge.submit_process_ionice(instance, process, io_class, level),
+                f"I/O priority change requested for PID {process.pid}…",
+            )
+
+    def _control_result(self, result):
+        message = "Process change verified." if result is None else f"Process change incomplete. {result}"
+        self.action_status.setText(message)
+        self.action_status.show()
 
     def _request_nice(self, instance, process):
         nice, accepted = QInputDialog.getInt(
@@ -184,10 +217,15 @@ class DaemonWindow(QMainWindow):
         )
         if not accepted:
             return
-        if self._bridge.submit_process_nice(instance, process, nice):
-            self.action_status.setText(f"Nice change requested for PID {process.pid}…")
-        else:
-            self.action_status.setText("The daemon is disconnected or handling another request.")
+        self._show_action_requested(
+            self._bridge.submit_process_nice(instance, process, nice),
+            f"Nice change requested for PID {process.pid}…",
+        )
+
+    def _show_action_requested(self, submitted, message):
+        if not submitted:
+            message = "The daemon is disconnected or handling another request."
+        self.action_status.setText(message)
         self.action_status.show()
 
     def _nice_result(self, result):
@@ -205,11 +243,10 @@ class DaemonWindow(QMainWindow):
         dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
         if dialog.exec() != QMessageBox.StandardButton.Yes:
             return
-        if self._bridge.submit_process_signal(instance, process, signal):
-            self.action_status.setText(f"{title} requested for PID {process.pid}…")
-        else:
-            self.action_status.setText("The daemon is disconnected or handling another request.")
-        self.action_status.show()
+        self._show_action_requested(
+            self._bridge.submit_process_signal(instance, process, signal),
+            f"{title} requested for PID {process.pid}…",
+        )
 
     def _signal_result(self, result):
         message = f"Process signal could not be confirmed. {result}" if result is not None else "Process signal sent."

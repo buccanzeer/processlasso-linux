@@ -14,6 +14,7 @@ from daemon_client import (
     SettingsConflict, SettingsSnapshot,
 )
 from gui.daemon_window import DaemonWindow
+from gui.dialogs import IoNiceDialog
 import main
 
 
@@ -24,6 +25,7 @@ class FakeBridge(QObject):
     settings_result = pyqtSignal(object)
     process_signal_result = pyqtSignal(object)
     process_nice_result = pyqtSignal(object)
+    process_control_result = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
@@ -31,6 +33,7 @@ class FakeBridge(QObject):
         self.requests = []
         self.process_requests = []
         self.nice_requests = []
+        self.control_requests = []
 
     def start(self):
         self.status_changed.emit("connected")
@@ -44,6 +47,14 @@ class FakeBridge(QObject):
 
     def submit_process_nice(self, instance, process, nice):
         self.nice_requests.append((instance, process, nice))
+        return True
+
+    def submit_process_affinity(self, instance, process, cpulist):
+        self.control_requests.append((instance, process, cpulist))
+        return True
+
+    def submit_process_ionice(self, instance, process, io_class, level):
+        self.control_requests.append((instance, process, io_class, level))
         return True
 
     def submit_settings(self, revision, changes):
@@ -144,6 +155,27 @@ class DaemonWindowTests(unittest.TestCase):
             self.window._request_nice("instance", process)
         self.assertEqual(self.bridge.nice_requests, [("instance", process, 12)])
         self.bridge.process_nice_result.emit(OSError("some threads changed"))
+        self.assertIn("some threads changed", self.window.action_status.text())
+
+    def test_current_affinity_and_io_submit_the_captured_selection(self):
+        process = DaemonProcess(54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5)
+
+        def choose_cpus_after_refresh(*args):
+            self.bridge.runtime_received.emit(RuntimeSnapshot("new", 1, 0, ()))
+            return " 0-3,8 ", True
+
+        with mock.patch.object(QInputDialog, "getText", side_effect=choose_cpus_after_refresh):
+            self.window._request_affinity("original", process)
+        with (
+            mock.patch.object(IoNiceDialog, "exec", return_value=IoNiceDialog.DialogCode.Accepted),
+            mock.patch.object(IoNiceDialog, "get_ionice_class", return_value=3),
+        ):
+            self.window._request_ionice("original", process)
+        self.assertEqual(self.bridge.control_requests, [
+            ("original", process, "0-3,8"),
+            ("original", process, 3, 0),
+        ])
+        self.bridge.process_control_result.emit(OSError("some threads changed"))
         self.assertIn("some threads changed", self.window.action_status.text())
 
     def test_shared_startup_uses_no_legacy_backend(self):

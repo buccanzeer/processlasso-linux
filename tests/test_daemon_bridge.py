@@ -195,6 +195,25 @@ class DaemonBridgeTests(unittest.TestCase):
         self.assertEqual(signals, [])
         self.assertEqual(self.client.nice_requests, [("test", process, 12)])
 
+    def test_affinity_and_io_dispatch_to_the_distinct_client_methods(self):
+        results = []
+        self.bridge.process_control_result.connect(results.append)
+        self.connected()
+        process = DaemonProcess(17, 655, 2, "test", (1000,) * 4, 0, 100, 0.0)
+        denied = PermissionError("I/O class denied")
+        with (
+            mock.patch.object(self.client, "set_process_affinity", create=True) as affinity,
+            mock.patch.object(self.client, "set_process_ionice", create=True, side_effect=denied) as ionice,
+        ):
+            self.assertTrue(self.bridge.submit_process_affinity("test", process, "1-2"))
+            self.wait_for(lambda: len(results) == 1)
+            affinity.assert_called_once_with("test", process, "1-2")
+            self.assertIs(results[0], affinity.return_value)
+            self.assertTrue(self.bridge.submit_process_ionice("test", process, 1, 2))
+            self.wait_for(lambda: len(results) == 2)
+            ionice.assert_called_once_with("test", process, 1, 2)
+            self.assertIs(results[1], denied)
+
     def test_process_actions_have_distinct_results_and_no_replay(self):
         results, settings = [], []
         self.bridge.process_signal_result.connect(results.append)

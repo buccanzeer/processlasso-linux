@@ -154,6 +154,28 @@ class DaemonClientTests(unittest.TestCase):
             "start_time_ticks": 237, "nice": -5,
         })
 
+    def test_affinity_and_io_requests_include_exact_process_lifetime(self):
+        process = DaemonProcess(17, 237, 1, "test", (1000,) * 4, 0, 4096, 0.0)
+        with self.assertRaises(ValueError):
+            self.client.set_process_affinity("instance", process, " ")
+        with self.assertRaises(ValueError):
+            self.client.set_process_ionice("instance", process, 3, 4)
+
+        reply = self.serve(response("process_affinity_set"))
+        self.client.set_process_affinity("instance", process, "0-3,8")
+        identity = {"version": 1, "instance": "instance", "pid": 17, "start_time_ticks": 237}
+        self.assertEqual(reply.get(timeout=2), {
+            **identity, "type": "set_process_affinity", "cpulist": "0-3,8",
+        })
+
+        reply = self.serve(response("error", code="process_action_partial", message="Some threads changed"))
+        with self.assertRaises(SettingsRejected) as rejection:
+            self.client.set_process_ionice("instance", process, 2, 4)
+        self.assertEqual(rejection.exception.code, "process_action_partial")
+        self.assertEqual(reply.get(timeout=2), {
+            **identity, "type": "set_process_ionice", "class": 2, "level": 4,
+        })
+
     def test_runtime_get_parses_process_identity_and_metrics(self):
         row = {"pid": 17, "parent_pid": 1, "start_time_ticks": 237, "comm": "demo",
                "uids": [1000, 1000, 1000, 1000], "nice": -1, "mem_rss": 4096,

@@ -1,16 +1,20 @@
 //! Implements the fixed PLL-STATUS-001 socket for privileged scheduler and process operations.
 //!
 //! The non-root daemon owns policy and authenticates the root helper; the helper accepts only its
-//! configured daemon UID and dispatches scheduler operations or vetted process signals.
+//! configured daemon UID and dispatches scheduler operations or vetted process controls.
 //!
 //! # Boundaries
 //!
 //! This module uses the fixed systemd socket endpoint and one bounded versioned frame per
-//! connection. Requests carry typed preferences or exact process lifetimes and signals.
+//! connection. Requests carry typed preferences or exact process lifetimes and typed actions.
 use crate::local_accounts::enrolled_accounts;
-use crate::process_nice::set_owned_process_nice;
+use crate::process_nice::{
+    set_owned_process_affinity, set_owned_process_ionice, set_owned_process_nice,
+};
 use crate::process_sampler::ProcessIdentity;
-use crate::process_signal::{signal_owned_process, PartialNice, ProcessSignal};
+use crate::process_signal::{
+    signal_owned_process, PartialAffinity, PartialIoNice, PartialNice, ProcessSignal,
+};
 use crate::scheduler::{Preference, SchedulerBackend};
 use crate::scheduler_linux::LinuxSchedulerBackend;
 use std::io::{self, Read, Write};
@@ -57,10 +61,12 @@ impl SchedulerBackend for SchedulerHelperBackend {
 }
 
 /// Process action accepted by the privileged helper after ownership checks.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum ProcessOperation {
     Signal(ProcessSignal),
     Nice(i32),
+    Affinity(Vec<u16>),
+    Ionice { class: u8, level: u8 },
 }
 
 /// Request a typed action under the authenticated account's credentials.
@@ -69,19 +75,7 @@ pub fn request_process_action(
     identity: ProcessIdentity,
     operation: ProcessOperation,
 ) -> io::Result<()> {
-    let mut request = [0; 24];
-    request[..4].copy_from_slice(&PROCESS_MAGIC);
-    let (kind, value) = match operation {
-        ProcessOperation::Signal(ProcessSignal::Terminate) => (1, 0),
-        ProcessOperation::Signal(ProcessSignal::Kill) => (2, 0),
-        ProcessOperation::Nice(nice) if (-20..=19).contains(&nice) => (3, (nice as i8) as u8),
-        ProcessOperation::Nice(_) => return Err(invalid("nice must be between -20 and 19")),
-    };
-    request[4] = kind;
-    request[5] = value;
-    request[8..12].copy_from_slice(&uid.to_le_bytes());
-    request[12..16].copy_from_slice(&identity.pid.to_le_bytes());
-    request[16..24].copy_from_slice(&identity.start_time_ticks.to_le_bytes());
+    let request = encode_process_request(uid, identity, operation)?;
     if exchange(
         &mut authenticated_helper().map_err(transport_error)?,
         &request,
@@ -91,6 +85,59 @@ pub fn request_process_action(
         return Err(invalid("invalid process action reply"));
     }
     Ok(())
+}
+
+/// Encode PLL-STATUS-001 actions; affinity alone appends a bounded count and sorted CPU IDs.
+fn encode_process_request(
+    uid: u32,
+    identity: ProcessIdentity,
+    operation: ProcessOperation,
+) -> io::Result<Vec<u8>> {
+    let mut request = vec![0; 24];
+    request[..4].copy_from_slice(&PROCESS_MAGIC);
+    match operation {
+        ProcessOperation::Signal(ProcessSignal::Terminate) => request[4] = 1,
+        ProcessOperation::Signal(ProcessSignal::Kill) => request[4] = 2,
+        ProcessOperation::Nice(nice) if (-20..=19).contains(&nice) => {
+            request[4] = 3;
+            request[5] = (nice as i8) as u8;
+        }
+        ProcessOperation::Nice(_) => return Err(invalid("nice must be between -20 and 19")),
+        ProcessOperation::Affinity(cpus) => {
+            validate_cpus(&cpus)?;
+            request[4] = 4;
+            request.extend_from_slice(&(cpus.len() as u32).to_le_bytes());
+            for cpu in cpus {
+                request.extend_from_slice(&cpu.to_le_bytes());
+            }
+        }
+        ProcessOperation::Ionice { class, level } => {
+            validate_ionice(class, level)?;
+            request[4] = 5;
+            request[5] = class;
+            request[6] = level;
+        }
+    }
+    request[8..12].copy_from_slice(&uid.to_le_bytes());
+    request[12..16].copy_from_slice(&identity.pid.to_le_bytes());
+    request[16..24].copy_from_slice(&identity.start_time_ticks.to_le_bytes());
+    Ok(request)
+}
+
+/// Require one canonical, nonempty u16 CPU set before allocation or privileged execution.
+fn validate_cpus(cpus: &[u16]) -> io::Result<()> {
+    if cpus.is_empty() || cpus.len() > 65536 || cpus.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(invalid("invalid process CPU list"));
+    }
+    Ok(())
+}
+
+/// Accept Linux I/O classes 0..3 with canonical zero levels for none and idle.
+fn validate_ionice(class: u8, level: u8) -> io::Result<()> {
+    match (class, level) {
+        (0 | 3, 0) | (1 | 2, 0..=7) => Ok(()),
+        _ => Err(invalid("invalid process I/O priority")),
+    }
 }
 
 /// Connect only to the root system socket and limit a stalled transaction.
@@ -297,7 +344,7 @@ fn transport_error(error: io::Error) -> io::Error {
     }
 }
 
-/// Exchange a single fixed frame; EOF delimits the request and prevents trailing commands.
+/// Exchange a single bounded frame; EOF delimits the request and prevents trailing commands.
 fn exchange(stream: &mut UnixStream, request: &[u8], magic: [u8; 4]) -> io::Result<u8> {
     stream.write_all(request).map_err(transport_error)?;
     stream
@@ -343,6 +390,12 @@ fn serve_connection(
         match operation {
             ProcessOperation::Signal(signal) => signal_owned_process(identity, uid, gid, signal),
             ProcessOperation::Nice(nice) => set_owned_process_nice(identity, uid, gid, nice),
+            ProcessOperation::Affinity(cpus) => {
+                set_owned_process_affinity(identity, uid, gid, cpus)
+            }
+            ProcessOperation::Ionice { class, level } => {
+                set_owned_process_ionice(identity, uid, gid, class, level)
+            }
         }
     })
 }
@@ -359,12 +412,23 @@ fn serve_frame(
     if magic == PROCESS_MAGIC {
         stream.read_exact(&mut request[8..])?;
     }
+    let mut payload = Vec::new();
+    if magic == PROCESS_MAGIC && request[4] == 4 {
+        let mut count = [0; 4];
+        stream.read_exact(&mut count)?;
+        let count = u32::from_le_bytes(count) as usize;
+        if !(1..=65536).contains(&count) {
+            return Err(invalid("invalid affinity CPU count"));
+        }
+        payload.resize(count * 2, 0);
+        stream.read_exact(&mut payload)?;
+    }
     let mut extra = [0];
     if stream.read(&mut extra)? != 0 {
         return Err(invalid("trailing privileged request"));
     }
     let result = if magic == PROCESS_MAGIC {
-        execute_process(request, process_action).map(|()| 0)
+        execute_process_payload(request, &payload, process_action).map(|()| 0)
     } else {
         execute(request[..8].try_into().unwrap(), backend)
     };
@@ -377,9 +441,11 @@ fn serve_frame(
                 io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => 3,
                 io::ErrorKind::WouldBlock
                     if magic == PROCESS_MAGIC
-                        && error
-                            .get_ref()
-                            .is_some_and(|source| source.is::<PartialNice>()) =>
+                        && error.get_ref().is_some_and(|source| {
+                            source.is::<PartialNice>()
+                                || source.is::<PartialAffinity>()
+                                || source.is::<PartialIoNice>()
+                        }) =>
                 {
                     5
                 }
@@ -391,16 +457,45 @@ fn serve_frame(
     stream.write_all(&[magic[0], magic[1], magic[2], magic[3], status, value, 0, 0])
 }
 
-/// Decode a full process frame before consulting account or process state.
+/// Decode fixed PLP1 fixtures before consulting account or process state.
+#[cfg(test)]
 fn execute_process(
     request: [u8; 24],
     perform: impl FnOnce(u32, ProcessIdentity, ProcessOperation) -> io::Result<()>,
 ) -> io::Result<()> {
+    execute_process_payload(request, &[], perform)
+}
+
+/// Decode PLP1 controls only after the full bounded frame and EOF have been checked.
+fn execute_process_payload(
+    request: [u8; 24],
+    payload: &[u8],
+    perform: impl FnOnce(u32, ProcessIdentity, ProcessOperation) -> io::Result<()>,
+) -> io::Result<()> {
+    if request[..4] != PROCESS_MAGIC || (request[4] != 4 && !payload.is_empty()) {
+        return Err(invalid("invalid process action payload"));
+    }
     let operation = match (request[4], &request[5..8]) {
         (1, [0, 0, 0]) => ProcessOperation::Signal(ProcessSignal::Terminate),
         (2, [0, 0, 0]) => ProcessOperation::Signal(ProcessSignal::Kill),
         (3, [value, 0, 0]) if (-20..=19).contains(&(*value as i8)) => {
             ProcessOperation::Nice(i32::from(*value as i8))
+        }
+        (4, [0, 0, 0]) => {
+            let (pairs, trailing) = payload.as_chunks::<2>();
+            if pairs.len() > 65536 || !trailing.is_empty() {
+                return Err(invalid("invalid affinity payload length"));
+            }
+            let cpus: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+            validate_cpus(&cpus)?;
+            ProcessOperation::Affinity(cpus)
+        }
+        (5, [class, level, 0]) => {
+            validate_ionice(*class, *level)?;
+            ProcessOperation::Ionice {
+                class: *class,
+                level: *level,
+            }
         }
         _ => return Err(invalid("invalid process action")),
     };
@@ -643,6 +738,132 @@ mod tests {
         for invalid_value in [-21i8, 20, 127] {
             frame[5] = invalid_value as u8;
             assert!(execute_process(frame, |_, _, _| panic!("invalid nice action")).is_err());
+        }
+    }
+
+    /// Affinity and I/O controls round-trip with the same UID and exact process lifetime.
+    #[test]
+    fn bounded_control_frames_roundtrip() {
+        let identity = ProcessIdentity {
+            pid: 52,
+            start_time_ticks: 99,
+        };
+        for operation in [
+            ProcessOperation::Affinity(vec![0, 3, 65535]),
+            ProcessOperation::Ionice { class: 2, level: 7 },
+        ] {
+            let frame = encode_process_request(1001, identity, operation.clone()).unwrap();
+            let mut wire = Wire {
+                input: io::Cursor::new(frame),
+                output: vec![],
+            };
+            let mut backend = Backend {
+                mode: Preference::Cache,
+                writes: 0,
+            };
+            serve_frame(&mut wire, &mut backend, |uid, received, decoded| {
+                assert_eq!(uid, 1001);
+                assert_eq!(received, identity);
+                match (operation, decoded) {
+                    (ProcessOperation::Affinity(expected), ProcessOperation::Affinity(actual)) => {
+                        assert_eq!(expected, actual)
+                    }
+                    (
+                        ProcessOperation::Ionice { class: a, level: b },
+                        ProcessOperation::Ionice { class: c, level: d },
+                    ) => assert_eq!((a, b), (c, d)),
+                    _ => panic!("unexpected operation"),
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(wire.output, b"PLP1\0\0\0\0");
+        }
+    }
+
+    /// Oversized, truncated, duplicate, noncanonical and trailing controls cannot dispatch.
+    #[test]
+    fn invalid_control_frames_cannot_apply() {
+        let identity = ProcessIdentity {
+            pid: 52,
+            start_time_ticks: 99,
+        };
+        for operation in [
+            ProcessOperation::Affinity(vec![]),
+            ProcessOperation::Affinity(vec![1, 1]),
+            ProcessOperation::Ionice { class: 0, level: 1 },
+            ProcessOperation::Ionice { class: 4, level: 0 },
+            ProcessOperation::Ionice { class: 2, level: 8 },
+            ProcessOperation::Ionice { class: 3, level: 1 },
+        ] {
+            assert!(encode_process_request(1001, identity, operation).is_err());
+        }
+        let frame =
+            encode_process_request(1001, identity, ProcessOperation::Affinity(vec![1, 3])).unwrap();
+        let mut oversized = frame.clone();
+        oversized[24..28].copy_from_slice(&65537u32.to_le_bytes());
+        let mut duplicate = frame.clone();
+        duplicate[30..32].copy_from_slice(&1u16.to_le_bytes());
+        let mut reserved = frame.clone();
+        reserved[5] = 1;
+        let mut noncanonical = encode_process_request(
+            1001,
+            identity,
+            ProcessOperation::Ionice { class: 3, level: 0 },
+        )
+        .unwrap();
+        noncanonical[6] = 1;
+        for input in [
+            oversized,
+            duplicate,
+            reserved,
+            noncanonical,
+            frame[..31].to_vec(),
+            [frame, vec![0]].concat(),
+        ] {
+            let mut wire = Wire {
+                input: io::Cursor::new(input),
+                output: vec![],
+            };
+            let mut backend = Backend {
+                mode: Preference::Cache,
+                writes: 0,
+            };
+            let _ = serve_frame(&mut wire, &mut backend, |_, _, _| {
+                panic!("invalid control dispatched")
+            });
+            assert_eq!(backend.writes, 0);
+        }
+    }
+
+    /// Only explicit backend partial markers map to partial protocol status.
+    #[test]
+    fn controls_preserve_partial_status() {
+        for partial in [
+            io::Error::new(io::ErrorKind::WouldBlock, PartialAffinity),
+            io::Error::new(io::ErrorKind::WouldBlock, PartialIoNice),
+            io::ErrorKind::WouldBlock.into(),
+        ] {
+            let marked = partial.get_ref().is_some();
+            let frame = encode_process_request(
+                1001,
+                ProcessIdentity {
+                    pid: 52,
+                    start_time_ticks: 99,
+                },
+                ProcessOperation::Ionice { class: 0, level: 0 },
+            )
+            .unwrap();
+            let mut wire = Wire {
+                input: io::Cursor::new(frame),
+                output: vec![],
+            };
+            let mut backend = Backend {
+                mode: Preference::Cache,
+                writes: 0,
+            };
+            serve_frame(&mut wire, &mut backend, |_, _, _| Err(partial)).unwrap();
+            assert_eq!(wire.output[4], if marked { 5 } else { 4 });
         }
     }
 

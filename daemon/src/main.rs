@@ -20,6 +20,7 @@ mod scheduler_runtime;
 mod settings;
 use launch_placement::LaunchPlacementRequest;
 use processlasso_daemon::{
+    cpu_list::parse_cpu_list,
     local_accounts::{enrolled_accounts, ENROLLMENT_GROUP},
     process_sampler::ProcessIdentity,
     process_signal::ProcessSignal,
@@ -268,12 +269,52 @@ enum Request {
         start_time_ticks: u64,
         nice: i32,
     },
+    #[serde(rename = "set_process_affinity")]
+    SetProcessAffinity {
+        version: u32,
+        instance: String,
+        pid: u32,
+        start_time_ticks: u64,
+        cpulist: String,
+    },
+    #[serde(rename = "set_process_ionice")]
+    SetProcessIonice {
+        version: u32,
+        instance: String,
+        pid: u32,
+        start_time_ticks: u64,
+        class: u8,
+        level: u8,
+    },
     #[serde(rename = "patch")]
     Patch {
         version: u32,
         base_revision: u64,
         changes: Map<String, Value>,
     },
+}
+
+/// Resolve a manual affinity write against one current sysfs online mask (policy-semantics).
+fn prepare_affinity(cpulist: &str) -> io::Result<Vec<u16>> {
+    let online = fs::read_to_string("/sys/devices/system/cpu/online")?;
+    effective_affinity(cpulist, &online)
+}
+
+/// Return sorted configured-online CPU intersection; malformed or empty targets cannot dispatch.
+fn effective_affinity(cpulist: &str, online: &str) -> io::Result<Vec<u16>> {
+    let mut requested = parse_cpu_list(cpulist)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid CPU list"))?;
+    let online = parse_cpu_list(online)
+        .filter(|cpus| !cpus.is_empty())
+        .ok_or_else(|| io::Error::other("online CPU list unavailable"))?;
+    requested.retain(|cpu| online.binary_search(cpu).is_ok());
+    if requested.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no selected CPUs are online",
+        ));
+    }
+    Ok(requested)
 }
 
 /// Serve bounded version-1 requests for settings, runtime snapshots, games and process actions.
@@ -318,7 +359,9 @@ fn connection(
             | Request::SubscribeRuntime { version }
             | Request::RegisterGame { version, .. }
             | Request::SignalProcess { version, .. }
-            | Request::ReniceProcess { version, .. } => *version,
+            | Request::ReniceProcess { version, .. }
+            | Request::SetProcessAffinity { version, .. }
+            | Request::SetProcessIonice { version, .. } => *version,
         };
         if version != 1 {
             stream.write_all(&error("unsupported_version", "protocol version must be 1"))?;
@@ -379,7 +422,7 @@ fn connection(
                 instance,
                 *pid,
                 *start_time_ticks,
-                ProcessOperation::Signal(*signal),
+                Ok(ProcessOperation::Signal(*signal)),
                 "process_signaled",
             )),
             Request::ReniceProcess {
@@ -392,8 +435,38 @@ fn connection(
                 instance,
                 *pid,
                 *start_time_ticks,
-                ProcessOperation::Nice(*nice),
+                Ok(ProcessOperation::Nice(*nice)),
                 "process_reniced",
+            )),
+            Request::SetProcessAffinity {
+                instance,
+                pid,
+                start_time_ticks,
+                cpulist,
+                ..
+            } => Some((
+                instance,
+                *pid,
+                *start_time_ticks,
+                prepare_affinity(cpulist).map(ProcessOperation::Affinity),
+                "process_affinity_set",
+            )),
+            Request::SetProcessIonice {
+                instance,
+                pid,
+                start_time_ticks,
+                class,
+                level,
+                ..
+            } => Some((
+                instance,
+                *pid,
+                *start_time_ticks,
+                Ok(ProcessOperation::Ionice {
+                    class: *class,
+                    level: *level,
+                }),
+                "process_ionice_set",
             )),
             _ => None,
         };
@@ -413,7 +486,9 @@ fn connection(
                     "process selection is stale or is not owned by your account",
                 )
             } else {
-                match request_process_action(peer.uid, identity, operation) {
+                match operation
+                    .and_then(|operation| request_process_action(peer.uid, identity, operation))
+                {
                     Ok(()) => {
                         Arc::new(format!("{{\"version\":1,\"type\":\"{reply}\"}}\n").into_bytes())
                     }
@@ -516,7 +591,9 @@ fn connection(
             | Request::SubscribeRuntime { .. }
             | Request::RegisterGame { .. }
             | Request::SignalProcess { .. }
-            | Request::ReniceProcess { .. } => unreachable!(),
+            | Request::ReniceProcess { .. }
+            | Request::SetProcessAffinity { .. }
+            | Request::SetProcessIonice { .. } => unreachable!(),
         }
     }
 }
@@ -698,5 +775,48 @@ mod option_tests {
         assert!(parse(args.clone()).unwrap().enable_scheduler_control);
         args.push("--enable-scheduler-control");
         assert!(parse(args).is_err());
+    }
+    /// Version-1 process controls require strict typed fields and reject extra or fractional data.
+    #[test]
+    fn process_control_envelopes_are_strict() {
+        for raw in [
+            r#"{"type":"set_process_affinity","version":1,"instance":"test","pid":52,"start_time_ticks":99,"cpulist":"0-3"}"#,
+            r#"{"type":"set_process_ionice","version":1,"instance":"test","pid":52,"start_time_ticks":99,"class":2,"level":7}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(raw).is_ok());
+            let mut value: Value = serde_json::from_str(raw).unwrap();
+            value["extra"] = Value::Bool(true);
+            assert!(serde_json::from_value::<Request>(value).is_err());
+        }
+        for value in [
+            serde_json::json!(-1),
+            serde_json::json!(256),
+            serde_json::json!(1.5),
+            serde_json::json!("2"),
+        ] {
+            let mut raw = serde_json::json!({"type":"set_process_ionice","version":1,"instance":"test","pid":52,"start_time_ticks":99,"class":2,"level":7});
+            raw["level"] = value;
+            assert!(serde_json::from_value::<Request>(raw).is_err());
+        }
+    }
+    /// Manual writes intersect the configured CPU list with the current online mask.
+    #[test]
+    fn manual_affinity_uses_online_intersection() {
+        assert_eq!(
+            effective_affinity("0-5,9", "1-3,8-9\n").unwrap(),
+            vec![1, 2, 3, 9]
+        );
+        assert_eq!(
+            effective_affinity("7", "0-3").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            effective_affinity("invalid", "0-3").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            effective_affinity("0", "").unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
     }
 }

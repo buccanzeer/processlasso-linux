@@ -427,6 +427,28 @@ class DaemonClient:
         ) as (_, reader):
             self._receive(reader, ("process_reniced",))
 
+    def set_process_affinity(self, instance, process, cpulist):
+        """Request an affinity change for a selected own-account process lifetime."""
+        if not isinstance(cpulist, str) or not cpulist.strip():
+            raise ValueError("Select at least one CPU")
+        with self._connect(
+            "set_process_affinity", instance=instance, pid=process.pid,
+            start_time_ticks=process.start_time_ticks, cpulist=cpulist,
+        ) as (_, reader):
+            self._receive(reader, ("process_affinity_set",))
+
+    def set_process_ionice(self, instance, process, io_class, level=0):
+        """Request an I/O priority change for a selected own-account process lifetime."""
+        if type(io_class) is not int or not 0 <= io_class <= 3:
+            raise ValueError("Unsupported I/O priority class")
+        if type(level) is not int or not 0 <= level <= 7 or (io_class in (0, 3) and level):
+            raise ValueError("Invalid priority level for this I/O class")
+        with self._connect(
+            "set_process_ionice", instance=instance, pid=process.pid,
+            start_time_ticks=process.start_time_ticks, level=level, **{"class": io_class},
+        ) as (_, reader):
+            self._receive(reader, ("process_ionice_set",))
+
     def get_settings(self):
         """Read the latest committed settings."""
         with self._connect("get") as (_, reader):
