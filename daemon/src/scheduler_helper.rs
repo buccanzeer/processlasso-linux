@@ -8,8 +8,9 @@
 //! This module uses the fixed systemd socket endpoint and one bounded versioned frame per
 //! connection. Requests carry typed preferences or exact process lifetimes and signals.
 use crate::local_accounts::enrolled_accounts;
+use crate::process_nice::set_owned_process_nice;
 use crate::process_sampler::ProcessIdentity;
-use crate::process_signal::{signal_owned_process, ProcessSignal};
+use crate::process_signal::{signal_owned_process, PartialNice, ProcessSignal};
 use crate::scheduler::{Preference, SchedulerBackend};
 use crate::scheduler_linux::LinuxSchedulerBackend;
 use std::io::{self, Read, Write};
@@ -55,23 +56,39 @@ impl SchedulerBackend for SchedulerHelperBackend {
     }
 }
 
-/// Request one typed signal under the authenticated account's UID.
-pub fn request_process_signal(
+/// Process action accepted by the privileged helper after ownership checks.
+#[derive(Clone, Copy)]
+pub enum ProcessOperation {
+    Signal(ProcessSignal),
+    Nice(i32),
+}
+
+/// Request a typed action under the authenticated account's credentials.
+pub fn request_process_action(
     uid: u32,
     identity: ProcessIdentity,
-    signal: ProcessSignal,
+    operation: ProcessOperation,
 ) -> io::Result<()> {
     let mut request = [0; 24];
     request[..4].copy_from_slice(&PROCESS_MAGIC);
-    request[4] = match signal {
-        ProcessSignal::Terminate => 1,
-        ProcessSignal::Kill => 2,
+    let (kind, value) = match operation {
+        ProcessOperation::Signal(ProcessSignal::Terminate) => (1, 0),
+        ProcessOperation::Signal(ProcessSignal::Kill) => (2, 0),
+        ProcessOperation::Nice(nice) if (-20..=19).contains(&nice) => (3, (nice as i8) as u8),
+        ProcessOperation::Nice(_) => return Err(invalid("nice must be between -20 and 19")),
     };
+    request[4] = kind;
+    request[5] = value;
     request[8..12].copy_from_slice(&uid.to_le_bytes());
     request[12..16].copy_from_slice(&identity.pid.to_le_bytes());
     request[16..24].copy_from_slice(&identity.start_time_ticks.to_le_bytes());
-    if exchange(&mut authenticated_helper()?, &request, PROCESS_MAGIC)? != 0 {
-        return Err(invalid("invalid process signal reply"));
+    if exchange(
+        &mut authenticated_helper().map_err(transport_error)?,
+        &request,
+        PROCESS_MAGIC,
+    )? != 0
+    {
+        return Err(invalid("invalid process action reply"));
     }
     Ok(())
 }
@@ -271,14 +288,28 @@ fn configure_stream(stream: &UnixStream) -> io::Result<()> {
     stream.set_write_timeout(Some(TIMEOUT))
 }
 
+/// Reserve WouldBlock for the helper's explicit partial-application result.
+fn transport_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(io::ErrorKind::TimedOut, error)
+    } else {
+        error
+    }
+}
+
 /// Exchange a single fixed frame; EOF delimits the request and prevents trailing commands.
 fn exchange(stream: &mut UnixStream, request: &[u8], magic: [u8; 4]) -> io::Result<u8> {
-    stream.write_all(request)?;
-    stream.shutdown(std::net::Shutdown::Write)?;
+    stream.write_all(request).map_err(transport_error)?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(transport_error)?;
     let mut reply = [0; 8];
-    stream.read_exact(&mut reply)?;
+    stream.read_exact(&mut reply).map_err(transport_error)?;
     let mut extra = [0];
-    if stream.read(&mut extra)? != 0 || reply[..4] != magic || reply[6..] != [0, 0] {
+    if stream.read(&mut extra).map_err(transport_error)? != 0
+        || reply[..4] != magic
+        || reply[6..] != [0, 0]
+    {
         return Err(invalid("invalid privileged helper reply"));
     }
     match reply[4] {
@@ -293,6 +324,7 @@ fn exchange(stream: &mut UnixStream, request: &[u8], magic: [u8; 4]) -> io::Resu
         )),
         3 if reply[5] == 0 => Err(invalid("privileged operation invalid")),
         4 if reply[5] == 0 => Err(io::Error::other("privileged operation failed")),
+        5 if magic == PROCESS_MAGIC && reply[5] == 0 => Err(io::ErrorKind::WouldBlock.into()),
         _ => Err(invalid("invalid privileged helper status")),
     }
 }
@@ -305,10 +337,13 @@ fn serve_connection(
 ) -> io::Result<()> {
     check_peer(stream, daemon_uid)?;
     configure_stream(stream)?;
-    serve_frame(stream, backend, |uid, identity, signal| {
+    serve_frame(stream, backend, |uid, identity, operation| {
         let enrolled = enrolled_accounts(daemon_uid)?;
         let gid = *enrolled.get(&uid).ok_or(io::ErrorKind::PermissionDenied)?;
-        signal_owned_process(identity, uid, gid, signal)
+        match operation {
+            ProcessOperation::Signal(signal) => signal_owned_process(identity, uid, gid, signal),
+            ProcessOperation::Nice(nice) => set_owned_process_nice(identity, uid, gid, nice),
+        }
     })
 }
 
@@ -316,7 +351,7 @@ fn serve_connection(
 fn serve_frame(
     stream: &mut (impl Read + Write),
     backend: &mut impl SchedulerBackend,
-    signal_process: impl FnOnce(u32, ProcessIdentity, ProcessSignal) -> io::Result<()>,
+    process_action: impl FnOnce(u32, ProcessIdentity, ProcessOperation) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut request = [0; 24];
     stream.read_exact(&mut request[..8])?;
@@ -329,7 +364,7 @@ fn serve_frame(
         return Err(invalid("trailing privileged request"));
     }
     let result = if magic == PROCESS_MAGIC {
-        execute_process(request, signal_process).map(|()| 0)
+        execute_process(request, process_action).map(|()| 0)
     } else {
         execute(request[..8].try_into().unwrap(), backend)
     };
@@ -340,6 +375,14 @@ fn serve_frame(
                 io::ErrorKind::PermissionDenied => 1,
                 io::ErrorKind::NotFound | io::ErrorKind::Unsupported => 2,
                 io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => 3,
+                io::ErrorKind::WouldBlock
+                    if magic == PROCESS_MAGIC
+                        && error
+                            .get_ref()
+                            .is_some_and(|source| source.is::<PartialNice>()) =>
+                {
+                    5
+                }
                 _ => 4,
             },
             0,
@@ -351,18 +394,21 @@ fn serve_frame(
 /// Decode a full process frame before consulting account or process state.
 fn execute_process(
     request: [u8; 24],
-    perform: impl FnOnce(u32, ProcessIdentity, ProcessSignal) -> io::Result<()>,
+    perform: impl FnOnce(u32, ProcessIdentity, ProcessOperation) -> io::Result<()>,
 ) -> io::Result<()> {
-    let signal = match (request[4], &request[5..8]) {
-        (1, [0, 0, 0]) => ProcessSignal::Terminate,
-        (2, [0, 0, 0]) => ProcessSignal::Kill,
-        _ => return Err(invalid("invalid process signal")),
+    let operation = match (request[4], &request[5..8]) {
+        (1, [0, 0, 0]) => ProcessOperation::Signal(ProcessSignal::Terminate),
+        (2, [0, 0, 0]) => ProcessOperation::Signal(ProcessSignal::Kill),
+        (3, [value, 0, 0]) if (-20..=19).contains(&(*value as i8)) => {
+            ProcessOperation::Nice(i32::from(*value as i8))
+        }
+        _ => return Err(invalid("invalid process action")),
     };
     let uid = u32::from_le_bytes(request[8..12].try_into().unwrap());
     let pid = u32::from_le_bytes(request[12..16].try_into().unwrap());
     let start_time_ticks = u64::from_le_bytes(request[16..24].try_into().unwrap());
     if uid == 0 || uid == u32::MAX || pid == 0 || pid > i32::MAX as u32 {
-        return Err(invalid("invalid process signal identity"));
+        return Err(invalid("invalid process action identity"));
     }
     perform(
         uid,
@@ -370,7 +416,7 @@ fn execute_process(
             pid,
             start_time_ticks,
         },
-        signal,
+        operation,
     )
 }
 
@@ -536,7 +582,10 @@ mod tests {
                     start_time_ticks: 9876543210
                 }
             );
-            assert!(matches!(signal, ProcessSignal::Terminate));
+            assert!(matches!(
+                signal,
+                ProcessOperation::Signal(ProcessSignal::Terminate)
+            ));
             Ok(())
         })
         .unwrap();
@@ -562,6 +611,39 @@ mod tests {
         })
         .unwrap();
         assert_eq!(wire.output, b"PLP1\x03\0\0\0");
+    }
+
+    #[test]
+    fn connection_wait_cannot_report_partial_application() {
+        assert_eq!(
+            transport_error(io::ErrorKind::WouldBlock.into()).kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    /// Nice frames carry a signed bounded target and reject out-of-range values.
+    #[test]
+    fn typed_nice_frame() {
+        let mut frame = [0u8; 24];
+        frame[..4].copy_from_slice(&PROCESS_MAGIC);
+        frame[4] = 3;
+        frame[5] = (-12i8) as u8;
+        frame[8..12].copy_from_slice(&1001u32.to_le_bytes());
+        frame[12..16].copy_from_slice(&52u32.to_le_bytes());
+        frame[16..24].copy_from_slice(&99u64.to_le_bytes());
+        execute_process(frame, |uid, identity, operation| {
+            assert_eq!(
+                (uid, identity.pid, identity.start_time_ticks),
+                (1001, 52, 99)
+            );
+            assert!(matches!(operation, ProcessOperation::Nice(-12)));
+            Ok(())
+        })
+        .unwrap();
+        for invalid_value in [-21i8, 20, 127] {
+            frame[5] = invalid_value as u8;
+            assert!(execute_process(frame, |_, _, _| panic!("invalid nice action")).is_err());
+        }
     }
 
     #[test]

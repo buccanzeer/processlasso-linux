@@ -1,10 +1,13 @@
-//! Signals one validated process lifetime through a pidfd (PLL-STATUS-001).
+//! Runs process controls with a pinned lifetime and dropped credentials (PLL-STATUS-001).
 //!
 //! The root helper opens a pidfd, checks the requested PID, owner, and boot-local start time,
-//! then forks a child to perform the signal. The child permanently adopts the target account's
-//! user and group IDs, clears supplementary groups and capabilities, verifies those credentials,
-//! and sends the signal through the pidfd. It returns a fixed-size stage and errno record to the
-//! parent, which reports failures without retrying the signal with root credentials.
+//! then forks a child to perform a signal or per-thread nice update. The child permanently adopts
+//! the target account's user and group IDs, clears supplementary groups and capabilities, and
+//! verifies those credentials before acting. Signals use the pidfd; nice updates use two bounded
+//! task-directory passes with per-thread validation and readback. Nice failures after successful
+//! writes report an incomplete result through a dedicated status stage, while child timeout or
+//! another failure can leave the final state unconfirmed. The parent receives a fixed-size stage
+//! and errno record and does not retry an action with root credentials.
 //!
 //! # Boundaries
 //!
@@ -39,6 +42,26 @@ pub fn signal_owned_process(
     uid: u32,
     gid: u32,
     signal: ProcessSignal,
+) -> io::Result<()> {
+    run_owned_process(identity, uid, gid, ChildOperation::Signal(signal as i32))
+}
+
+/// One credential-dropped action, carrying only copied inputs (PLL-STATUS-001).
+#[derive(Clone, Copy)]
+pub(crate) enum ChildOperation {
+    Signal(i32),
+    Nice(ProcessIdentity, i32),
+}
+
+/// Validate a lifetime and run one action under permanent account credentials.
+///
+/// The single-threaded root helper supplies authenticated account IDs; the child keeps only its
+/// pidfd and report pipe, with a 250ms kernel deadline and no privileged retry.
+pub(crate) fn run_owned_process(
+    identity: ProcessIdentity,
+    uid: u32,
+    gid: u32,
+    operation: ChildOperation,
 ) -> io::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(io::Error::new(
@@ -88,13 +111,7 @@ pub fn signal_owned_process(
         // No allocation, Rust cleanup, or locks are used in the forked child.
         unsafe {
             libc::close(reader.as_raw_fd());
-            signal_child(
-                pidfd.as_raw_fd(),
-                writer.as_raw_fd(),
-                uid,
-                gid,
-                signal as i32,
-            );
+            control_child(pidfd.as_raw_fd(), writer.as_raw_fd(), uid, gid, operation);
         }
     }
     drop(writer);
@@ -113,12 +130,12 @@ pub fn signal_owned_process(
     if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "process signal child exceeded its deadline or was killed",
+            "process control child exceeded its deadline or was killed",
         ));
     }
     if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
         return Err(io::Error::other(
-            "process signal child terminated unexpectedly",
+            "process control child terminated unexpectedly",
         ));
     }
     let mut report = [0u8; 8];
@@ -127,6 +144,9 @@ pub fn signal_owned_process(
     let errno = i32::from_ne_bytes(report[4..].try_into().unwrap());
     if stage == 0 && errno == 0 {
         return Ok(());
+    }
+    if stage == PARTIAL_NICE_STAGE {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, PartialNice));
     }
     let operation = match stage {
         1 => "clear supplementary groups",
@@ -143,6 +163,10 @@ pub fn signal_owned_process(
         12 => "create child deadline timer",
         13 => "arm child deadline timer",
         14 => "disable child dumping",
+        15 => "validate process or thread identity",
+        16 => "enumerate process threads",
+        17 => "set thread nice (partial application possible)",
+        18 => "read back thread nice (partial application possible)",
         _ => "invalid child status",
     };
     let error = io::Error::from_raw_os_error(if errno > 0 { errno } else { libc::EIO });
@@ -151,6 +175,18 @@ pub fn signal_owned_process(
         format!("{operation}: {error}"),
     ))
 }
+
+/// Child report code reserved for an incomplete change after successful writes.
+pub(crate) const PARTIAL_NICE_STAGE: i32 = 19;
+
+#[derive(Debug)]
+pub(crate) struct PartialNice;
+impl std::fmt::Display for PartialNice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("partial nice application")
+    }
+}
+impl std::error::Error for PartialNice {}
 
 /// Reject an exited pidfd after ownership validation; retry interrupted polls.
 fn ensure_live(pidfd: i32) -> io::Result<()> {
@@ -190,16 +226,22 @@ struct CapabilityWord {
     inheritable: u32,
 }
 
-/// Adopt the requested account IDs, clear capabilities, and signal through the inherited pidfd.
+/// Adopt account IDs, clear capabilities, and dispatch a copied control request.
 ///
 /// After the fork, the child avoids allocation, locks, and Rust cleanup. It arms a kernel SIGKILL
 /// timer before dropping account IDs, so the deadline still terminates it while stopped (PA-4),
 /// then closes inherited descriptors except the pidfd and status pipe. It clears supplementary
 /// groups, sets real, effective, and saved group and user IDs, disables retained capabilities, and
 /// verifies filesystem IDs, empty supplementary groups, and empty capability sets before
-/// signaling. A failure writes its stage and errno to the pipe and exits; the caller has no
-/// root-signal fallback.
-unsafe fn signal_child(pidfd: i32, report_fd: i32, uid: u32, gid: u32, signal: i32) -> ! {
+/// performing the action. A failure writes its stage and errno to the pipe and exits; the caller
+/// has no privileged fallback. The action receives only the pinned pidfd and copied request inputs.
+unsafe fn control_child(
+    pidfd: i32,
+    report_fd: i32,
+    uid: u32,
+    gid: u32,
+    operation: ChildOperation,
+) -> ! {
     arm_child_deadline(report_fd, 250_000_000);
     restrict_child_fds(pidfd, report_fd);
     if libc::setgroups(0, std::ptr::null()) != 0 {
@@ -274,6 +316,12 @@ unsafe fn signal_child(pidfd: i32, report_fd: i32, uid: u32, gid: u32, signal: i
             child_report(report_fd, 9, errno);
         }
     }
+    let signal = match operation {
+        ChildOperation::Signal(signal) => signal,
+        ChildOperation::Nice(identity, nice) => {
+            crate::process_nice::nice_child(pidfd, report_fd, identity, uid, nice);
+        }
+    };
     if libc::syscall(
         libc::SYS_pidfd_send_signal,
         pidfd,
@@ -352,7 +400,7 @@ unsafe fn restrict_child_fds(pidfd: i32, report_fd: i32) {
 }
 
 /// Write one fixed-size status record atomically, then exit without Rust cleanup.
-unsafe fn child_report(fd: i32, stage: i32, errno: i32) -> ! {
+pub(crate) unsafe fn child_report(fd: i32, stage: i32, errno: i32) -> ! {
     let report = [stage, errno];
     loop {
         let count = libc::write(fd, report.as_ptr().cast(), std::mem::size_of_val(&report));

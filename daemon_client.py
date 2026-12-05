@@ -417,6 +417,16 @@ class DaemonClient:
         ) as (_, reader):
             self._receive(reader, ("process_signaled",))
 
+    def renice_process(self, instance, process, nice):
+        """Request a one-time nice change for the selected own-account process lifetime."""
+        if type(nice) is not int or not -20 <= nice <= 19:
+            raise ValueError("Nice must be between -20 and 19")
+        with self._connect(
+            "renice_process", instance=instance, pid=process.pid,
+            start_time_ticks=process.start_time_ticks, nice=nice,
+        ) as (_, reader):
+            self._receive(reader, ("process_reniced",))
+
     def get_settings(self):
         """Read the latest committed settings."""
         with self._connect("get") as (_, reader):

@@ -36,6 +36,7 @@ class FakeClient:
         self.thread_ids = []
         self.patches = []
         self.process_signals = []
+        self.nice_requests = []
         self.patch_entered = threading.Event()
         self.patch_release = threading.Event()
         self.patch_release.set()
@@ -81,6 +82,11 @@ class FakeClient:
     def signal_process(self, instance, process, signal):
         self.thread_ids.append(threading.get_ident())
         self.process_signals.append((instance, process, signal))
+
+
+    def renice_process(self, instance, process, nice):
+        self.nice_requests.append((instance, process, nice))
+        raise OSError("partial application")
 
 
 class DaemonBridgeTests(unittest.TestCase):
@@ -176,6 +182,18 @@ class DaemonBridgeTests(unittest.TestCase):
         self.assertIs(results[0], conflict)
         self.assertEqual(self.client.patches, [(1, {"features": {"enabled": True}})])
         self.assertNotEqual(self.client.thread_ids[-1], threading.get_ident())
+
+    def test_nice_action_uses_its_own_result_channel_without_replay(self):
+        partial, signals = [], []
+        self.bridge.process_nice_result.connect(partial.append)
+        self.bridge.process_signal_result.connect(signals.append)
+        self.connected()
+        process = DaemonProcess(17, 655, 2, "test", (1000,) * 4, 0, 100, 0.0)
+        self.assertTrue(self.bridge.submit_process_nice("test", process, 12))
+        self.wait_for(lambda: bool(partial))
+        self.assertIn("partial application", str(partial[0]))
+        self.assertEqual(signals, [])
+        self.assertEqual(self.client.nice_requests, [("test", process, 12)])
 
     def test_process_actions_have_distinct_results_and_no_replay(self):
         results, settings = [], []

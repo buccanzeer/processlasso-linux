@@ -5,7 +5,7 @@ import os
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QLabel, QMainWindow, QMenu, QMessageBox, QTabWidget, QTableWidget,
+    QAbstractItemView, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QTabWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -52,6 +52,7 @@ class DaemonWindow(QMainWindow):
         self._bridge.status_changed.connect(self._connection_changed)
         self._bridge.runtime_received.connect(self._show_runtime)
         self._bridge.process_signal_result.connect(self._signal_result)
+        self._bridge.process_nice_result.connect(self._nice_result)
         self._connection_changed("connecting")
         self._bridge.start()
         if start_minimized:
@@ -165,13 +166,34 @@ class DaemonWindow(QMainWindow):
         # Capture the identity before opening modal menus; the table can refresh while they are open.
         instance = self._runtime
         menu = QMenu(self)
+        renice = menu.addAction("Change current nice…")
         terminate = menu.addAction("Terminate process…")
         kill = menu.addAction("Force kill process…")
         action = menu.exec(self.processes.viewport().mapToGlobal(point))
-        if action is terminate:
+        if action is renice:
+            self._request_nice(instance, process)
+        elif action is terminate:
             self._confirm_signal(instance, process, "terminate")
         elif action is kill:
             self._confirm_signal(instance, process, "kill")
+
+    def _request_nice(self, instance, process):
+        nice, accepted = QInputDialog.getInt(
+            self, "Change current nice", f"Nice value for PID {process.pid}",
+            process.nice, -20, 19,
+        )
+        if not accepted:
+            return
+        if self._bridge.submit_process_nice(instance, process, nice):
+            self.action_status.setText(f"Nice change requested for PID {process.pid}…")
+        else:
+            self.action_status.setText("The daemon is disconnected or handling another request.")
+        self.action_status.show()
+
+    def _nice_result(self, result):
+        message = "Nice change verified." if result is None else f"Nice change incomplete. {result}"
+        self.action_status.setText(message)
+        self.action_status.show()
 
     def _confirm_signal(self, instance, process, signal):
         title = "Terminate process" if signal == "terminate" else "Force kill process"

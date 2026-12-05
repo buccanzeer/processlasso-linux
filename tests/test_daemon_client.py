@@ -143,6 +143,17 @@ class DaemonClientTests(unittest.TestCase):
         with self.assertRaises(DaemonProtocolError):
             self.client.get_settings()
 
+    def test_renice_sends_a_bounded_value_and_process_lifetime(self):
+        process = DaemonProcess(17, 237, 1, "test", (1000,) * 4, 0, 4096, 0.0)
+        with self.assertRaises(ValueError):
+            self.client.renice_process("instance", process, 20)
+        reply = self.serve(response("process_reniced"))
+        self.client.renice_process("instance", process, -5)
+        self.assertEqual(reply.get(timeout=2), {
+            "version": 1, "type": "renice_process", "instance": "instance", "pid": 17,
+            "start_time_ticks": 237, "nice": -5,
+        })
+
     def test_runtime_get_parses_process_identity_and_metrics(self):
         row = {"pid": 17, "parent_pid": 1, "start_time_ticks": 237, "comm": "demo",
                "uids": [1000, 1000, 1000, 1000], "nice": -1, "mem_rss": 4096,

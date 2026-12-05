@@ -14,6 +14,7 @@ pub mod cpu_list;
 pub mod hardware;
 pub mod local_accounts;
 mod nvml;
+pub mod process_nice;
 pub mod process_policy;
 pub mod process_sampler;
 pub mod process_signal;

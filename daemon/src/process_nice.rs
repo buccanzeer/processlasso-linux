@@ -1,0 +1,489 @@
+//! Per-thread nice control after permanently dropping to caller credentials (PLL-STATUS-001).
+//!
+//! The child validates task ownership and start times before numeric `setpriority` calls, then
+//! reads back each observed value. Because `setpriority` accepts numeric TIDs rather than pidfds,
+//! same-account PID/TID reuse between validation and a syscall remains possible. The child makes
+//! two task-directory passes, continuing after per-thread errors in the first pass so the second
+//! pass can catch threads created during it. Threads created later are outside this bounded scan.
+//! Kernel permissions and `RLIMIT_NICE` can refuse priority changes, including restoration after
+//! a raise. An incomplete result can follow successful writes, and a child deadline or other
+//! failure can leave the final state unconfirmed.
+
+use crate::process_sampler::ProcessIdentity;
+use crate::process_signal::{child_report, run_owned_process, ChildOperation, PARTIAL_NICE_STAGE};
+use std::io;
+
+/// Set observed eligible threads to `nice` in -20..=19 (PLL-STATUS-001).
+///
+/// The single-threaded root helper supplies the authenticated UID and GID. The credential-dropped
+/// child makes two bounded task passes, checking the leader and each thread's lifetime and four
+/// UIDs around numeric writes, then reads back each written nice value. `WouldBlock` reports that
+/// an error followed one or more successful writes, so application is incomplete. Other errors,
+/// including the 250ms child deadline, can leave the final state unconfirmed. The operation does
+/// not retain `CAP_SYS_NICE` or retry with root credentials.
+pub fn set_owned_process_nice(
+    identity: ProcessIdentity,
+    uid: u32,
+    gid: u32,
+    nice: i32,
+) -> io::Result<()> {
+    if !(-20..=19).contains(&nice) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nice must be in -20..=19",
+        ));
+    }
+    run_owned_process(identity, uid, gid, ChildOperation::Nice(identity, nice))
+}
+
+/// Enumerate two bounded task-directory passes with stack buffers after credential drop.
+///
+/// The pinned leader, authenticated UID, and validated nice value are copied inputs. The first
+/// pass continues after individual thread failures; the second pass checks threads created during
+/// the first. A later pass error or final leader validation failure reports the distinct partial
+/// stage if any write succeeded, indicating incomplete application. Without a successful write,
+/// the operation's errno stage is reported. The parent may still receive an unconfirmed outcome if
+/// the child deadline expires before its status record is read (PLL-STATUS-001).
+pub(crate) unsafe fn nice_child(
+    pidfd: i32,
+    report_fd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    nice: i32,
+) -> ! {
+    let mut wrote = false;
+    for pass in 0..2 {
+        let error = match apply_pass(pidfd, identity, uid, nice, &mut wrote) {
+            Ok(error) => {
+                if pass == 1 {
+                    error
+                } else {
+                    None
+                }
+            }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = error {
+            child_report(
+                report_fd,
+                if wrote { PARTIAL_NICE_STAGE } else { 17 },
+                error,
+            );
+        }
+    }
+    if let Err(error) = verify_leader(pidfd, identity, uid) {
+        child_report(
+            report_fd,
+            if wrote { PARTIAL_NICE_STAGE } else { 15 },
+            error,
+        );
+    }
+    child_report(report_fd, 0, 0)
+}
+
+/// Apply one task-directory traversal, validating individual task identities before each write.
+unsafe fn apply_pass(
+    pidfd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    nice: i32,
+    wrote: &mut bool,
+) -> Result<Option<i32>, i32> {
+    verify_leader(pidfd, identity, uid)?;
+    let path = task_path(identity.pid, None, b"");
+    let directory = libc::open(
+        path.as_ptr().cast(),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    );
+    if directory < 0 {
+        return Err(errno());
+    }
+    let result = walk_tasks(directory, pidfd, identity, uid, nice, wrote);
+    libc::close(directory);
+    result
+}
+
+/// Consume Linux dirent64 records without allocator state inherited from the parent.
+unsafe fn walk_tasks(
+    directory: i32,
+    pidfd: i32,
+    identity: ProcessIdentity,
+    uid: u32,
+    nice: i32,
+    wrote: &mut bool,
+) -> Result<Option<i32>, i32> {
+    let mut entries = [0u8; 8192];
+    let mut first_error = None;
+    loop {
+        let count = libc::syscall(
+            libc::SYS_getdents64,
+            directory,
+            entries.as_mut_ptr(),
+            entries.len(),
+        );
+        if count < 0 {
+            if errno() == libc::EINTR {
+                continue;
+            }
+            return Err(errno());
+        }
+        if count == 0 {
+            return Ok(first_error);
+        }
+        let mut offset = 0;
+        while offset < count as usize {
+            if offset + 19 > count as usize {
+                return Err(libc::EIO);
+            }
+            let length = u16::from_ne_bytes([entries[offset + 16], entries[offset + 17]]) as usize;
+            if length < 20 || offset + length > count as usize {
+                return Err(libc::EIO);
+            }
+            let name = &entries[offset + 19..offset + length];
+            let end = name.iter().position(|byte| *byte == 0).ok_or(libc::EIO)?;
+            if let Some(tid) = decimal(&name[..end]).and_then(|value| u32::try_from(value).ok()) {
+                if tid > 0 && tid <= i32::MAX as u32 {
+                    match apply_thread(pidfd, identity, tid, uid, nice, wrote) {
+                        Err(libc::ENOENT | libc::ESRCH) => {}
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                        Ok(()) => {}
+                    }
+                }
+            }
+            offset += length;
+        }
+    }
+}
+
+/// Check one observed thread twice around its write and verify the resulting nice value.
+unsafe fn apply_thread(
+    pidfd: i32,
+    identity: ProcessIdentity,
+    tid: u32,
+    uid: u32,
+    nice: i32,
+    wrote: &mut bool,
+) -> Result<(), i32> {
+    let start = task_identity(identity.pid, tid, uid)?;
+    verify_leader(pidfd, identity, uid)?;
+    if task_identity(identity.pid, tid, uid)? != start {
+        return Err(libc::ESRCH);
+    }
+    // This is the final proc check before the numeric syscall; a same-account reuse race remains.
+    if libc::setpriority(libc::PRIO_PROCESS, tid, nice) != 0 {
+        return Err(errno());
+    }
+    *wrote = true;
+    if task_identity(identity.pid, tid, uid)? != start {
+        return Err(libc::ESRCH);
+    }
+    *libc::__errno_location() = 0;
+    let actual = libc::getpriority(libc::PRIO_PROCESS, tid);
+    let error = errno();
+    if error != 0 {
+        return Err(error);
+    }
+    if task_identity(identity.pid, tid, uid)? != start {
+        return Err(libc::ESRCH);
+    }
+    if actual != nice {
+        return Err(libc::EIO);
+    }
+    Ok(())
+}
+
+/// Require a live pinned leader with the original start ticks and all four authenticated UIDs.
+unsafe fn verify_leader(pidfd: i32, identity: ProcessIdentity, uid: u32) -> Result<(), i32> {
+    let mut descriptor = libc::pollfd {
+        fd: pidfd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        match libc::poll(&mut descriptor, 1, 0) {
+            0 => break,
+            result if result > 0 => return Err(libc::ESRCH),
+            _ if errno() == libc::EINTR => continue,
+            _ => return Err(errno()),
+        }
+    }
+    if task_identity(identity.pid, identity.pid, uid)? != identity.start_time_ticks {
+        return Err(libc::ESRCH);
+    }
+    Ok(())
+}
+
+/// Read a task's stat/start ticks and status UIDs, rejecting zombies and mixed credentials.
+unsafe fn task_identity(pid: u32, tid: u32, uid: u32) -> Result<u64, i32> {
+    let start = task_start(pid, tid)?;
+    let mut data = [0u8; 8192];
+    let count = read_proc(&task_path(pid, Some(tid), b"/status"), &mut data)?;
+    let line = data[..count]
+        .split(|byte| *byte == b'\n')
+        .find(|line| line.starts_with(b"Uid:"))
+        .ok_or(libc::EIO)?;
+    let mut ids = line[4..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    for _ in 0..4 {
+        if decimal(ids.next().ok_or(libc::EIO)?) != Some(u64::from(uid)) {
+            return Err(libc::EPERM);
+        }
+    }
+    if ids.next().is_some() {
+        return Err(libc::EIO);
+    }
+    if task_start(pid, tid)? != start {
+        return Err(libc::ESRCH);
+    }
+    Ok(start)
+}
+
+/// Read numeric task ID, live state and start ticks without allocating.
+unsafe fn task_start(pid: u32, tid: u32) -> Result<u64, i32> {
+    let mut data = [0u8; 8192];
+    let count = read_proc(&task_path(pid, Some(tid), b"/stat"), &mut data)?;
+    let pid_end = data[..count]
+        .iter()
+        .position(|byte| *byte == b' ')
+        .ok_or(libc::EIO)?;
+    if decimal(&data[..pid_end]) != Some(u64::from(tid)) {
+        return Err(libc::ESRCH);
+    }
+    let closing = data[..count]
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .ok_or(libc::EIO)?;
+    let fields = &data[closing + 1..count];
+    let mut fields = fields
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = fields.next().ok_or(libc::EIO)?;
+    if state == b"Z" || state == b"X" || state == b"x" {
+        return Err(libc::ESRCH);
+    }
+    let start = decimal(fields.nth(18).ok_or(libc::EIO)?).ok_or(libc::EIO)?;
+    Ok(start)
+}
+
+/// Read a bounded proc record with EINTR retries and an explicit truncation error.
+unsafe fn read_proc(path: &[u8; 96], data: &mut [u8]) -> Result<usize, i32> {
+    let fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return Err(errno());
+    }
+    let mut used = 0;
+    let result = loop {
+        if used == data.len() {
+            break Err(libc::EOVERFLOW);
+        }
+        let count = libc::read(fd, data[used..].as_mut_ptr().cast(), data.len() - used);
+        if count == 0 {
+            break Ok(used);
+        }
+        if count < 0 {
+            if errno() == libc::EINTR {
+                continue;
+            }
+            break Err(errno());
+        }
+        used += count as usize;
+    };
+    libc::close(fd);
+    result
+}
+
+/// Build a NUL-terminated proc task path from bounded numeric IDs and a constant suffix.
+fn task_path(pid: u32, tid: Option<u32>, suffix: &[u8]) -> [u8; 96] {
+    let mut path = [0; 96];
+    let mut used = 0;
+    let pid_text = number(pid);
+    for part in [
+        b"/proc/".as_slice(),
+        pid_text.as_slice(),
+        b"/task".as_slice(),
+    ] {
+        // Zero padding terminates the fixed-size decimal text.
+        for byte in part.iter().copied().take_while(|byte| *byte != 0) {
+            path[used] = byte;
+            used += 1;
+        }
+    }
+    if let Some(tid) = tid {
+        path[used] = b'/';
+        used += 1;
+        for byte in number(tid).into_iter().take_while(|byte| *byte != 0) {
+            path[used] = byte;
+            used += 1;
+        }
+    }
+    for byte in suffix {
+        path[used] = *byte;
+        used += 1;
+    }
+    path
+}
+
+/// Render one u32 without allocation; trailing zero bytes terminate the decimal text.
+fn number(value: u32) -> [u8; 11] {
+    let mut reversed = [0; 10];
+    let mut value = value;
+    let mut length = 0;
+    loop {
+        reversed[length] = b'0' + (value % 10) as u8;
+        length += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let mut result = [0; 11];
+    for index in 0..length {
+        result[index] = reversed[length - index - 1];
+    }
+    result
+}
+
+/// Parse a nonempty ASCII decimal field with checked overflow.
+fn decimal(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    bytes.iter().try_fold(0u64, |value, byte| {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value.checked_mul(10)?.checked_add(u64::from(*byte - b'0'))
+    })
+}
+
+/// Read the current thread-local syscall errno without allocating.
+unsafe fn errno() -> i32 {
+    *libc::__errno_location()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Proc parsers identify this live thread and reject another account (PLL-STATUS-001).
+    #[test]
+    fn current_thread_identity_and_owner() {
+        let pid = std::process::id();
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        let uid = unsafe { libc::getuid() };
+        assert!(unsafe { task_identity(pid, tid, uid) }.unwrap() > 0);
+        assert_eq!(
+            unsafe { task_identity(pid, tid, uid.wrapping_add(1)) },
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            &task_path(123, Some(456), b"/stat")[..24],
+            b"/proc/123/task/456/stat\0"
+        );
+    }
+
+    /// Range validation precedes forking or account operations.
+    #[test]
+    fn rejects_invalid_nice() {
+        let identity = ProcessIdentity {
+            pid: std::process::id(),
+            start_time_ticks: 1,
+        };
+        for nice in [-21, 20] {
+            assert_eq!(
+                set_owned_process_nice(identity, 1, 1, nice)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    /// Exercise multi-thread writes under explicitly mapped namespace root, never host root.
+    ///
+    /// Requires nonzero UID/GID mappings, allowed setgroups, and /usr/bin/python3; each target
+    /// thread remains live while the credential-dropped helper applies and verifies nice 5.
+    #[test]
+    #[ignore = "requires mapped user-namespace root, nonzero IDs, setgroups permission, python3"]
+    fn mapped_root_sets_all_threads() {
+        use std::os::unix::process::CommandExt;
+        fn mapped_id(path: &str) -> u32 {
+            let text = std::fs::read_to_string(path).unwrap();
+            let rows: Vec<Vec<u32>> = text
+                .lines()
+                .map(|line| {
+                    line.split_whitespace()
+                        .map(|word| word.parse().unwrap())
+                        .collect()
+                })
+                .collect();
+            assert!(rows.iter().any(|row| row[0] == 0 && row[1] != 0));
+            rows.iter()
+                .find_map(|row| {
+                    let id = row[0].max(1);
+                    (u64::from(id) < u64::from(row[0]) + u64::from(row[2])).then_some(id)
+                })
+                .expect("nonzero mapped account ID")
+        }
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let uid = mapped_id("/proc/self/uid_map");
+        let gid = mapped_id("/proc/self/gid_map");
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .args(["-c", "import os,resource,threading,time; os.setpriority(os.PRIO_PROCESS,0,0); resource.setrlimit(resource.RLIMIT_NICE,(0,0)); [threading.Thread(target=time.sleep,args=(60,),daemon=True).start() for _ in range(3)]; time.sleep(60)"])
+            .uid(uid).gid(gid).spawn().unwrap();
+        let result = (|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let path = format!("/proc/{}/task", child.id());
+            loop {
+                if std::fs::read_dir(&path).unwrap().count() >= 4 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "target did not create threads"
+                );
+                std::thread::yield_now();
+            }
+            let identity = crate::process_sampler::LinuxProcessSampler::system()
+                .unwrap()
+                .owned_live_identity(child.id(), uid)
+                .unwrap();
+            set_owned_process_nice(identity, uid, gid, 5)?;
+            for task in std::fs::read_dir(&path).unwrap() {
+                let tid: u32 = task.unwrap().file_name().to_str().unwrap().parse().unwrap();
+                assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) }, 5);
+            }
+            // The directory leader precedes its siblings: its denied priority increase must
+            // still permit later siblings to be written and produce a typed partial result.
+            assert_eq!(
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, child.id(), 10) },
+                0
+            );
+            assert_eq!(
+                set_owned_process_nice(identity, uid, gid, 8)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                unsafe { libc::getpriority(libc::PRIO_PROCESS, child.id()) },
+                10
+            );
+            for task in std::fs::read_dir(&path).unwrap() {
+                let tid: u32 = task.unwrap().file_name().to_str().unwrap().parse().unwrap();
+                if tid != child.id() {
+                    assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) }, 8);
+                }
+            }
+            Ok::<(), io::Error>(())
+        })();
+        let _ = child.kill();
+        let _ = child.wait();
+        result.unwrap();
+    }
+}

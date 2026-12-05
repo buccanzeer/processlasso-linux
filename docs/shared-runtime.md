@@ -9,7 +9,7 @@ and legacy cutover are pending. Sampling continues while all clients are disconn
 The daemon accepts newline-delimited JSON version 1 on a local Unix socket. Each request is one
 JSON object followed by `\n`, with `version: 1` and a `type` selecting the request. Settings use
 `get`, `subscribe`, and `patch`. The runtime also accepts `get_runtime`, `subscribe_runtime`,
-`register_game`, and `signal_process`.
+`register_game`, `signal_process`, and `renice_process`.
 Requests are limited to 1 MiB excluding the newline. Responses are newline-delimited JSON and
 include a version and response type. Unsupported versions, malformed requests, oversized input,
 and unauthorized peers receive protocol errors.
@@ -220,6 +220,20 @@ so a stopped worker cannot indefinitely stall other requests. The kernel checks 
 recycled PID from receiving the request. Processes can change their credentials after the userspace
 ownership check, so kernel signal permission is the final authority at delivery.
 [Linux pidfd_send_signal](https://www.kernel.org/pub/linux/docs/man-pages/book/man-pages-6.16.pdf#page=662)
+
+Select **Change current nice** to request a one-time value from −20 through 19 for the process's
+eligible threads. The same authenticated process identity is required by `renice_process`, which
+accepts an integer `nice` and returns `process_reniced` after verification. The worker checks the
+leader and individual thread identities and applies the request under the enrolled account's
+ordinary Linux permissions. Lower numerical nice values can be refused by Linux when the target's
+priority limit does not permit them. A reported partial change means some threads were updated.
+An unconfirmed result can also leave some threads changed. The desktop never automatically retries
+either result. [Linux setpriority](https://man7.org/linux/man-pages/man2/setpriority.2.html)
+
+Linux's nice syscall uses numeric thread IDs. The helper checks the sampled lifetime and reads
+live identity and ownership before a write. A narrow race remains if a thread exits or changes
+credentials between those checks and the syscall. The kernel checks permission under the requesting
+account's dropped credentials. [Linux per-thread scheduling](https://man7.org/linux/man-pages/man7/sched.7.html)
 
 Standalone development mode can display samples and edit settings. Process actions require the
 system service and helper. The desktop never automatically retries a signal when its result is

@@ -23,7 +23,7 @@ use processlasso_daemon::{
     local_accounts::{enrolled_accounts, ENROLLMENT_GROUP},
     process_sampler::ProcessIdentity,
     process_signal::ProcessSignal,
-    scheduler_helper::request_process_signal,
+    scheduler_helper::{request_process_action, ProcessOperation},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -260,6 +260,14 @@ enum Request {
         start_time_ticks: u64,
         signal: ProcessSignal,
     },
+    #[serde(rename = "renice_process")]
+    ReniceProcess {
+        version: u32,
+        instance: String,
+        pid: u32,
+        start_time_ticks: u64,
+        nice: i32,
+    },
     #[serde(rename = "patch")]
     Patch {
         version: u32,
@@ -309,7 +317,8 @@ fn connection(
             | Request::GetRuntime { version }
             | Request::SubscribeRuntime { version }
             | Request::RegisterGame { version, .. }
-            | Request::SignalProcess { version, .. } => *version,
+            | Request::SignalProcess { version, .. }
+            | Request::ReniceProcess { version, .. } => *version,
         };
         if version != 1 {
             stream.write_all(&error("unsupported_version", "protocol version must be 1"))?;
@@ -359,14 +368,36 @@ fn connection(
             }
             continue;
         }
-        if let Request::SignalProcess {
-            instance,
-            pid,
-            start_time_ticks,
-            signal,
-            ..
-        } = request
-        {
+        let action = match &request {
+            Request::SignalProcess {
+                instance,
+                pid,
+                start_time_ticks,
+                signal,
+                ..
+            } => Some((
+                instance,
+                *pid,
+                *start_time_ticks,
+                ProcessOperation::Signal(*signal),
+                "process_signaled",
+            )),
+            Request::ReniceProcess {
+                instance,
+                pid,
+                start_time_ticks,
+                nice,
+                ..
+            } => Some((
+                instance,
+                *pid,
+                *start_time_ticks,
+                ProcessOperation::Nice(*nice),
+                "process_reniced",
+            )),
+            _ => None,
+        };
+        if let Some((instance, pid, start_time_ticks, operation, reply)) = action {
             let identity = ProcessIdentity {
                 pid,
                 start_time_ticks,
@@ -376,25 +407,31 @@ fn connection(
                     "process_action_unavailable",
                     "process actions require the system helper",
                 )
-            } else if !runtime.authorize_process(&instance, identity, peer.uid) {
+            } else if !runtime.authorize_process(instance, identity, peer.uid) {
                 error(
                     "process_action_denied",
                     "process selection is stale or is not owned by your account",
                 )
             } else {
-                match request_process_signal(peer.uid, identity, signal) {
-                    Ok(()) => Arc::new(b"{\"version\":1,\"type\":\"process_signaled\"}\n".to_vec()),
+                match request_process_action(peer.uid, identity, operation) {
+                    Ok(()) => {
+                        Arc::new(format!("{{\"version\":1,\"type\":\"{reply}\"}}\n").into_bytes())
+                    }
                     Err(err) => match err.kind() {
                         io::ErrorKind::PermissionDenied => error(
                             "process_action_denied",
-                            "process is unavailable or is not owned by your account",
+                            "ownership changed or Linux refused the requested process action",
                         ),
                         io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
                             error("invalid_process_action", "invalid process action")
                         }
+                        io::ErrorKind::WouldBlock => error(
+                            "process_action_partial",
+                            "some thread writes succeeded before the full action could be verified",
+                        ),
                         _ => error(
                             "process_action_unavailable",
-                            "the helper could not confirm the process action",
+                            "the helper could not confirm the full process action",
                         ),
                     },
                 }
@@ -478,7 +515,8 @@ fn connection(
             Request::GetRuntime { .. }
             | Request::SubscribeRuntime { .. }
             | Request::RegisterGame { .. }
-            | Request::SignalProcess { .. } => unreachable!(),
+            | Request::SignalProcess { .. }
+            | Request::ReniceProcess { .. } => unreachable!(),
         }
     }
 }

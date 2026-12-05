@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import select
 import signal
 import socket
 import subprocess
@@ -174,6 +175,59 @@ def signal_checks(alice, bob, service_gid, users_gid, directory):
         assert foreign.wait(timeout=3) == -signal.SIGKILL
 
 
+def renice_checks(alice, bob, service_gid, users_gid):
+    """Check verified multicore writes, kernel denial, and a real partial result."""
+    program = """
+import os, resource, threading, time
+os.setpriority(os.PRIO_PROCESS, 0, 0)
+resource.setrlimit(resource.RLIMIT_NICE, (0, 0))
+ready = threading.Event()
+def worker():
+    ready.set()
+    time.sleep(20)
+threading.Thread(target=worker, daemon=True).start()
+ready.wait()
+os.setpriority(os.PRIO_PROCESS, 0, 15)
+print("ready", flush=True)
+time.sleep(20)
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", program], user=alice, group=service_gid, extra_groups=[],
+        stdout=subprocess.PIPE, text=True,
+    ) as target:
+        try:
+            assert select.select([target.stdout], [], [], 4)[0], "nice fixture failed to start"
+            assert target.stdout.readline() == "ready\n"
+            tids = [int(entry.name) for entry in Path(f"/proc/{target.pid}/task").iterdir()]
+            assert len(tids) == 2
+
+            def change_to(nice):
+                def issue(client):
+                    instance, process = select_process(client, target.pid)
+                    client.renice_process(instance, process, nice)
+                    return True
+                return issue
+
+            result = perform_as(bob, users_gid, change_to(18))
+            assert result == {"rejected": "process_action_denied"}, result
+            assert all(os.getpriority(os.PRIO_PROCESS, tid) < 18 for tid in tids)
+
+            result = perform_as(alice, service_gid, change_to(12))
+            assert result == {"rejected": "process_action_partial"}, result
+            assert sorted(os.getpriority(os.PRIO_PROCESS, tid) for tid in tids) == [12, 15]
+
+            result = perform_as(alice, service_gid, change_to(18))
+            assert result is True, result
+            assert all(os.getpriority(os.PRIO_PROCESS, tid) == 18 for tid in tids)
+
+            result = perform_as(alice, service_gid, change_to(10))
+            assert result == {"rejected": "process_action_denied"}, result
+            assert all(os.getpriority(os.PRIO_PROCESS, tid) == 18 for tid in tids)
+        finally:
+            target.terminate()
+            target.wait(timeout=4)
+
+
 def perform_as(uid, gid, operation):
     reader, writer = os.pipe()
     pid = os.fork()
@@ -258,6 +312,7 @@ def run(binary, helper=None):
                     SOCKET.chmod(0o666)
                     if helper:
                         signal_checks(alice, bob, service_gid, users_gid, directory)
+                        renice_checks(alice, bob, service_gid, users_gid)
                         status = Path(f"/proc/{helper_pid}/status").read_text()
                         capability_line = next(line for line in status.splitlines() if line.startswith("CapEff:"))
                         assert int(capability_line.split()[1], 16) == (1 << 6) | (1 << 7)
@@ -269,6 +324,7 @@ def run(binary, helper=None):
                     assert SOCKET.stat().st_ino == inode and SOCKET.stat().st_mode & 0o777 == 0o666
     if helper:
         print("Helper signaled owned processes and rejected stale, foreign, and unenrolled requests.")
+        print("Nice changes covered two live threads, a partial application, and Linux priority-limit denial.")
     print("Root-owned listener survived daemon restart. Non-root runtime preserved settings and enforced local enrollment.")
 
 

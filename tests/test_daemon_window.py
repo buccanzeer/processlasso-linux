@@ -7,7 +7,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
 from daemon_client import (
     DaemonGame, DaemonHardware, DaemonProcess, DaemonScheduler, RuntimeSnapshot,
@@ -23,12 +23,14 @@ class FakeBridge(QObject):
     status_changed = pyqtSignal(str)
     settings_result = pyqtSignal(object)
     process_signal_result = pyqtSignal(object)
+    process_nice_result = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
         self.stopped = False
         self.requests = []
         self.process_requests = []
+        self.nice_requests = []
 
     def start(self):
         self.status_changed.emit("connected")
@@ -38,6 +40,10 @@ class FakeBridge(QObject):
 
     def submit_process_signal(self, instance, process, signal):
         self.process_requests.append((instance, process, signal))
+        return True
+
+    def submit_process_nice(self, instance, process, nice):
+        self.nice_requests.append((instance, process, nice))
         return True
 
     def submit_settings(self, revision, changes):
@@ -131,6 +137,14 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(self.bridge.process_requests, [("old", process, "terminate")])
         self.bridge.process_signal_result.emit(PermissionError("Stale process selection"))
         self.assertIn("Stale process selection", self.window.action_status.text())
+
+    def test_current_nice_uses_the_captured_selection_and_reports_partial_results(self):
+        process = DaemonProcess(54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5)
+        with mock.patch.object(QInputDialog, "getInt", return_value=(12, True)):
+            self.window._request_nice("instance", process)
+        self.assertEqual(self.bridge.nice_requests, [("instance", process, 12)])
+        self.bridge.process_nice_result.emit(OSError("some threads changed"))
+        self.assertIn("some threads changed", self.window.action_status.text())
 
     def test_shared_startup_uses_no_legacy_backend(self):
         for argv, installed in [

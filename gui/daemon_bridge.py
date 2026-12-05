@@ -30,6 +30,7 @@ class DaemonBridge(QObject):
     status_changed = pyqtSignal(str)
     settings_result = pyqtSignal(object)
     process_signal_result = pyqtSignal(object)
+    process_nice_result = pyqtSignal(object)
 
     def __init__(self, client=None, parent=None):
         """Accept an injectable DaemonClient and optional Qt parent."""
@@ -97,6 +98,10 @@ class DaemonBridge(QObject):
         """Queue a signal for an immutable daemon process selection."""
         return self._submit("process", instance, process, signal)
 
+    def submit_process_nice(self, instance, process, nice):
+        """Queue a nice change for an immutable daemon process selection."""
+        return self._submit("nice", instance, process, nice)
+
     def _submit(self, kind, *arguments):
         """Accept one request only while both streams are connected."""
         with self._condition:
@@ -161,8 +166,10 @@ class DaemonBridge(QObject):
             try:
                 if kind == "settings":
                     result = self._client.patch_settings(*arguments)
-                else:
+                elif kind == "process":
                     result = self._client.signal_process(*arguments)
+                else:
+                    result = self._client.renice_process(*arguments)
             except Exception as exc:
                 result = exc
             with self._condition:
@@ -192,5 +199,9 @@ class DaemonBridge(QObject):
             self.runtime_received.emit(latest["runtime"])
         if not self._stop.is_set() and result is not None:
             kind, value = result
-            output = self.settings_result if kind == "settings" else self.process_signal_result
+            output = {
+                "settings": self.settings_result,
+                "process": self.process_signal_result,
+                "nice": self.process_nice_result,
+            }[kind]
             output.emit(value)
