@@ -91,6 +91,8 @@ pub struct OwnedThreads {
 }
 
 struct ProcessBaseline {
+    cpu_sample_seconds: Option<f64>,
+    cpu_contiguous: bool,
     ticks: u64,
     at: Instant,
     comm: String,
@@ -155,6 +157,18 @@ impl LinuxProcessSampler {
         gpu: &BTreeMap<u32, GpuProcessSample>,
     ) -> io::Result<Vec<ProcessSample>> {
         self.sample_at(Instant::now(), Some(gpu))
+    }
+
+    /// Valid monotonic CPU interval for this scan's exact lifetime (PLL-STATUS-001).
+    pub fn cpu_sample_seconds(&self, identity: ProcessIdentity) -> Option<f64> {
+        self.previous.get(&identity)?.cpu_sample_seconds
+    }
+
+    /// Break CPU continuity after a failed scan while preserving published metrics semantics.
+    pub fn invalidate_cpu_intervals(&mut self) {
+        for baseline in self.previous.values_mut() {
+            baseline.cpu_contiguous = false;
+        }
     }
 
     /// Read a live PID identity only when all four Linux UIDs match the requested owner.
@@ -367,6 +381,11 @@ impl LinuxProcessSampler {
                 continue;
             };
             let previous = self.previous.get(&stat.identity);
+            let cpu_sample_seconds = previous.and_then(|old| {
+                let elapsed = now.checked_duration_since(old.at)?.as_secs_f64();
+                (old.cpu_contiguous && elapsed > 0.0 && stat.cpu_ticks >= old.ticks)
+                    .then_some(elapsed)
+            });
             let cpu_percent = previous.map_or(0.0, |old| {
                 let elapsed = now
                     .checked_duration_since(old.at)
@@ -391,6 +410,8 @@ impl LinuxProcessSampler {
             next.insert(
                 stat.identity,
                 ProcessBaseline {
+                    cpu_sample_seconds,
+                    cpu_contiguous: true,
                     ticks: stat.cpu_ticks,
                     at: now,
                     comm: stat.comm.clone(),
@@ -922,6 +943,40 @@ mod tests {
         )
         .unwrap();
         assert!(sampler.sample().unwrap()[0].name.is_none());
+    }
+
+    /// ProBalance interval validity excludes startup, failed scans, rollback, and reused PIDs.
+    #[test]
+    fn cpu_policy_intervals_require_contiguous_valid_counter_samples() {
+        let (fixture, mut sampler) = Fixture::new();
+        let now = Instant::now();
+        fixture.process(42, 100, 20);
+        let id = sampler.sample_at(now, None).unwrap()[0].identity;
+        assert_eq!(sampler.cpu_sample_seconds(id), None);
+        fixture.process(42, 100, 120);
+        sampler
+            .sample_at(now + Duration::from_secs(1), None)
+            .unwrap();
+        assert_eq!(sampler.cpu_sample_seconds(id), Some(1.0));
+        sampler.invalidate_cpu_intervals();
+        fixture.process(42, 100, 320);
+        let sample = sampler
+            .sample_at(now + Duration::from_secs(3), None)
+            .unwrap();
+        assert_eq!(sample[0].cpu_percent, 100.0);
+        assert_eq!(sampler.cpu_sample_seconds(id), None);
+        fixture.process(42, 100, 10);
+        sampler
+            .sample_at(now + Duration::from_secs(4), None)
+            .unwrap();
+        assert_eq!(sampler.cpu_sample_seconds(id), None);
+        fixture.process(42, 101, 1000);
+        let new_id = sampler
+            .sample_at(now + Duration::from_secs(5), None)
+            .unwrap()[0]
+            .identity;
+        assert_eq!(sampler.cpu_sample_seconds(new_id), None);
+        assert_eq!(sampler.cpu_sample_seconds(id), None);
     }
 
     /// Current GPU observations require an identical predecessor, including after PID reuse.

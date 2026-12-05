@@ -19,6 +19,7 @@ use processlasso_daemon::{
     io_policy_state::IoPolicyLedger,
     manual_overrides::PolicyField,
     nice_policy_state::NicePolicyLedger,
+    probalance::{ProBalanceSettings, ProBalanceTimers, TemporaryNiceAdjustment},
     process_nice::{
         MAX_CONDITIONAL_AFFINITY_WRITES, MAX_CONDITIONAL_IO_WRITES, MAX_CONDITIONAL_NICE_WRITES,
     },
@@ -61,6 +62,7 @@ pub(crate) struct PolicyPass<'a> {
     pub game_members: &'a HashSet<ProcessIdentity>,
     pub games_verified: bool,
     pub controls: &'a ProcessControls,
+    pub probalance: &'a ProBalanceSettings,
 }
 
 #[derive(Default)]
@@ -77,6 +79,7 @@ struct Candidate<'a> {
     io: Option<(u8, u8)>,
     affinity: AffinityDemand<'a>,
     nice: Option<&'a NicePolicy>,
+    adjustment: Option<TemporaryNiceAdjustment>,
     track_io: bool,
     track_affinity: bool,
     track_nice: bool,
@@ -97,6 +100,7 @@ pub(crate) struct AutomaticPolicy {
     last: Option<(u32, u64)>,
     progress: HashMap<Scope, ThreadProgress>,
     next_error_report: Instant,
+    probalance: ProBalanceTimers,
 }
 
 impl AutomaticPolicy {
@@ -119,6 +123,7 @@ impl AutomaticPolicy {
             last: None,
             progress: HashMap::new(),
             next_error_report: Instant::now(),
+            probalance: ProBalanceTimers::default(),
         };
         (controls, automatic)
     }
@@ -138,6 +143,40 @@ impl AutomaticPolicy {
     }
 
     fn reconcile_once(&mut self, pass: &PolicyPass<'_>) -> io::Result<()> {
+        // Timers advance for every successful sample page, independently of process rotation.
+        self.probalance.begin_scan();
+        let adjustments: HashMap<_, _> = pass
+            .samples
+            .iter()
+            .filter_map(|sample| {
+                let uid = *pass.owners.get(&sample.identity)?;
+                let eligible = pass.allowed.contains(&uid)
+                    && pass.games_verified
+                    && !pass.game_members.contains(&sample.identity)
+                    && !pass
+                        .controls
+                        .has_override(uid, sample.identity, PolicyField::Nice)
+                    && sample.identity.pid != std::process::id()
+                    && !pass
+                        .probalance
+                        .exempt(sample.name.as_deref().unwrap_or(&sample.comm));
+                self.probalance
+                    .tick(
+                        uid,
+                        sample.identity,
+                        sample.cpu_percent,
+                        pass.sampler.cpu_sample_seconds(sample.identity),
+                        eligible,
+                        pass.probalance,
+                    )
+                    .map(|value| ((uid, sample.identity), value))
+            })
+            .collect();
+        self.probalance.finish_scan(|uid, identity| {
+            pass.allowed.contains(&uid)
+                && (pass.owners.get(&identity) == Some(&uid)
+                    || pass.sampler.may_still_be_live(identity, uid))
+        });
         if !pass.controls.can_reconcile_automatic()
             || (self.io.is_none() && self.affinity.is_none() && self.nice.is_none())
         {
@@ -221,11 +260,13 @@ impl AutomaticPolicy {
             } else {
                 None
             };
+            let adjustment = nice.as_ref().and_then(|_| adjustments.get(&scope).copied());
             let track_nice = tracked_nice.contains(&scope);
             let track_io = tracked_io.contains(&scope);
             let track_affinity = tracked_affinity.contains(&scope);
             let needs_visit = io_target.is_some()
                 || nice_target.is_some()
+                || adjustment.is_some()
                 || track_nice
                 || track_io
                 || track_affinity
@@ -238,6 +279,7 @@ impl AutomaticPolicy {
                 io: io_target,
                 affinity: affinity_demand,
                 nice: nice_target,
+                adjustment,
                 track_nice,
                 track_io,
                 track_affinity,
@@ -273,7 +315,8 @@ impl AutomaticPolicy {
             .controls
             .has_override(uid, identity, PolicyField::Affinity);
         let manual_nice = pass.controls.has_override(uid, identity, PolicyField::Nice);
-        let nice_active = candidate.nice.is_some() || candidate.track_nice;
+        let nice_active =
+            candidate.nice.is_some() || candidate.adjustment.is_some() || candidate.track_nice;
         let io_active = candidate.io.is_some() || candidate.track_io;
         let affinity_active = candidate.track_affinity
             || matches!(
@@ -422,7 +465,13 @@ fn reconcile_nice(
     } else {
         None
     };
-    let writes = ledger.reconcile(uid, identity, threads, candidate.nice)?;
+    let writes = ledger.reconcile_with_adjustment(
+        uid,
+        identity,
+        threads,
+        candidate.nice,
+        candidate.adjustment,
+    )?;
     if !writes.is_empty() {
         request_process_action(uid, identity, ProcessOperation::ConditionalNice(writes))?;
     }

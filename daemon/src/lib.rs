@@ -21,6 +21,7 @@ pub mod manual_overrides;
 pub mod nice_policy_state;
 mod nvml;
 mod private_state;
+pub mod probalance;
 pub mod process_nice;
 pub mod process_policy;
 pub mod process_sampler;

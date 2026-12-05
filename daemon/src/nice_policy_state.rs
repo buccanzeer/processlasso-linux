@@ -5,6 +5,7 @@
 //! third-party changes rebase the active rule, and ten corrections suppress an unchanged rule.
 //! Removing a rule restores only values that still match owned intent. The shared journal owns boot
 //! and identity validation, atomic replacement, and uncertain-save handling.
+use crate::probalance::TemporaryNiceAdjustment;
 use crate::process_nice::{ConditionalNiceWrite, MAX_CONDITIONAL_NICE_WRITES};
 use crate::process_policy::NicePolicy;
 use crate::process_sampler::{OwnedThreads, ProcessIdentity};
@@ -27,6 +28,11 @@ struct Record {
     expected: i32,
     target: i32,
     rule: Option<NicePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adjustment: Option<TemporaryNiceAdjustment>,
+    /// Corroborated temporary target while its replacement is still pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_from: Option<i32>,
     attempts: u8,
     confirmed: bool,
     suppressed: bool,
@@ -46,14 +52,12 @@ impl ThreadRecord for Record {
             && nice(self.expected)
             && nice(self.target)
             && self.rule.as_ref().is_none_or(valid_policy)
-            && self.target
-                == self
-                    .rule
-                    .as_ref()
-                    .map_or(self.original, |rule| target(rule, self.original))
+            && self.adjustment.is_none_or(TemporaryNiceAdjustment::valid)
+            && self.recovery_from.is_none_or(nice)
+            && self.target == effective_target(self.rule.as_ref(), self.adjustment, self.original)
             && self.attempts <= MAX_DRIFT_CORRECTIONS
             && (!self.confirmed || self.expected == self.target)
-            && (!self.suppressed || self.rule.is_some())
+            && (!self.suppressed || self.rule.is_some() || self.adjustment.is_some())
     }
 }
 
@@ -113,8 +117,27 @@ impl NicePolicyLedger {
         threads: &OwnedThreads,
         desired: Option<&NicePolicy>,
     ) -> io::Result<Vec<ConditionalNiceWrite>> {
+        self.reconcile_with_adjustment(uid, leader, threads, desired, None)
+    }
+
+    /// Compose PLL-STATUS-001 temporary demand over the current saved rule and one baseline.
+    /// Pending recovery remains journaled across denied helper writes and daemon restarts.
+    pub fn reconcile_with_adjustment(
+        &mut self,
+        uid: u32,
+        leader: ProcessIdentity,
+        threads: &OwnedThreads,
+        desired: Option<&NicePolicy>,
+        adjustment: Option<TemporaryNiceAdjustment>,
+    ) -> io::Result<Vec<ConditionalNiceWrite>> {
         self.journal.check_writable()?;
         validate_observations(uid, leader, threads, desired)?;
+        if adjustment.is_some_and(|value| !value.valid()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid temporary nice adjustment",
+            ));
+        }
         let mut next = self.journal.state.clone();
         let observed: HashSet<_> = threads
             .observations
@@ -126,7 +149,8 @@ impl NicePolicyLedger {
                 .retain(|row| row.owner() != (uid, leader) || observed.contains(&row.thread));
         }
         // Infer only from preexisting ownership, so new untouched rows cannot bootstrap each other.
-        let inherited = inherited_baselines(&next.records, uid, leader, desired, threads);
+        let inherited =
+            inherited_baselines(&next.records, uid, leader, desired, adjustment, threads);
         let mut owned = HashMap::new();
         next.records.retain(|row| {
             if row.owner() == (uid, leader) {
@@ -140,25 +164,51 @@ impl NicePolicyLedger {
         for observation in &threads.observations {
             let actual = observation.nice;
             let mut record = owned.remove(&observation.identity);
-            let changed = record
+            if record.is_none() {
+                if let Some((values, temporary)) = inherited.get(&actual) {
+                    if values.len() != 1 {
+                        continue;
+                    }
+                    let original = *values.iter().next().unwrap();
+                    record = Some(Record {
+                        uid,
+                        leader,
+                        thread: observation.identity,
+                        original,
+                        expected: actual,
+                        target: original,
+                        rule: None,
+                        adjustment: None,
+                        recovery_from: temporary.then_some(actual),
+                        attempts: 0,
+                        confirmed: false,
+                        suppressed: false,
+                    });
+                }
+            }
+            let rule_changed = record
                 .as_ref()
                 .is_some_and(|row| row.rule.as_ref() != desired);
             let mut drift = false;
             if let Some(row) = &mut record {
                 if row.suppressed {
-                    if !changed {
-                        next.records.push(row.clone());
+                    if !rule_changed {
+                        if desired.is_some() || adjustment.is_some() {
+                            next.records.push(row.clone());
+                        }
                         continue;
                     }
+                    // An edited suppressed saved rule acquires a fresh observed baseline.
                     record = None;
                 } else if actual == row.target {
+                    row.recovery_from = row.adjustment.map(|_| actual);
                     row.confirmed = true;
                     row.expected = actual;
                 } else if actual != row.expected || row.confirmed {
                     drift = true;
                 }
             }
-            if desired.is_none() {
+            if desired.is_none() && adjustment.is_none() {
                 let Some(row) = record else { continue };
                 if actual == row.original || drift {
                     continue;
@@ -171,15 +221,16 @@ impl NicePolicyLedger {
                 row.expected = actual;
                 row.target = row.original;
                 row.rule = None;
+                row.adjustment = None;
                 row.confirmed = false;
                 writes.push(write(&row));
                 next.records.push(row);
                 continue;
             }
-            let rule = desired.unwrap();
+
             if drift {
                 let row = record.as_mut().unwrap();
-                if !changed && row.attempts >= MAX_DRIFT_CORRECTIONS {
+                if !rule_changed && row.attempts >= MAX_DRIFT_CORRECTIONS {
                     row.suppressed = true;
                     next.records.push(row.clone());
                     continue;
@@ -191,14 +242,9 @@ impl NicePolicyLedger {
             }
             let original = match &record {
                 Some(row) => row.original,
-                None if matches!(rule, NicePolicy::Offset { .. }) => match inherited.get(&actual) {
-                    Some(values) if values.len() == 1 => *values.iter().next().unwrap(),
-                    Some(_) => continue,
-                    None => actual,
-                },
                 None => actual,
             };
-            let target = target(rule, original);
+            let target = effective_target(desired, adjustment, original);
             if actual != target && writes.len() == MAX_CONDITIONAL_NICE_WRITES {
                 if let Some(row) = record {
                     next.records.push(row);
@@ -212,20 +258,23 @@ impl NicePolicyLedger {
                 original,
                 expected: actual,
                 target,
-                rule: Some(rule.clone()),
+                rule: desired.cloned(),
+                adjustment,
+                recovery_from: None,
                 attempts: 0,
                 confirmed: false,
                 suppressed: false,
             });
-            if changed {
+            if rule_changed {
                 row.attempts = 0;
             }
-            if drift && !changed && actual != target {
+            if drift && !rule_changed && actual != target {
                 row.attempts += 1;
             }
             row.expected = actual;
             row.target = target;
-            row.rule = Some(rule.clone());
+            row.rule = desired.cloned();
+            row.adjustment = adjustment;
             row.confirmed = actual == target;
             if actual != target {
                 writes.push(write(&row));
@@ -254,12 +303,10 @@ fn inherited_baselines(
     uid: u32,
     leader: ProcessIdentity,
     desired: Option<&NicePolicy>,
+    adjustment: Option<TemporaryNiceAdjustment>,
     threads: &OwnedThreads,
-) -> HashMap<i32, HashSet<i32>> {
-    let mut inherited: HashMap<i32, HashSet<i32>> = HashMap::new();
-    if !matches!(desired, Some(NicePolicy::Offset { .. })) {
-        return inherited;
-    }
+) -> HashMap<i32, (HashSet<i32>, bool)> {
+    let mut inherited: HashMap<i32, (HashSet<i32>, bool)> = HashMap::new();
     let observed: HashMap<_, _> = threads
         .observations
         .iter()
@@ -268,13 +315,24 @@ fn inherited_baselines(
     for record in records {
         if record.owner() == (uid, leader)
             && !record.suppressed
-            && record.rule.as_ref() == desired
-            && (record.confirmed || observed.get(&record.thread) == Some(&record.target))
+            && (record.adjustment.is_some()
+                || record.recovery_from.is_some()
+                || (matches!(desired, Some(NicePolicy::Offset { .. }))
+                    && record.rule.as_ref() == desired
+                    && record.adjustment == adjustment))
+            && (record.confirmed
+                || observed.get(&record.thread) == Some(&record.target)
+                || record
+                    .recovery_from
+                    .is_some_and(|value| observed.get(&record.thread) == Some(&value)))
         {
-            inherited
-                .entry(record.target)
-                .or_default()
-                .insert(record.original);
+            let inherited_value = record
+                .recovery_from
+                .filter(|value| observed.get(&record.thread) == Some(value))
+                .unwrap_or(record.target);
+            let (originals, temporary) = inherited.entry(inherited_value).or_default();
+            originals.insert(record.original);
+            *temporary |= record.adjustment.is_some() || record.recovery_from.is_some();
         }
     }
     inherited
@@ -318,6 +376,16 @@ fn valid_policy(policy: &NicePolicy) -> bool {
             nice(*floor) && nice(*ceiling) && floor <= ceiling
         }
     }
+}
+
+/// Compose the optional temporary cap over the underlying saved target (PLL-STATUS-001).
+fn effective_target(
+    rule: Option<&NicePolicy>,
+    adjustment: Option<TemporaryNiceAdjustment>,
+    original: i32,
+) -> i32 {
+    let base = rule.map_or(original, |rule| target(rule, original));
+    adjustment.map_or(base, |value| value.target(base))
 }
 
 /// Offset arithmetic saturates before the configured Linux bounds are applied.
@@ -410,6 +478,162 @@ mod tests {
             floor: -20,
             ceiling: 19,
         }
+    }
+
+    /// Overlay edits and denied recovery preserve a single original through restart.
+    #[test]
+    fn temporary_adjustment_composes_and_retries_current_saved_target() {
+        let mut f = Fixture::new();
+        let overlay = Some(TemporaryNiceAdjustment {
+            adjustment: 10,
+            floor: 15,
+        });
+        let apply = |f: &mut Fixture, values: &[i32], rule: Option<&NicePolicy>, adj| {
+            f.ledger
+                .reconcile_with_adjustment(1000, f.leader, &threads(values, true), rule, adj)
+                .unwrap()
+        };
+        assert_eq!(
+            apply(&mut f, &[0, 19], Some(&offset(3)), overlay)
+                .iter()
+                .map(|w| w.target)
+                .collect::<Vec<_>>(),
+            [13]
+        );
+        assert!(apply(&mut f, &[13, 19], Some(&offset(3)), overlay).is_empty());
+        // Fresh restart has no runtime timer demand; a changed saved rule wins recovery.
+        f.reopen();
+        let writes = apply(&mut f, &[13, 19], Some(&offset(4)), None);
+        assert_eq!(
+            (writes[0].original, writes[0].expected, writes[0].target),
+            (0, 13, 4)
+        );
+        f.reopen();
+        assert_eq!(
+            apply(&mut f, &[13, 19], Some(&offset(4)), None)[0].target,
+            4
+        );
+        assert!(apply(&mut f, &[4, 19], Some(&offset(4)), None).is_empty());
+        assert_eq!(apply(&mut f, &[4, 19], None, None)[0].target, 0);
+    }
+
+    /// Corroborated overlay targets carry unique originals across cooldown and rule edits.
+    #[test]
+    fn inherited_overlay_recovery_and_ambiguity_survive_restart() {
+        let mut f = Fixture::new();
+        let overlay = Some(TemporaryNiceAdjustment {
+            adjustment: 10,
+            floor: 15,
+        });
+        f.ledger
+            .reconcile_with_adjustment(1000, f.leader, &threads(&[0], true), None, overlay)
+            .unwrap();
+        f.ledger
+            .reconcile_with_adjustment(1000, f.leader, &threads(&[10], true), None, overlay)
+            .unwrap();
+        f.reopen();
+        let writes = f.reconcile(&[10, 10], None);
+        assert_eq!(
+            writes
+                .iter()
+                .map(|w| (w.original, w.target))
+                .collect::<Vec<_>>(),
+            [(0, 0), (0, 0)]
+        );
+        f.reopen();
+        assert_eq!(f.reconcile(&[10, 10, 10], None).len(), 3);
+        assert!(f.reconcile(&[0, 0, 0], None).is_empty());
+        f.ledger
+            .reconcile_with_adjustment(1000, f.leader, &threads(&[5, 7], true), None, overlay)
+            .unwrap();
+        f.ledger
+            .reconcile_with_adjustment(1000, f.leader, &threads(&[15, 15], true), None, overlay)
+            .unwrap();
+        let writes = f.reconcile(&[15, 15, 15], Some(&NicePolicy::Absolute { value: 2 }));
+        assert_eq!(writes.len(), 2);
+        assert_eq!(f.ledger.journal.state.records.len(), 2);
+    }
+
+    /// Saved suppression survives temporary churn; editing the saved rule starts from actual.
+    #[test]
+    fn overlay_churn_preserves_saved_drift_suppression_and_edit_rebases() {
+        let mut f = Fixture::new();
+        let saved = NicePolicy::Absolute { value: 4 };
+        let overlay = Some(TemporaryNiceAdjustment {
+            adjustment: 10,
+            floor: 15,
+        });
+        f.reconcile(&[0], Some(&saved));
+        f.reconcile(&[4], Some(&saved));
+        for _ in 0..MAX_DRIFT_CORRECTIONS {
+            f.reconcile(&[1], Some(&saved));
+            f.reconcile(&[4], Some(&saved));
+        }
+        assert!(f.reconcile(&[7], Some(&saved)).is_empty());
+        assert!(f.ledger.journal.state.records[0].suppressed);
+        for adjustment in [
+            overlay,
+            None,
+            Some(TemporaryNiceAdjustment {
+                adjustment: 3,
+                floor: 19,
+            }),
+        ] {
+            assert!(f
+                .ledger
+                .reconcile_with_adjustment(
+                    1000,
+                    f.leader,
+                    &threads(&[7], true),
+                    Some(&saved),
+                    adjustment
+                )
+                .unwrap()
+                .is_empty());
+            f.reopen();
+            assert!(f.ledger.journal.state.records[0].suppressed);
+        }
+        let writes = f
+            .ledger
+            .reconcile_with_adjustment(
+                1000,
+                f.leader,
+                &threads(&[7], true),
+                Some(&offset(2)),
+                overlay,
+            )
+            .unwrap();
+        assert_eq!((writes[0].original, writes[0].target), (7, 15));
+        f.reopen();
+        f.ledger
+            .reconcile_with_adjustment(
+                1000,
+                f.leader,
+                &threads(&[15], true),
+                Some(&offset(2)),
+                overlay,
+            )
+            .unwrap();
+        assert_eq!(f.reconcile(&[15], None)[0].target, 7);
+    }
+
+    /// Optional overlay fields keep old journals readable and exact lifetimes isolated.
+    #[test]
+    fn old_journal_without_overlay_and_reused_thread_are_compatible() {
+        let mut f = Fixture::new();
+        f.reconcile(&[0], Some(&offset(3)));
+        let raw = std::fs::read_to_string(f.directory.join("nice.json")).unwrap();
+        assert!(!raw.contains("adjustment"));
+        f.reopen();
+        let mut new_threads = threads(&[3], true);
+        new_threads.observations[0].identity.start_time_ticks += 1;
+        let leader = new_threads.observations[0].identity;
+        assert!(f
+            .ledger
+            .reconcile(1000, leader, &new_threads, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(f.ledger.processes(), [(1000, f.leader)]);
     }
 
     #[test]

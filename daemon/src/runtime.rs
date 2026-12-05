@@ -18,6 +18,7 @@ use crate::{
 };
 use processlasso_daemon::{
     hardware::{HardwareSample, LinuxHardwareSampler},
+    probalance::ProBalanceSettings,
     process_policy::PolicySet,
     process_sampler::{LinuxProcessSampler, ProcessIdentity, ProcessSample},
     scheduler_helper::SchedulerHelperBackend,
@@ -84,6 +85,7 @@ pub(crate) struct PollingSettings {
     interval: Duration,
     scheduler: SchedulerSettings,
     policies: Arc<PolicySet>,
+    probalance: Arc<ProBalanceSettings>,
 }
 
 impl PollingSettings {
@@ -93,6 +95,7 @@ impl PollingSettings {
             interval: interval(store),
             scheduler: SchedulerSettings::from_store(store),
             policies: Arc::new(PolicySet::from_settings(&store.saved.settings)),
+            probalance: Arc::new(ProBalanceSettings::from_settings(&store.saved.settings)),
         }
     }
 }
@@ -493,6 +496,9 @@ impl Runtime {
                         sampler.sample()
                     }
                     .ok();
+                    if samples.is_none() {
+                        sampler.invalidate_cpu_intervals();
+                    }
                     previous_scan = samples.as_ref().and_then(|_| epoch_micros());
                     let games_verified =
                         reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
@@ -520,6 +526,7 @@ impl Runtime {
                             game_members: &game_members,
                             games_verified,
                             controls: &controls,
+                            probalance: &settings.probalance,
                         });
                     }
                     // Preserve generation ordering rather than wrap to an identifier clients have seen.

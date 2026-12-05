@@ -1,4 +1,4 @@
-"""Exercise persistent automatic nice offsets on disposable mapped-user threads.
+"""Exercise persistent automatic nice and ProBalance on disposable mapped-user threads.
 
 Run from the repository root as a regular user with subordinate UID/GID mappings:
     PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
@@ -39,7 +39,7 @@ def wait_for_nice(tids, expected, timeout=6):
 
 
 @contextmanager
-def nice_target(uid, gid, name, originals, nice_limit):
+def nice_target(uid, gid, name, originals, nice_limit, *, controllable_load=False):
     """Keep independently seeded threads alive under an explicit nice limit."""
     program = r"""
 import ctypes, json, os, resource, sys, threading, time
@@ -49,6 +49,8 @@ limit = int(os.environ['PLL_NICE_LIMIT'])
 leader = threading.get_native_id()
 os.setpriority(os.PRIO_PROCESS, leader, originals[0])
 tids = [leader]
+busy = threading.Event()
+controllable = os.environ["PLL_LOAD"] == "1"
 def add_worker(value):
     ready = threading.Event()
     result = []
@@ -57,7 +59,13 @@ def add_worker(value):
         os.setpriority(os.PRIO_PROCESS, tid, value)
         result.append(tid)
         ready.set()
-        time.sleep(60)
+        if not controllable:
+            time.sleep(60)
+            return
+        while True:
+            busy.wait()
+            while busy.is_set():
+                pass
     threading.Thread(target=worker, daemon=True).start()
     ready.wait()
     return result[0]
@@ -66,10 +74,23 @@ for value in originals[1:]:
 resource.setrlimit(resource.RLIMIT_NICE, (limit, limit))
 print(json.dumps(tids), flush=True)
 for command in sys.stdin:
-    resource.setrlimit(resource.RLIMIT_NICE, (int(command), limit))
-    print("limit set", flush=True)
+    command = command.strip()
+    if command == "busy":
+        busy.set()
+    elif command == "idle":
+        busy.clear()
+    elif command == "game":
+        from daemon_client import DaemonClient
+        DaemonClient(timeout=4).register_game("ProBalance fixture")
+    else:
+        resource.setrlimit(resource.RLIMIT_NICE, (int(command), limit))
+    print(command, flush=True)
 """
-    environment = dict(os.environ, PLL_COMM=name, PLL_NICE_LIMIT=str(nice_limit))
+    repository = str(Path(__file__).resolve().parents[1])
+    environment = dict(
+        os.environ, PLL_COMM=name, PLL_NICE_LIMIT=str(nice_limit),
+        PLL_LOAD=str(int(controllable_load)), PYTHONPATH=repository,
+    )
     target = subprocess.Popen(
         [sys.executable, "-c", program, *(str(value) for value in originals)],
         user=uid, group=gid, extra_groups=[], env=environment,
@@ -123,11 +144,107 @@ def helper_with_zero_nice_limit(binary, service_uid, service_gid):
         resource.setrlimit(resource.RLIMIT_NICE, (soft, hard))
 
 
-def set_soft_limit(target, value):
-    target.stdin.write(f"{value}\n")
+def command_target(target, command):
+    target.stdin.write(f"{command}\n")
     target.stdin.flush()
-    assert select.select([target.stdout], [], [], 5)[0], "target limit update timed out"
-    assert target.stdout.readline().strip() == "limit set"
+    assert select.select([target.stdout], [], [], 5)[0], f"target command timed out: {command}"
+    assert target.stdout.readline().strip() == str(command)
+
+
+def check_probalance(daemon, listener, service, service_gid, users_gid, settings, runtime_dir,
+                     alice, bob, outsider):
+    """Exercise exact kernel writes and recovery with fresh lifetimes and committed edits."""
+    name = "pll-pb-target"
+    initial = [0, 2]
+    saved = {"process_name": name, "nice": 4}
+    edited = {"process_name": name, "nice": 6}
+    balance = {
+        "enabled": True,
+        "cpu_threshold_percent": 20.0,
+        "consecutive_seconds": 2,
+        "nice_adjustment": 5,
+        "nice_floor": 15,
+        "restore_threshold_percent": 10.0,
+        "restore_hysteresis_seconds": 3,
+        "exempt_patterns": [],
+    }
+
+    def patch(uid, gid, revision, changes):
+        updated = activation.perform_as(
+            uid, gid, lambda client: client.patch_settings(revision, changes).revision,
+        )
+        assert updated == revision + 1, updated
+        return updated
+
+    with (
+        nice_target(alice, service_gid, name, initial, 20, controllable_load=True) as (first, tids),
+        nice_target(bob, users_gid, name, initial, 20, controllable_load=True) as (second, other_tids),
+        nice_target(outsider, service_gid, name, initial, 20, controllable_load=True)
+        as (foreign, foreign_tids),
+    ):
+        with activation.daemon_on_socket(
+            daemon, listener, service, service_gid, settings, runtime_dir,
+        ):
+            revision = patch(alice, service_gid, 5, {
+                "probalance": balance, "process_policies": [saved],
+            })
+            wait_for_nice(tids, [4, 4])
+            wait_for_nice(other_tids, [4, 4])
+            for target in (first, second, foreign):
+                command_target(target, "busy")
+            wait_for_nice(tids, [9, 9], timeout=12)
+            wait_for_nice(other_tids, [9, 9], timeout=12)
+            assert nice_values(foreign_tids) == initial
+
+            revision = patch(bob, users_gid, revision, {"process_policies": [edited]})
+            wait_for_nice(tids, [11, 11])
+            wait_for_nice(other_tids, [11, 11])
+
+            revision = patch(alice, service_gid, revision, {"process_policies": []})
+            wait_for_nice(tids, [5, 7])
+            wait_for_nice(other_tids, [5, 7])
+            revision = patch(bob, users_gid, revision, {"process_policies": [edited]})
+            wait_for_nice(tids, [11, 11])
+            wait_for_nice(other_tids, [11, 11])
+
+            # The registered root remains busy. Game membership withdraws its overlay alone.
+            command_target(second, "game")
+            wait_for_nice(other_tids, [6, 6])
+            assert nice_values(tids) == [11, 11]
+
+            command_target(first, "idle")
+            wait_for_nice(tids, [6, 6], timeout=10)
+            command_target(first, "busy")
+            wait_for_nice(tids, [11, 11], timeout=12)
+
+            # The next cooldown cannot regain the saved nice until the limit recovers.
+            command_target(first, 0)
+            command_target(first, "idle")
+            time.sleep(balance["restore_hysteresis_seconds"] + 1)
+            assert nice_values(tids) == [11, 11]
+
+        # The pending rollback survives while the original tasks and settings stay live.
+        with activation.daemon_on_socket(
+            daemon, listener, service, service_gid, settings, runtime_dir,
+        ):
+            wait_for_plan(alice, service_gid, first.pid, LaunchNice("absolute", 6), revision)
+            assert nice_values(tids) == [11, 11]
+            command_target(first, 20)
+            wait_for_nice(tids, [6, 6])
+            command_target(first, "busy")
+            wait_for_nice(tids, [11, 11], timeout=12)
+
+            def take_over(client):
+                instance, process = activation.select_process(client, first.pid)
+                client.renice_process(instance, process, 13)
+                return True
+
+            assert activation.perform_as(alice, service_gid, take_over) is True
+            revision = patch(bob, users_gid, revision, {"process_policies": []})
+            wait_for_plan(alice, service_gid, first.pid, None, revision)
+            wait_for_nice(other_tids, initial)
+            assert nice_values(tids) == [13, 13]
+            assert nice_values(foreign_tids) == initial
 
 
 def check(binary, helper):
@@ -200,7 +317,7 @@ def check(binary, helper):
                     wait_for_plan(alice, service_gid, target.pid, LaunchNice("offset", 6), revision)
                     wait_for_nice(tids, [6, 8])
                     wait_for_nice(bob_tids, [6, 8])
-                    set_soft_limit(target, 0)
+                    command_target(target, 0)
                     revision = activation.perform_as(alice, service_gid, lambda client: patch_policy(
                         client, 2, [],
                     ))
@@ -208,7 +325,7 @@ def check(binary, helper):
                     wait_for_plan(alice, service_gid, target.pid, None, revision)
                     wait_for_nice(bob_tids, initial)
                     assert nice_values(tids) == [6, 8]
-                    set_soft_limit(target, 20)
+                    command_target(target, 20)
                     wait_for_nice(tids, initial)
                     assert nice_values(denied_tids) == denied_initial
 
@@ -231,9 +348,15 @@ def check(binary, helper):
                     wait_for_plan(alice, service_gid, target.pid, None, revision)
                     wait_for_nice(bob_tids, initial)
                     assert nice_values(tids) == [7, 7]
+                check_probalance(
+                    daemon, listener, service, service_gid, users_gid, settings, runtime_dir,
+                    alice, bob, outsider,
+                )
     print("Automatic nice offsets reached 4/6 and 6/8 across enrolled accounts without compounding on restart.")
     print("Restoration resumed after the target's soft limit recovered and preserved a later manual choice.")
     print("The daemon skipped writes when RLIMIT_NICE made safe restoration impossible.")
+    print("ProBalance combined with saved nice across two accounts and respected enrollment, games, "
+          "and manual takeover. Cooldown restoration survived restart and a temporarily denied write.")
 
 
 if __name__ == "__main__":

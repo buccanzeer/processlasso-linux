@@ -331,9 +331,21 @@ and lifetimes before the numeric write and verifies the result afterward.
 A manual nice change hands ownership back to that account for the process lifetime. The automatic
 rule rebases on a genuine external change and stops correcting after ten attempts for the same
 configured rule. Rule removal restores only still-owned values. Manual nice claims take precedence
-and relinquish automatic ownership for that process lifetime. Temporary ProBalance demand is not
-integrated yet; its planned integration will use this policy owner rather than writing nice values
-independently.
+and relinquish automatic ownership for that process lifetime. ProBalance uses the same nice journal
+and helper, composing temporary demand over the current saved target or, when no saved rule applies,
+the captured original nice value. Its demand may only increase numerical nice, up to the configured
+floor, while preserving values that are already at or beyond that cap. Ending temporary demand
+reverts to the saved target or original only while the journal still owns the observed value. A saved
+rule edit remains authoritative during temporary demand; pending conditional restoration stays
+journaled and can be retried after a denied write or daemon restart.
+
+The `probalance` settings section defaults to enabled, a CPU threshold of 85 percent for 3
+consecutive valid sample seconds, and restoration below 40 percent for 5 valid seconds. The default
+nice adjustment is 10 with a floor of 15. Default case-insensitive name exemptions include `kwin`,
+`plasmashell`, `systemd`, `kthreadd`, `Xorg`, and `xwayland`; a configured `exempt_patterns` list
+replaces those defaults. CPU timers use exact process lifetimes and reset at daemon restart. A missing,
+invalid, or discontinuous CPU interval contributes no time; high-load qualification requires a value
+strictly above the high threshold and cooldown requires a value strictly below the restore threshold.
 
 ## Manual process actions
 
@@ -503,7 +515,11 @@ PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private 
 
 Use the same namespace flags to run the automatic policy fixtures in `tests/daemon_auto_affinity_smoke.py`,
 `tests/daemon_auto_io_smoke.py`, and `tests/daemon_auto_nice_smoke.py` with the daemon and helper binaries.
-The niceness fixture needs an inherited hard `RLIMIT_NICE` of at least 20.
+The niceness fixture needs an inherited hard `RLIMIT_NICE` of at least 20. Its ProBalance scenario
+checks two enrolled accounts, excludes an unenrolled account, applies and edits saved nice rules under
+temporary demand, and verifies game and manual ownership. It also checks cooldown restoration across a
+daemon restart and retries a restoration after the target temporarily loses sufficient `RLIMIT_NICE`
+headroom.
 
 These commands build and stage files and run the isolated smoke fixture. Production deployment is
 planned as one human-facing install command that provisions
