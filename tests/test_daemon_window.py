@@ -84,6 +84,26 @@ class DaemonWindowTests(unittest.TestCase):
         self.addCleanup(self.window.close)
         self.editor = self.window.settings
 
+    def test_games_tab_keeps_sessions_and_account_editor_together(self):
+        tabs = self.window.centralWidget().layout().itemAt(1).widget()
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+                         ["Processes", "Games", "Shared machine settings"])
+        tabs.setCurrentWidget(self.window.games_page)
+        self.assertTrue(self.window.games_page.isAncestorOf(self.window.games))
+        self.assertTrue(self.window.games_page.isAncestorOf(self.window.account_settings))
+        self.assertTrue(self.window.games.isVisible())
+        self.assertTrue(self.window.account_settings.isVisible())
+
+        self.bridge.account_settings_received.emit(SettingsSnapshot(1, {"game_mode": {}}))
+        wrappers = self.window.account_settings.forms.sections["game_mode"].fields["wrappers"].input
+        wrappers.setPlainText("game-wrapper")
+        self.bridge.runtime_received.emit(RuntimeSnapshot("daemon", 1, 1, (), games=(
+            DaemonGame("session", 1000, 54, "Test Game"),
+        ), games_verified=True))
+        self.assertEqual(self.window.games.rowCount(), 1)
+        self.assertEqual(wrappers.toPlainText(), "game-wrapper")
+        self.assertTrue(self.window.account_settings.forms.dirty)
+
     def test_account_draft_revision_environment_and_reply_are_independent(self):
         """Shared commits cannot overwrite account environments or edits (PLL-ACCOUNT)."""
         account = self.window.account_settings
@@ -171,7 +191,7 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(self.window.processes.item(0, 7).text(), "—")
         self.assertEqual(self.window.processes.item(0, 8).text(), "Throttled")
         self.assertEqual(self.window.games.item(0, 0).text(), "Test Game")
-        self.assertIn("cache", self.window.scheduler_status.text())
+        self.assertIn("cache", self.window.games_page.scheduler_status.text())
         self.assertEqual(self.window.cpu._history, [1.0])
         self.bridge.runtime_received.emit(RuntimeSnapshot(
             "second", 1, 5, None, DaemonHardware((4.0,), None, None),

@@ -29,7 +29,7 @@ rewrite game graphics settings.
 
 ## Enable MFG in Game Mode
 
-In **My game settings → My game defaults**, enable **Automatic MFG** and save. The option defaults
+In **Games → My game defaults**, enable **Automatic MFG** and save. The option defaults
 off for new or missing settings. Existing saved global and per-game choices are
 preserved. With the global option enabled, normal
 `processlasso-linux-game %command%` launches check whether the selected Windows game is
@@ -47,7 +47,7 @@ and **Copy file**. The selected deployment method is saved for the profile in
 all three MFG modes: inherited, enabled, and disabled. Profiles without a saved
 method continue to use symbolic links.
 
-To change one game's behavior, select a saved profile in **My game settings → My game profiles** and choose **MFG Setup…**. The **MFG mode** choices are **Use global automatic setting**,
+To change one game's behavior, select a saved profile in **Games → My game profiles** and choose **MFG Setup…**. The **MFG mode** choices are **Use global automatic setting**,
 **Enabled**, and **Disabled**. Inherited mode follows the global checkbox;
 **Enabled** forces MFG for that profile and validates its setup when saved;
 **Disabled** suppresses MFG for that profile. Unconfigured profiles inherit the

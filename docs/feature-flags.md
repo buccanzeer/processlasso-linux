@@ -28,7 +28,7 @@ policies are unchanged by this switch.
 ## Launch autofocus
 
 Launch autofocus requires a KDE Wayland session. The global and per-game focus options
-are configured under **My game settings**. The per-game setting can
+are configured in the **Games** tab. The per-game setting can
 inherit the global preference, enable focus, or disable it. The saved focus
 preferences remain intact while autofocus is switched off. Its default policy
 remains opt-in through the Game Mode focus settings. The `--focus-game` launch

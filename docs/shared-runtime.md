@@ -503,9 +503,8 @@ enforcement. Game placement applies once at launch.
 
 ## Shared desktop preview
 
-Run `python main.py --daemon` with the daemon socket already available. The installed mode marker
-also selects the shared desktop. The Processes and Games tabs show daemon samples and the last
-observed scheduler preference. The process table includes a ProBalance column when the daemon can
+Run `python main.py` with the daemon socket already available. The Processes and Games tabs
+show daemon samples and the last observed scheduler preference. The process table includes a ProBalance column when the daemon can
 corroborate leader status from the owned nice journal. On disconnect, the desktop marks readings as
 stale and tries to reconnect. When a system tray is available, the tray menu can show or hide the
 window or quit the desktop; closing the window hides it while keeping its daemon connections active.
@@ -513,9 +512,11 @@ The tray tooltip reports the connection state, then the average available CPU sa
 Without a system tray, `--minimized` starts the window minimized. Monitoring continues in the daemon.
 
 The **Shared machine settings** tab contains monitor, CPU, feature, scheduler, and ProBalance
-controls. The **My game settings** tab contains the account's profiles
-and launch overrides under a separate revision. The forms preserve unknown settings and
-keep invalid input in the draft. Game profile IDs remain stable when edited or reordered.
+controls. The **Games** tab shows active sessions below the account's profiles and launch
+overrides, which use a separate revision. Newly detected sessions briefly highlight the active
+session area in green. If **Games** is hidden, the highlight appears when you return while a new
+session is still active. The forms preserve unknown settings and invalid draft input. Game profile
+IDs remain stable when edited or reordered.
 
 Right-click a process owned by your account and use the **Always** actions to set CPU affinity,
 CPU priority, or I/O priority for that exact process name. These shared rules apply across enrolled

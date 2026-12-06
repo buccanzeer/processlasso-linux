@@ -37,7 +37,7 @@ daemon access. If an entry point differs from the supported layout, the check
 reports the path that needs inspection. The check includes the two installed
 handoff scripts and the workstation account IDs. Enter sudo credentials in your
 terminal. Start a fresh login for each account to pick up the socket group,
-then open Process Lasso normally and check **My game settings**.
+then open Process Lasso normally and check your game settings in the **Games** tab.
 
 To review account settings from the legacy configuration, run these commands
 from each account:

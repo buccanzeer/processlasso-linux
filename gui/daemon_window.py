@@ -16,6 +16,7 @@ from gui.cpu_bars import CpuHistoryWidget
 from gui.daemon_bridge import DaemonBridge
 from gui.daemon_settings import SharedSettingsEditor
 from gui.dialogs import IoNiceDialog
+from gui.games_page import GamesPage
 from gui.process_rule_actions import ProcessRuleActions
 from gui.resource_summary import ResourceSummaryWidget
 
@@ -52,8 +53,6 @@ class DaemonWindow(QMainWindow):
         self.action_status.hide()
         self.process_rules = ProcessRuleActions(self._bridge, self)
         self.process_rules.status.connect(self._show_action_status)
-        self.game_status = QLabel()
-        self.scheduler_status = QLabel()
         self.cpu = CpuHistoryWidget()
         self.resources = ResourceSummaryWidget()
         self.processes = self._table(
@@ -72,8 +71,8 @@ class DaemonWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(self._panel(self.cpu, self.resources, self.hide_root, self.process_status,
                                 self.processes, self.action_status), "Processes")
-        tabs.addTab(self._panel(self.game_status, self.scheduler_status, self.games), "Games")
-        tabs.addTab(self.account_settings, "My game settings")
+        self.games_page = GamesPage(self.games, self.account_settings, self)
+        tabs.addTab(self.games_page, "Games")
         tabs.addTab(self.settings, "Shared machine settings")
         self.setCentralWidget(self._panel(self.connection_status, tabs))
 
@@ -158,6 +157,8 @@ class DaemonWindow(QMainWindow):
 
     def _connection_changed(self, status):
         self._connected = status == "connected"
+        if not self._connected:
+            self.games_page.mark_disconnected()
         self.connection_status.setText({
             "connecting": "Connecting to the shared daemon…",
             "connected": "Connected to the shared daemon",
@@ -189,14 +190,8 @@ class DaemonWindow(QMainWindow):
             "ram": asdict(hardware.ram) if hardware and hardware.ram else {},
             "gpus": [asdict(gpu) for gpu in hardware.gpus or ()] if hardware else [],
         })
-        self.game_status.setText(
-            f"{len(frame.games)} active game sessions" if frame.games_verified else
-            "Game status could not be verified"
-        )
         self._set_rows(self.games, [(g.name, str(g.owner_uid), g.root_pid) for g in frame.games])
-        mode = frame.scheduler.observed_preference if frame.scheduler else None
-        state = frame.scheduler.state.replace("_", " ") if frame.scheduler else "unavailable"
-        self.scheduler_status.setText(f"Scheduler {state} · Observed preference {mode or 'unknown'}")
+        self.games_page.update_status(frame)
 
     def _show_processes(self):
         """Apply the desktop filter to the latest process sample."""
