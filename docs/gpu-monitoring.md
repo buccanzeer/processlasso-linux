@@ -51,7 +51,7 @@ process identities for one enrolled UID. Its worker permanently drops to the
 target account and verifies the process lifetime and all four UID values before
 and after scanning. Access restrictions or missing fields leave affected
 metrics unavailable. The shared process table shows an em dash for unavailable
-readings. The legacy per-user monitor scans at most 4096 descriptors per process.
+readings.
 
 Support describes the implemented interfaces and fixture coverage. Physical
 GPU and kernel combinations may expose different counters; unavailable

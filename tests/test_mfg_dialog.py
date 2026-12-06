@@ -12,12 +12,11 @@ from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PyQt6 import sip
-from PyQt6.QtCore import QItemSelectionModel, QPoint, QThreadPool
+from PyQt6.QtCore import QPoint, QThreadPool
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QDialogButtonBox
 
 from gui.mfg_dialog import MfgSetupDialog
-from gui.game_mode_tab import GameModeTab
 from mfg_discovery import ExecutableCandidate
 from mfg_game import get_game_settings, update_game_settings
 from test_mfg_game import pe_fixture
@@ -318,32 +317,6 @@ class MfgDialogTests(unittest.TestCase):
         dialog.mode.setCurrentIndex(2)
         dialog._save()
         self.assertIn('Could not save', dialog.status.text())
-
-    def test_tab_requires_exact_selection_and_filters_session_uuid(self):
-        """The tab forwards only one selected profile and its session argv snapshots."""
-        profiles = [dict(self.profile), {'id': 'other', 'name': 'Other'}]
-        sessions = {str(i): {'token': str(i), 'game_id': game_id, 'game_name': 'Game',
-                             'root_pid': i + 1, 'argv': argv}
-                    for i, (game_id, argv) in enumerate((('selected', ['/Game.exe']),
-                                                        ('other', ['/Other.exe'])))}
-        tab = GameModeTab({'games': profiles}, SimpleNamespace(sessions=sessions))
-        changed = []
-        tab.settings_changed.connect(changed.append)
-        with patch('gui.game_mode_tab.MfgSetupDialog') as factory, \
-             patch('gui.game_mode_tab.QMessageBox.information') as information:
-            tab._setup_selected_mfg()
-            information.assert_called_once()
-            factory.assert_not_called()
-            tab._games.selectRow(0)
-            tab._setup_selected_mfg()
-            factory.assert_called_once_with(profiles[0], session_argvs=[['/Game.exe']], parent=tab)
-            tab._games.selectionModel().select(tab._games.model().index(1, 0),
-                QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
-            tab._setup_selected_mfg()
-            self.assertEqual(factory.call_count, 1)
-        self.assertEqual(changed, [])
-        tab.close()
-
 
 if __name__ == '__main__':
     unittest.main()

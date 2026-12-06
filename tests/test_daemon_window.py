@@ -250,15 +250,14 @@ class DaemonWindowTests(unittest.TestCase):
             self.assertTrue(bridge.stopped)
 
     def test_shared_startup_uses_no_legacy_backend(self):
-        for argv, installed in [
-            (["main.py", "--daemon", "--minimized"], False),
-            (["main.py", "--minimized"], True),
+        for argv in [
+            ["main.py", "--daemon", "--minimized"],
+            ["main.py", "--minimized"],
         ]:
             with (
                 self.subTest(argv=argv),
                 mock.patch.object(main.sys, "argv", argv),
                 mock.patch.object(main, "_set_process_name"),
-                mock.patch.dict(main.sys.modules, {"gui.main_window": None}),
                 mock.patch.object(main, "QApplication") as app,
                 mock.patch("gui.daemon_window.DaemonWindow") as window,
             ):
