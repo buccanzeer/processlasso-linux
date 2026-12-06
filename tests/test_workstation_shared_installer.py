@@ -1,0 +1,209 @@
+"""Exercise workstation compatibility bridges without host accounts/services (WS1)."""
+import importlib.util
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+spec = importlib.util.spec_from_file_location('workstation_installer', SCRIPTS / 'install_workstation_shared.py')
+adapter = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(adapter)
+
+
+class BridgeTests(unittest.TestCase):
+    """Run the actual account worker with a translated filesystem root (WS1)."""
+    def setUp(self):
+        """Create a private account fixture with distinct legacy module bytes (WS1)."""
+        self.temporary = tempfile.TemporaryDirectory(prefix='pll-workstation-test-')
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.runtime = self.root / 'home/user/.local/share/processlasso-linux'
+        self.runtime.mkdir(parents=True)
+        self.original = {}
+        for name in adapter.MODULES:
+            self.original[name] = f"value = {name!r}\nobserved_file = __file__\n".encode()
+            (self.runtime / name).write_bytes(self.original[name])
+        self.marker = self.root / adapter.MARKER.lstrip('/')
+
+    def worker(self, operation):
+        """Translate absolute worker paths into fixtures without adding a production test CLI (WS1)."""
+        original_open = os.open
+        def fixture_open(path, *args, **kwargs):
+            """Map absolute opens to the fixture and preserve held-directory relative opens (WS1)."""
+            if isinstance(path, (str, Path)) and os.path.isabs(path):
+                path = self.root / str(path).lstrip('/')
+            return original_open(path, *args, **kwargs)
+        with mock.patch.object(sys, 'argv', ['worker', operation, '/home/user']), mock.patch('os.open', side_effect=fixture_open):
+            exec(adapter.worker_source(), {'__name__': '__main__'})
+
+    def test_install_idempotent_and_restore(self):
+        """Keep originals and modes across repeated install and recovery with no marker (WS1)."""
+        (self.runtime / 'main.py').chmod(0o750)
+        self.worker('check')
+        self.worker('install')
+        self.worker('verify')
+        installed = (self.runtime / 'main.py').read_bytes()
+        self.worker('install')
+        self.assertEqual((self.runtime / 'main.py').read_bytes(), installed)
+        self.assertEqual((self.runtime / 'main.py').stat().st_mode & 0o777, 0o750)
+        self.worker('restore')
+        for name, original in self.original.items():
+            self.assertEqual((self.runtime / name).read_bytes(), original)
+            self.assertEqual((self.runtime / ('.pll-original-' + name)).read_bytes(), original)
+
+    def test_reject_changed_source_without_partial_writes(self):
+        """Refuse altered installed sources before touching any bridge (WS1)."""
+        self.worker('install')
+        before = (self.runtime / 'main.py').read_bytes()
+        (self.runtime / 'mfg_game.py').write_text('tampered = True\n')
+        with self.assertRaisesRegex(RuntimeError, 'source changed'):
+            self.worker('install')
+        self.assertEqual((self.runtime / 'main.py').read_bytes(), before)
+
+    def test_reject_symlink_and_writable_source(self):
+        """Reject symlink and writable legacy files with no backup side effects (WS1)."""
+        path = self.runtime / 'main.py'
+        path.chmod(0o666)
+        with self.assertRaisesRegex(RuntimeError, 'Unsafe compatibility source'):
+            self.worker('install')
+        path.unlink()
+        path.symlink_to('/etc/passwd')
+        with self.assertRaises(OSError):
+            self.worker('install')
+        self.assertFalse((self.runtime / '.pll-original-main.py').exists())
+
+    def test_retained_marker_blocks_restore(self):
+        """Keep bridges whenever a marker entry remains, including an unsafe symlink (WS1)."""
+        self.worker('install')
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text('shared\n')
+        with self.assertRaisesRegex(RuntimeError, 'marker retained'):
+            self.worker('restore')
+        self.marker.unlink()
+        self.marker.symlink_to('/missing-marker-target')
+        with self.assertRaises(OSError):
+            self.worker('restore')
+
+    def test_legacy_import_preserves_filename_and_arguments(self):
+        """Execute the preserved module using the original import filename and argv (WS1)."""
+        self.worker('install')
+        code = (self.runtime / 'main.py').read_text().replace(repr(adapter.MARKER), repr(str(self.marker)))
+        path = str(self.runtime / 'main.py')
+        namespace = {'__name__': 'legacy_test', '__file__': path}
+        with mock.patch.object(sys, 'argv', [path, '--minimized']):
+            exec(compile(code, path, 'exec'), namespace)
+            self.assertEqual(sys.argv, [path, '--minimized'])
+        self.assertEqual(namespace['value'], 'main.py')
+        self.assertEqual(namespace['observed_file'], path)
+
+    def test_missing_original_fails_closed(self):
+        """Refuse an orphan bridge instead of treating its source as a fresh original (WS1)."""
+        self.worker('install')
+        (self.runtime / '.pll-original-main.py').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'lost original'):
+            self.worker('check')
+
+    def test_shared_direct_launch_preserves_arguments(self):
+        """Exercise real bridge marker validation and fixed package exec argv (WS1)."""
+        digest = hashlib.sha256(self.original['main.py']).hexdigest()
+        code = adapter.shim('main.py', digest).decode().replace(repr(adapter.MARKER), repr(str(self.marker)))
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text('shared\n')
+        original_fstat = os.fstat
+        def root_marker(fd):
+            """Model root ownership only for the isolated marker fixture (WS1)."""
+            row = original_fstat(fd)
+            fields = list(row)
+            fields[4] = 0
+            return os.stat_result(fields)
+        with mock.patch('os.fstat', side_effect=root_marker), mock.patch('os.execv', side_effect=SystemExit) as execute, mock.patch.object(sys, 'argv', ['legacy.py', '--', 'game', 'arg space']):
+            with self.assertRaises(SystemExit):
+                exec(code, {'__name__': '__main__', '__file__': str(self.runtime / 'main.py')})
+        execute.assert_called_once_with('/usr/bin/python3', ['/usr/bin/python3', '/usr/local/lib/processlasso-linux/main.py', '--', 'game', 'arg space'])
+
+
+class RouteTests(unittest.TestCase):
+    """Check exact launcher/command contracts with disposable account homes (WS1)."""
+    def setUp(self):
+        """Bind account identity independently of the production workstation lookup (WS1)."""
+        self.temporary = tempfile.TemporaryDirectory(prefix='pll-workstation-routes-')
+        self.addCleanup(self.temporary.cleanup)
+        self.home = Path(self.temporary.name) / 'user'
+        (self.home / '.local/bin').mkdir(parents=True)
+        self.host = adapter.WorkstationHost.__new__(adapter.WorkstationHost)
+        self.host.accounts = {self.home: SimpleNamespace(pw_uid=os.geteuid(), pw_name='user')}
+        self.host.bridges_required = False
+
+    def test_exact_primary_launcher_and_unknown_refusal(self):
+        """Normalize only the audited primary launcher bytes (WS1)."""
+        launcher = self.home / '.local/bin/processlasso-linux'
+        launcher.write_text('#!/bin/bash\nexec -a processlasso-linux /usr/bin/python3 "/home/user/.local/share/processlasso-linux/main.py" "$@"\n')
+        # Route traversal tests use production paths with mocked safe nofollow reads.
+        with mock.patch.object(self.host, 'link', return_value=None):
+            self.assertIn('/usr/local/bin/processlasso-linux', self.host.legacy_launcher(self.home, 'processlasso-linux'))
+        launcher.write_text('#!/bin/bash\nexec /tmp/unknown "$@"\n')
+        with mock.patch.object(self.host, 'link', return_value=None):
+            self.assertIn('/tmp/unknown', self.host.legacy_launcher(self.home, 'processlasso-linux'))
+
+    def test_local_alias_requires_verified_target(self):
+        """Reject missing or unknown relative alias targets (WS1)."""
+        with mock.patch.object(self.host, 'link', side_effect=lambda home, relative: 'processlasso-linux' if relative.endswith('/processlasso') else None):
+            with self.assertRaisesRegex(RuntimeError, 'target missing'):
+                self.host.legacy_launcher(self.home, 'processlasso')
+        with mock.patch.object(self.host, 'link', return_value='../unknown'):
+            with self.assertRaisesRegex(RuntimeError, 'Unknown workstation'):
+                self.host.legacy_launcher(self.home, 'processlasso')
+
+    def test_exact_local_desktop_commands(self):
+        """Accept absolute local desktop routes with only the audited optional argument (WS1)."""
+        command = str(self.home / '.local/bin/processlasso-linux')
+        self.assertTrue(self.host.legacy_command(self.home, command))
+        self.assertTrue(self.host.legacy_command(self.home, command + ' --minimized'))
+        self.assertFalse(self.host.legacy_command(self.home, command + ' --other'))
+        self.assertFalse(self.host.legacy_command(self.home, '%h/.local/bin/processlasso-linux --minimized'))
+
+    def test_changed_generic_handoff_refused(self):
+        """Refuse a changed generic helper even with a matching game adapter (WS-M1)."""
+        fixture_adapter = b'fixture game adapter'
+        with mock.patch.object(adapter, 'GAME_SHA256', hashlib.sha256(fixture_adapter).hexdigest()), mock.patch.object(adapter.Installer, 'read', side_effect=[(fixture_adapter, 0o755), (b'changed generic helper', 0o755)]):
+            with self.assertRaisesRegex(RuntimeError, 'game-handoff-launch.py'):
+                self.host.game_adapter()
+
+    def test_audited_uid_contract(self):
+        """Reject accounts whose UIDs differ from the fixed generic handoff map (WS-M1)."""
+        rows = {'user': SimpleNamespace(pw_uid=1010, pw_dir='/home/user'),
+                'streaming': SimpleNamespace(pw_uid=1501, pw_dir='/home/streaming')}
+        with mock.patch.object(adapter.pwd, 'getpwnam', side_effect=rows.__getitem__), mock.patch.object(Path, 'read_text', return_value='user:x:1010\nstreaming:x:1501\n'):
+            with self.assertRaisesRegex(RuntimeError, 'Unexpected workstation account: user'):
+                adapter.WorkstationHost()
+
+    def test_verify_requires_shared_marker(self):
+        """Reject missing or malformed markers before claiming shared client routing (WS1)."""
+        with mock.patch.object(adapter.Installer, 'read', side_effect=FileNotFoundError):
+            with self.assertRaises(FileNotFoundError):
+                self.host.verify('user')
+        with mock.patch.object(adapter.Installer, 'read', return_value=(b'legacy\n', 0o644)):
+            with self.assertRaisesRegex(RuntimeError, 'marker differs'):
+                self.host.verify('user')
+
+    def test_worker_error_is_concise(self):
+        """Report worker failure without echoing the complete source argv (WS1)."""
+        with mock.patch.object(self.host, 'run', side_effect=subprocess.CalledProcessError(1, ['long-source'], stderr='Traceback\nRuntimeError: unsafe')):
+            with self.assertRaisesRegex(RuntimeError, 'Compatibility check failed for user: RuntimeError: unsafe'):
+                self.host.worker('check')
+
+    def test_isolated_help_import(self):
+        """Verify the documented isolated interpreter can import the sibling core (WS1)."""
+        result = subprocess.run([sys.executable, '-I', str(SCRIPTS / 'install_workstation_shared.py'), '--help'], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--stage', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()
