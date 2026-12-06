@@ -32,17 +32,31 @@ HANDOFF_SHA256 = '3197319a49ebde3e72be9c0adc5b5109013ac9254f1cd6b19ce04c7f13569c
 LIMIT = 8 * 1024 * 1024
 
 
-def shim(name, digest):
+def shim(name, digest, *, namespace_marker=True):
     """Return a digest-bound bridge retaining legacy imports without a shared marker (WS1)."""
     if name not in MODULES or not re.fullmatch('[0-9a-f]{64}', digest):
         raise ValueError('Invalid compatibility shim identity')
+    owner_check = '_row.st_uid != 0 or _row.st_mode & 0o022'
+    namespace_owner = ''
+    if namespace_marker:
+        owner_check = '_row.st_mode & 0o022 or (_row.st_uid != 0 and not _unmapped_owner(_row.st_uid))'
+        namespace_owner = '''def _unmapped_owner(uid):
+    # Steam can run with only the calling account mapped into its user namespace.
+    with open('/proc/sys/kernel/overflowuid', encoding='ascii') as stream:
+        overflow = int(stream.read())
+    if uid != overflow or uid == _os.geteuid():
+        return False
+    with open('/proc/self/uid_map', encoding='ascii') as stream:
+        ranges = [tuple(map(int, line.split())) for line in stream]
+    return bool(ranges) and all(start > 0 and host >= 0 and size > 0 for start, host, size in ranges)
+'''
     return f'''#!/usr/bin/env python3
 """Workstation shared-mode compatibility bridge (WS1)."""
 import hashlib as _hashlib
 import os as _os
 import stat as _stat
 import sys as _sys
-_marker = {MARKER!r}
+{namespace_owner}_marker = {MARKER!r}
 try:
     _fd = _os.open(_marker, _os.O_RDONLY | _os.O_NOFOLLOW | _os.O_NONBLOCK)
 except FileNotFoundError:
@@ -50,7 +64,7 @@ except FileNotFoundError:
 else:
     try:
         _row = _os.fstat(_fd)
-        if not _stat.S_ISREG(_row.st_mode) or _row.st_uid != 0 or _row.st_mode & 0o022 or _os.read(_fd, 64) != b'shared\\n':
+        if not _stat.S_ISREG(_row.st_mode) or {owner_check} or _os.read(_fd, 64) != b'shared\\n':
             raise RuntimeError('Unsafe shared-mode marker')
         _shared = True
     finally:
@@ -82,7 +96,7 @@ WORKER = r'''
 import hashlib, os, stat, sys, tempfile
 operation, home = sys.argv[1:]
 uid = os.geteuid()
-if uid == 0 or operation not in ('check', 'install', 'restore', 'verify'):
+if uid == 0 or operation not in ('check', 'install', 'restore', 'verify', 'verify-compatible'):
     raise RuntimeError('Compatibility worker requires an ordinary account')
 fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 try:
@@ -146,10 +160,13 @@ try:
             has_backup = False
         else:
             has_backup = True
-        expected = shim(name, hashlib.sha256(saved).hexdigest())
-        if has_backup and data not in (saved, expected):
+        digest = hashlib.sha256(saved).hexdigest()
+        expected = shim(name, digest)
+        previous = shim(name, digest, namespace_marker=False)
+        if has_backup and data not in (saved, expected, previous):
             raise RuntimeError('Compatibility source changed: ' + name)
-        if operation == 'verify' and data != expected:
+        if (operation == 'verify' and data != expected
+                or operation == 'verify-compatible' and data not in (expected, previous)):
             raise RuntimeError('Compatibility bridge missing: ' + name)
         entries.append((name, original, saved, original_mode, expected, has_backup))
     if operation == 'restore':
@@ -313,7 +330,7 @@ class WorkstationHost(Host):
             old = {str(home / '.local/share/processlasso-linux' / name) for home in self.accounts for name in MODULES}
             if any(os.fsdecode(word) in old for word in words if word):
                 raise RuntimeError('Close workstation legacy launcher PID ' + process.name)
-        self.worker('verify' if self.bridges_required else 'check')
+        self.worker('verify-compatible' if self.bridges_required else 'check')
 
     def enroll(self, account):
         """Enroll both fixed account identities before core activation refreshes admission (WS1)."""
@@ -322,7 +339,7 @@ class WorkstationHost(Host):
         for name in ACCOUNTS:
             super().enroll(name)
 
-    def verify(self, account):
+    def verify(self, account, *, compatible_bridges=False):
         """Verify both fixed accounts against the shared socket and compatibility bridges (WS1)."""
         marker, _ = Installer(host=self).read(Path(MARKER))
         if marker != b'shared\n':
@@ -336,7 +353,7 @@ class WorkstationHost(Host):
         self.workstation_routes()
         for name in ACCOUNTS:
             super().verify(name)
-        self.worker('verify')
+        self.worker('verify-compatible' if compatible_bridges else 'verify')
 
 
 def main(argv=None):
@@ -344,7 +361,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--stage', type=Path)
-    for name in ('check', 'verify', 'rollback', 'uninstall'):
+    for name in ('check', 'verify', 'repair-bridges', 'rollback', 'uninstall'):
         action.add_argument('--' + name, action='store_true')
     args = parser.parse_args(argv)
     if os.geteuid() != 0:
@@ -355,16 +372,22 @@ def main(argv=None):
         host.legacy()
         print('Workstation launch routes and legacy process exit verified')
         return
-    installer.checked(installer.private, create=not args.verify, private=True)
+    existing_only = args.verify or args.repair_bridges
+    installer.checked(installer.private, create=not existing_only, private=True)
     lock = installer.private / 'lock'
-    fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | (0 if args.verify else os.O_CREAT), 0o600)
+    fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | (0 if existing_only else os.O_CREAT), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.verify:
+        if existing_only:
             current = installer.document('current.json')
             for name, record in current['files'].items():
                 if hashlib.sha256(installer.read(installer.path(name))[0]).hexdigest() != record['sha256']:
                     raise RuntimeError('Managed file changed: ' + name)
+            if args.repair_bridges:
+                if (installer.private / 'pending.json').exists():
+                    raise RuntimeError('Pending core transaction retained; run --rollback first')
+                host.verify(ACCOUNTS[0], compatible_bridges=True)
+                host.worker('install')
             host.verify(ACCOUNTS[0])
         elif args.stage:
             if (installer.private / 'pending.json').exists():

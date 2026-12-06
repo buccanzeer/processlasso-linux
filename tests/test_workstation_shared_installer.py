@@ -1,6 +1,7 @@
 """Exercise workstation compatibility bridges without host accounts/services (WS1)."""
 import importlib.util
 import hashlib
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -55,6 +56,21 @@ class BridgeTests(unittest.TestCase):
         self.worker('restore')
         for name, original in self.original.items():
             self.assertEqual((self.runtime / name).read_bytes(), original)
+            self.assertEqual((self.runtime / ('.pll-original-' + name)).read_bytes(), original)
+
+    def test_upgrade_previous_bridges_with_marker_present(self):
+        self.worker('install')
+        for name, original in self.original.items():
+            previous = adapter.shim(name, hashlib.sha256(original).hexdigest(), namespace_marker=False)
+            (self.runtime / name).write_bytes(previous)
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text('shared\n')
+        self.worker('verify-compatible')
+        with self.assertRaisesRegex(RuntimeError, 'bridge missing'):
+            self.worker('verify')
+        self.worker('install')
+        self.worker('verify')
+        for name, original in self.original.items():
             self.assertEqual((self.runtime / ('.pll-original-' + name)).read_bytes(), original)
 
     def test_reject_changed_source_without_partial_writes(self):
@@ -126,6 +142,40 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 exec(code, {'__name__': '__main__', '__file__': str(self.runtime / 'main.py')})
         execute.assert_called_once_with('/usr/bin/python3', ['/usr/bin/python3', '/usr/local/lib/processlasso-linux/main.py', '--', 'game', 'arg space'])
+
+    def test_overflow_uid_is_accepted_only_without_mapped_root(self):
+        digest = hashlib.sha256(self.original['main.py']).hexdigest()
+        code = adapter.shim('main.py', digest).decode().replace(repr(adapter.MARKER), repr(str(self.marker)))
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text('shared\n')
+        original_fstat = os.fstat
+
+        for uid_map, owner, allowed in (
+            ('1501 1501 1\n', 65534, True),
+            ('0 0 4294967295\n', 65534, False),
+            ('1501 1501 1\n', 1501, False),
+            ('', 65534, False),
+        ):
+            with self.subTest(uid_map=uid_map, owner=owner):
+                def marker_stat(fd):
+                    fields = list(original_fstat(fd))
+                    fields[4] = owner
+                    return os.stat_result(fields)
+
+                def proc_metadata(path, *, encoding):
+                    return io.StringIO({
+                        '/proc/sys/kernel/overflowuid': '65534\n',
+                        '/proc/self/uid_map': uid_map,
+                    }[path])
+
+                namespace = {'__name__': '__main__', '__file__': str(self.runtime / 'main.py'),
+                             'open': proc_metadata}
+                with mock.patch('os.fstat', side_effect=marker_stat), \
+                        mock.patch('os.geteuid', return_value=1501), \
+                        mock.patch('os.execv', side_effect=SystemExit) as execute:
+                    with self.assertRaises(SystemExit if allowed else RuntimeError):
+                        exec(code, namespace)
+                    self.assertEqual(execute.called, allowed)
 
 
 class RouteTests(unittest.TestCase):

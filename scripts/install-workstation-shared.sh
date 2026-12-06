@@ -13,14 +13,15 @@ fi
 case "${1:-}" in
     -h|--help)
         cat <<'HELP'
-Usage: bash scripts/install-workstation-shared.sh [--check | --verify | --rollback | --uninstall]
+Usage: bash scripts/install-workstation-shared.sh [--check | --verify | --repair-bridges | --rollback | --uninstall]
 Install or update the shared runtime for user and streaming on this workstation.
+Use --repair-bridges to refresh the account launchers while the runtime is live.
 Run as user from the local-runtime checkout. Sudo prompts in your terminal.
 Quit both legacy Process Lasso desktops before the initial installation.
 HELP
         exit 0
         ;;
-    ''|--check|--verify|--rollback|--uninstall) ;;
+    ''|--check|--verify|--repair-bridges|--rollback|--uninstall) ;;
     *)
         printf 'Unknown option: %s\n' "$1" >&2
         exit 2

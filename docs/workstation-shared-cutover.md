@@ -49,6 +49,11 @@ in [Shared settings and runtime](shared-runtime.md#import-an-existing-accounts-s
 
 ## Update and rollback
 
+For an installed system, run `bash scripts/install-workstation-shared.sh --repair-bridges`
+to refresh both accounts' compatibility bridges without restarting the daemon.
+This updates older bridges that reject the shared-mode marker inside Steam's
+user namespace. Retry the game from Steam after the command succeeds.
+
 Run the same install command to update. It revalidates the existing account
 launchers and preserves the settings and recovery ledgers. Use
 `bash scripts/install-workstation-shared.sh --rollback` to restore the
