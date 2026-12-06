@@ -38,8 +38,9 @@ Steam handoff.
 - **Games** shows active sessions and scheduler status below your game defaults and profiles.
   A green flash marks newly detected sessions. Use the account settings to configure affinity,
   nice priority, wrappers, environment, launch autofocus, and MFG.
-- **Shared machine settings** manages the monitor interval, ProBalance, scheduler
-  preferences, and feature switches. Changes require permission to edit shared settings.
+- **ProBalance** contains the machine-wide throttling and exemption settings.
+- **Settings** contains the monitor interval, CPU defaults, optional features, and scheduler
+  preferences, including the game CCD preference. These two tabs share one settings draft.
 
 See [Process policy semantics](docs/policy-semantics.md), [GPU monitoring](docs/gpu-monitoring.md),
 and [Optional hardware features](docs/feature-flags.md).

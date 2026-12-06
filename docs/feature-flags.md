@@ -1,6 +1,6 @@
 # Optional hardware features
 
-Use **Shared machine settings → General → Features** to control optional runtime actions.
+Use **Settings → Features** to control optional runtime actions.
 Saved account preferences remain available when a machine-wide switch is off.
 
 ## NVIDIA DLSS Multi Frame Generation
