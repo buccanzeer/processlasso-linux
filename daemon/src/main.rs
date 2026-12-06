@@ -15,6 +15,7 @@
 //! and snapshots root-managed local enrollment before starting workers.
 mod activation;
 mod automatic_policy;
+mod drm_runtime;
 mod launch_placement;
 mod process_control;
 mod runtime;

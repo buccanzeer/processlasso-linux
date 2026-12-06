@@ -85,8 +85,21 @@ and RAM samples intact. The desktop reads these device-level values from the sha
 The daemon also reads NVIDIA framebuffer bytes and GPU shader utilization per process when
 the driver provides them. It joins driver PIDs only when the adjacent process scans report the
 same PID and kernel start time. Historical utilization is restricted to samples recorded after
-the preceding process scan. The process table leaves unavailable counters blank. DRM per-process
-metrics remain pending. [NVIDIA process queries](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceQueries.html)
+the preceding process scan. The process table leaves unavailable counters blank. For DRM,
+per-process observations come from `amdgpu`, `i915`, or `xe` fdinfo for exact live process
+lifetimes. DRM process readings are optional and independent of NVML; the supported DRM and NVML
+driver sets do not overlap. [NVIDIA process queries](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceQueries.html)
+
+DRM requests use the authenticated scheduler helper and a worker that permanently drops to the
+target account before reading `/proc/PID/fdinfo`. The helper validates the enrolled UID and exact
+PID/start-time identity, and the worker checks pidfd liveness plus all four process UID values
+before and after the scan. The runtime selects only non-root, non-zombie processes whose four UID
+values match and whose UID is enrolled. It requests at most 32 identities for one UID at a time,
+rotating through discovered processes and recently observed clients; a busy helper can defer a
+request. DRM results older than twice the current monitor interval are discarded. Each accepted
+PID observation carries its own `CLOCK_MONOTONIC` timestamp, used to calculate engine-counter
+intervals independently of other PIDs' scan times. Missing, unreadable, oversized, or incomplete
+observations leave that process's DRM metrics unavailable.
 
 The monitor interval uses the first configured key from `interval_ms`,
 `process_scan_interval_ms`, `display_refresh_interval_ms`, and `rule_enforce_interval_ms`. Values are
@@ -545,6 +558,16 @@ the service identity, initial account enrollment, files, and systemd units. It w
 interactive administrator authentication for privileged system changes. Account enrollment changes
 will remain a separate explicit action. Run normal builds as an unprivileged user; invoke authorized
 install work only from a terminal where an administrator can enter the sudo password interactively.
+
+Test shared DRM sampling with a readable AMD or Intel render node. The fixture checks two
+enrolled accounts, duplicated descriptors, a non-dumpable target, and rejected caller,
+owner, and lifetime combinations. Replace the final argument with the render node to test.
+
+```sh
+PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
+    python tests/daemon_drm_smoke.py daemon/target/release/processlasso-daemon \
+    daemon/target/release/processlasso-privileged /dev/dri/renderD129
+```
 
 ## Developer checks
 

@@ -14,6 +14,8 @@
 pub mod affinity_state;
 mod casefold;
 pub mod cpu_list;
+pub mod drm_fdinfo;
+pub mod drm_transport;
 pub mod hardware;
 pub mod io_policy_state;
 pub mod local_accounts;

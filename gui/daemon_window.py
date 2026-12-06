@@ -41,7 +41,7 @@ class DaemonWindow(QMainWindow):
         self.cpu = CpuHistoryWidget()
         self.resources = ResourceSummaryWidget()
         self.processes = self._table(
-            "PID", "Process", "UID", "CPU %", "RAM MiB", "Nice", "GPU %", "VRAM MiB",
+            "PID", "Process", "UID", "CPU %", "RAM MiB", "Nice", "GPU %", "GPU memory MiB",
             "ProBalance", "Planned policy",
         )
         self.games = self._table("Game", "Owner UID", "Launcher PID")

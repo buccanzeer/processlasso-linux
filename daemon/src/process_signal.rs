@@ -239,7 +239,7 @@ impl std::fmt::Display for PartialNice {
 impl std::error::Error for PartialNice {}
 
 /// Reject an exited pidfd after ownership validation; retry interrupted polls.
-fn ensure_live(pidfd: i32) -> io::Result<()> {
+pub(crate) fn ensure_live(pidfd: i32) -> io::Result<()> {
     loop {
         let mut descriptor = libc::pollfd {
             fd: pidfd,
@@ -292,8 +292,61 @@ unsafe fn control_child(
     gid: u32,
     operation: ChildOperation<'_>,
 ) -> ! {
+    prepare_owned_child(pidfd, report_fd, uid, gid);
+    loop {
+        let mut descriptor = libc::pollfd {
+            fd: pidfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = libc::poll(&mut descriptor, 1, 0);
+        if result == 0 {
+            break;
+        }
+        if result > 0 {
+            child_report(report_fd, 9, libc::ESRCH);
+        }
+        let errno = *libc::__errno_location();
+        if errno != libc::EINTR {
+            child_report(report_fd, 9, errno);
+        }
+    }
+    let signal = match operation {
+        ChildOperation::Signal(signal) => signal,
+        ChildOperation::ConditionalNice(identity, writes) => {
+            crate::process_nice::conditional_nice_child(pidfd, report_fd, identity, uid, writes);
+        }
+        ChildOperation::ConditionalIo(identity, writes) => {
+            crate::process_nice::conditional_io_child(pidfd, report_fd, identity, uid, writes);
+        }
+        ChildOperation::ConditionalAffinity(identity, writes) => {
+            crate::process_nice::conditional_affinity_child(
+                pidfd, report_fd, identity, uid, writes,
+            );
+        }
+        ChildOperation::Threads(identity, control) => {
+            crate::process_nice::threads_child(pidfd, report_fd, identity, uid, &control);
+        }
+    };
+    if libc::syscall(
+        libc::SYS_pidfd_send_signal,
+        pidfd,
+        signal,
+        std::ptr::null::<libc::siginfo_t>(),
+        0,
+    ) != 0
+    {
+        child_report(report_fd, 10, *libc::__errno_location());
+    }
+    child_report(report_fd, 0, 0);
+}
+
+/// Close inherited descriptors and permanently adopt account IDs for PLL-STATUS-001 workers.
+/// Retains only `retained_fd` and `report_fd`; failures emit the existing fixed stage record.
+/// This allocator-free setup arms the existing 250 ms kernel deadline before dropping IDs.
+pub(crate) unsafe fn prepare_owned_child(retained_fd: i32, report_fd: i32, uid: u32, gid: u32) {
     arm_child_deadline(report_fd, 250_000_000);
-    restrict_child_fds(pidfd, report_fd);
+    restrict_child_fds(retained_fd, report_fd);
     if libc::setgroups(0, std::ptr::null()) != 0 {
         child_report(report_fd, 1, *libc::__errno_location());
     }
@@ -348,52 +401,6 @@ unsafe fn control_child(
             child_report(report_fd, 8, libc::EPERM);
         }
     }
-    loop {
-        let mut descriptor = libc::pollfd {
-            fd: pidfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = libc::poll(&mut descriptor, 1, 0);
-        if result == 0 {
-            break;
-        }
-        if result > 0 {
-            child_report(report_fd, 9, libc::ESRCH);
-        }
-        let errno = *libc::__errno_location();
-        if errno != libc::EINTR {
-            child_report(report_fd, 9, errno);
-        }
-    }
-    let signal = match operation {
-        ChildOperation::Signal(signal) => signal,
-        ChildOperation::ConditionalNice(identity, writes) => {
-            crate::process_nice::conditional_nice_child(pidfd, report_fd, identity, uid, writes);
-        }
-        ChildOperation::ConditionalIo(identity, writes) => {
-            crate::process_nice::conditional_io_child(pidfd, report_fd, identity, uid, writes);
-        }
-        ChildOperation::ConditionalAffinity(identity, writes) => {
-            crate::process_nice::conditional_affinity_child(
-                pidfd, report_fd, identity, uid, writes,
-            );
-        }
-        ChildOperation::Threads(identity, control) => {
-            crate::process_nice::threads_child(pidfd, report_fd, identity, uid, &control);
-        }
-    };
-    if libc::syscall(
-        libc::SYS_pidfd_send_signal,
-        pidfd,
-        signal,
-        std::ptr::null::<libc::siginfo_t>(),
-        0,
-    ) != 0
-    {
-        child_report(report_fd, 10, *libc::__errno_location());
-    }
-    child_report(report_fd, 0, 0);
 }
 
 /// Arm a one-shot kernel SIGKILL deadline before dropping account IDs (PA-4).

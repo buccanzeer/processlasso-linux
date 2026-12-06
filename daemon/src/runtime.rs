@@ -11,6 +11,7 @@
 //! subscriber lifetimes do not control sampling or retain intermediate generations.
 use crate::{
     automatic_policy::{AutomaticPolicy, PolicyPass, ProcessStatePaths},
+    drm_runtime::DrmRuntime,
     process_control::{ProcessAction, ProcessControls},
     scheduler_runtime::{SchedulerController, SchedulerSettings, SchedulerStatus},
     settings::{error, Store},
@@ -373,6 +374,9 @@ impl Runtime {
         let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let mut sessions = SessionRegistry::open(session_path, boot_id.trim().to_owned())?;
         sessions.retain_enrolled(allowed)?;
+        let mut drm = process_state_paths
+            .as_ref()
+            .and_then(|_| DrmRuntime::start().ok());
         let (mut controls, mut automatic_policy) =
             AutomaticPolicy::open(process_state_paths, boot_id.trim());
         let mut scheduler = SchedulerController::new(
@@ -503,6 +507,13 @@ impl Runtime {
                         sampler.invalidate_cpu_intervals();
                     }
                     previous_scan = samples.as_ref().and_then(|_| epoch_micros());
+                    if let Some(drm) = &mut drm {
+                        drm.project(
+                            samples.as_deref_mut().unwrap_or(&mut []),
+                            &allowed,
+                            last_interval.saturating_mul(2),
+                        );
+                    }
                     let games_verified =
                         reconcile_sessions(&mut sessions, &sampler, samples.as_deref());
                     let game_members = sessions.member_identities().collect();

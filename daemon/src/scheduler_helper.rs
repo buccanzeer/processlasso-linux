@@ -103,6 +103,19 @@ pub fn request_process_action(
     Ok(())
 }
 
+/// Request typed DRM observations for a bounded homogeneous-UID batch (PLL-STATUS-001).
+/// Returned rows carry per-PID monotonic scan times in request order; absent rows are incomplete.
+pub fn request_drm_observations(
+    uid: u32,
+    identities: &[ProcessIdentity],
+) -> io::Result<Vec<Option<crate::drm_transport::DrmObservation>>> {
+    let request = crate::drm_transport::request(uid, identities)?;
+    let mut stream = authenticated_helper()?;
+    stream.write_all(&request)?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    crate::drm_transport::read_reply(&mut stream, identities.len())
+}
+
 /// A failure before sending an action or a verified helper refusal with no successful writes.
 #[derive(Debug)]
 struct ProcessNotApplied(io::Error);
@@ -499,7 +512,18 @@ fn serve_connection(
 ) -> io::Result<()> {
     check_peer(stream, daemon_uid)?;
     configure_stream(stream)?;
-    serve_frame(stream, backend, |uid, identity, operation| {
+    let mut prefix = [0; 8];
+    stream.read_exact(&mut prefix)?;
+    if prefix[..4] == crate::drm_transport::MAGIC {
+        let (uid, identities) =
+            crate::drm_transport::read_request(stream, prefix[4..8].try_into().unwrap())?;
+        let result = enrolled_accounts(daemon_uid).and_then(|accounts| {
+            let gid = *accounts.get(&uid).ok_or(io::ErrorKind::PermissionDenied)?;
+            crate::drm_transport::collect(uid, gid, &identities)
+        });
+        return crate::drm_transport::write_reply(stream, result);
+    }
+    serve_prefixed_frame(stream, backend, prefix, |uid, identity, operation| {
         let enrolled = enrolled_accounts(daemon_uid)?;
         let gid = *enrolled.get(&uid).ok_or(io::ErrorKind::PermissionDenied)?;
         match operation {
@@ -525,13 +549,26 @@ fn serve_connection(
 }
 
 /// Validate one complete request and emit one fixed response using an already authenticated stream.
+#[cfg(test)]
 fn serve_frame(
     stream: &mut (impl Read + Write),
     backend: &mut impl SchedulerBackend,
     process_action: impl FnOnce(u32, ProcessIdentity, ProcessOperation) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut prefix = [0; 8];
+    stream.read_exact(&mut prefix)?;
+    serve_prefixed_frame(stream, backend, prefix, process_action)
+}
+
+/// Dispatch a validated transport prefix while retaining the existing process control framing.
+fn serve_prefixed_frame(
+    stream: &mut (impl Read + Write),
+    backend: &mut impl SchedulerBackend,
+    prefix: [u8; 8],
+    process_action: impl FnOnce(u32, ProcessIdentity, ProcessOperation) -> io::Result<()>,
+) -> io::Result<()> {
     let mut request = [0; 24];
-    stream.read_exact(&mut request[..8])?;
+    request[..8].copy_from_slice(&prefix);
     let magic: [u8; 4] = request[..4].try_into().unwrap();
     if magic == PROCESS_MAGIC {
         stream.read_exact(&mut request[8..])?;
