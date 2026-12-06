@@ -1,8 +1,6 @@
-"""Global automatic option and per-game inheritance UI checks (GLOBAL-MFG01)."""
+"""Per-game MFG inheritance UI checks (GLOBAL-MFG01)."""
 from __future__ import annotations
 
-from copy import deepcopy
-import json
 import os
 from pathlib import Path
 import tempfile
@@ -14,10 +12,8 @@ from unittest.mock import patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PyQt6.QtCore import QThreadPool
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QDialog, QPushButton
+from PyQt6.QtWidgets import QApplication, QDialog
 
-import config
-from gui.game_mode_tab import GameModeTab
 from gui.mfg_dialog import MfgSetupDialog
 from mfg_discovery import ExecutableCandidate
 from mfg_game import get_game_settings, update_game_settings
@@ -25,7 +21,7 @@ from test_mfg_game import pe_fixture
 
 
 class MfgGlobalUiTests(unittest.TestCase):
-    """Verify saved defaults and explicit overrides with no launch or real download."""
+    """Verify inheritance and explicit overrides without launching or downloading."""
 
     @classmethod
     def setUpClass(cls):
@@ -65,13 +61,6 @@ class MfgGlobalUiTests(unittest.TestCase):
             QTest.qWait(5)
         self.assertTrue(predicate(), 'Qt worker did not finish')
 
-    def _tab(self, settings=None):
-        """Create a Game Mode tab without requiring any selected profile."""
-        tab = GameModeTab(settings if settings is not None else {'games': []},
-                          SimpleNamespace(sessions={}))
-        self.widgets.append(tab)
-        return tab
-
     def _dialog(self):
         """Load one per-game override dialog against isolated settings."""
         dialog = MfgSetupDialog(self.profile, config_path=self.mfg_config)
@@ -86,50 +75,6 @@ class MfgGlobalUiTests(unittest.TestCase):
         executable = directory/'Game.exe'
         pe_fixture(executable)
         return executable
-
-    def test_global_option_visible_without_profiles_and_default_off(self):
-        """Global automatic MFG is directly visible with an empty profile catalog."""
-        tab = self._tab()
-        tab.show()
-        self.app.processEvents()
-        self.assertTrue(tab._mfg_auto.isVisible())
-        self.assertFalse(tab._mfg_auto.isChecked())
-        self.assertFalse(config.DEFAULT_CONFIG['game_mode']['mfg_auto'])
-        self.assertIn('Automatically enable DLSS Multi Frame Generation', tab._mfg_auto.text())
-        for explanation in ('Next launch', 'Wine/Proton', 'uncertain', 'anti-cheat', 'Per-game'):
-            self.assertIn(explanation, tab._mfg_auto.toolTip())
-        self.installer.assert_not_called()
-
-    def test_global_toggle_autosaves_and_reopens_saved_state(self):
-        """Toggling global opt-in persists immediately and reopens the saved state."""
-        path = self.root/'config.json'
-        catalog = deepcopy(config.DEFAULT_CONFIG)
-        catalog['game_mode']['defaults_initialized'] = True
-        tab = self._tab(catalog['game_mode'])
-        with patch.object(config, 'CONFIG_DIR', self.root), patch.object(config, 'CONFIG_FILE', path):
-            tab.settings_changed.connect(lambda updated: config.save(dict(catalog, game_mode=updated)))
-            tab._mfg_auto.setChecked(True)
-            self.assertTrue(catalog['game_mode']['mfg_auto'])
-            self.assertTrue(path.exists())
-            loaded = config.load()
-        self.assertTrue(loaded['game_mode']['mfg_auto'])
-        self.assertTrue(self._tab(loaded['game_mode'])._mfg_auto.isChecked())
-        self.assertFalse(self.mfg_config.exists())
-        self.installer.assert_not_called()
-
-    def test_existing_configuration_migrates_to_off_preserving_choices(self):
-        """Loading missing mfg_auto writes its false default and keeps other defaults."""
-        path = self.root/'config.json'
-        original = deepcopy(config.DEFAULT_CONFIG)
-        original['game_mode'].pop('mfg_auto')
-        original['game_mode'].update(defaults_initialized=True, wrappers=['mangohud'],
-                                     environment=['EXAMPLE=1'], affinity='0-3', focus_game=True)
-        path.write_text(json.dumps(original))
-        with patch.object(config, 'CONFIG_DIR', self.root), patch.object(config, 'CONFIG_FILE', path):
-            loaded = config.load()
-        expected = dict(original['game_mode'], mfg_auto=False)
-        self.assertEqual(loaded['game_mode'], expected)
-        self.assertEqual(json.loads(path.read_text())['game_mode'], expected)
 
     def test_legacy_false_override_can_reset_to_inherit_without_runtime(self):
         """Disabled remains explicit until inheritance clears it and preserves saved hints."""

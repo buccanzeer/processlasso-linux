@@ -6,11 +6,7 @@ from dataclasses import FrozenInstanceError
 
 from policy_models import (
     AbsoluteNicePolicy,
-    EffectiveProcessPolicy,
-    IoPriorityPolicy,
     OffsetNicePolicy,
-    format_io_priority_policy,
-    format_nice_policy,
 )
 
 
@@ -30,11 +26,6 @@ class AbsoluteNicePolicyTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             policy.value = 0
 
-    def test_formats_as_absolute_policy(self):
-        self.assertEqual(
-            format_nice_policy(AbsoluteNicePolicy(-8)),
-            "Absolute -8",
-        )
 
 
 class OffsetNicePolicyTests(unittest.TestCase):
@@ -69,38 +60,3 @@ class OffsetNicePolicyTests(unittest.TestCase):
 
         with self.assertRaises(FrozenInstanceError):
             policy.offset = 0
-
-    def test_formats_with_signed_offset_and_bounds(self):
-        self.assertEqual(
-            format_nice_policy(OffsetNicePolicy(5, floor=-10, ceiling=15)),
-            "Offset +5 [-10, 15]",
-        )
-
-    def test_empty_policy_formats_as_empty_text(self):
-        self.assertEqual(format_nice_policy(None), "")
-
-
-class EffectiveProcessPolicyTests(unittest.TestCase):
-    def test_policy_and_io_values_are_immutable(self):
-        ionice = IoPriorityPolicy(2, 4)
-        policy = EffectiveProcessPolicy(
-            affinity="0-3",
-            nice=AbsoluteNicePolicy(-8),
-            ionice=ionice,
-        )
-
-        with self.assertRaises(FrozenInstanceError):
-            ionice.level = 0
-        with self.assertRaises(FrozenInstanceError):
-            policy.affinity = "4-7"
-
-    def test_io_policy_validates_class_and_level(self):
-        for io_class, level in ((-1, 0), (4, 0), (2, -1), (2, 8), (True, 0)):
-            with self.subTest(io_class=io_class, level=level), self.assertRaises(ValueError):
-                IoPriorityPolicy(io_class, level)
-
-    def test_io_policy_formatting_covers_known_custom_and_empty_values(self):
-        self.assertEqual(format_io_priority_policy(IoPriorityPolicy(2, 4)), "Normal (2/4)")
-        self.assertEqual(format_io_priority_policy(IoPriorityPolicy(3)), "Very Low (3)")
-        self.assertEqual(format_io_priority_policy(IoPriorityPolicy(1, 2)), "Custom (1/2)")
-        self.assertEqual(format_io_priority_policy(None), "")

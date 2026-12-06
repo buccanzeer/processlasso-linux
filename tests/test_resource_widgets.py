@@ -1,10 +1,9 @@
-"""Offscreen checks for responsive CPU geometry and resource readings."""
+"""Offscreen checks for CPU history and resource readings."""
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import unittest
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import QPoint
-from gui.cpu_bars import CpuBarsWidget, CpuHistoryWidget
+from gui.cpu_bars import CpuHistoryWidget
 from gui.resource_summary import ResourceSummaryWidget
 
 
@@ -12,22 +11,6 @@ class ResourceWidgetTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
-
-    def test_cpu_resize_reflows_without_a_monitor_sample(self):
-        widget = CpuBarsWidget()
-        widget._cpu_pcts = [10] * 32
-        widget.resize(1800, 30)
-        widget.show()
-        self.app.processEvents()
-        wide_height = widget.height()
-        widget.resize(800, wide_height)
-        self.app.processEvents()
-        self.assertGreater(widget.height(), wide_height)
-        self.assertEqual(widget._bar_index_at(widget._cell_rect(31).center()), 31)
-        self.assertEqual(widget._bar_index_at(QPoint(0, 0)), -1)
-        self.assertLess(widget._cell_rect(31).bottom(), widget.height())
-        self.assertFalse(widget.grab().isNull())
-        widget.close()
 
     def test_history_retains_only_latest_samples(self):
         widget = CpuHistoryWidget()

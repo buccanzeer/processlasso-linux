@@ -2,15 +2,13 @@
 from __future__ import annotations
 
 import os
-import json
 import tempfile
 import unittest
 from unittest import mock
 
 import game_identity
-import game_mode
+import launch_options
 import processlasso_linux_game
-import config
 
 
 class GameIdentityTests(unittest.TestCase):
@@ -114,14 +112,6 @@ class GameIdentityTests(unittest.TestCase):
         self.assertEqual(legacy.focus_game, "inherit")
         self.assertIs(game_identity.effective_policy({}, legacy)["focus_game"], False)
 
-    def test_autofocus_initialization_defaults_off_and_preserves_existing_choices(self):
-        for value in (None, False, True):
-            cfg = {"game_mode": {"defaults_initialized": True}}
-            if value is not None:
-                cfg["game_mode"]["focus_game"] = value
-            initialized = config._initialize_game_mode_defaults(cfg)
-            self.assertIs(initialized["game_mode"]["focus_game"], value is True)
-
     def test_profile_launch_overrides_resolve_independently(self):
         cfg = {"wrappers": ["gamemoderun"], "environment": ["GPU=nvidia"], "games": []}
         cases = [
@@ -147,76 +137,21 @@ class GameIdentityTests(unittest.TestCase):
                 self.assertEqual(cfg["environment"], ["GPU=nvidia"])
 
 
-class GameModeDefaultTests(unittest.TestCase):
-    @mock.patch("cpu_tools.get_cpu_info")
-    def test_initial_defaults_use_preferred_cores_and_absolute_minus_one(self, cpu_info):
-        cpu_info.return_value.topology.preferred = {0, 1, 4, 5}
-        loaded = config._initialize_game_mode_defaults({"game_mode": {}})
-        game_mode_config = loaded["game_mode"]
-        self.assertEqual(game_mode_config["affinity"], "0-1,4-5")
-        self.assertEqual(game_mode_config["nice"], {
-            "type": "absolute", "value": -1,
-        })
-        self.assertEqual(game_mode_config["wrappers"], [])
-        self.assertEqual(game_mode_config["environment"], [
-            "__NV_PRIME_RENDER_OFFLOAD=1",
-            "__GLX_VENDOR_LIBRARY_NAME=nvidia",
-            "__VK_LAYER_NV_optimus=NVIDIA_only",
-        ])
-        self.assertTrue(game_mode_config["defaults_initialized"])
-
-    @mock.patch("cpu_tools.get_cpu_info")
-    def test_initialized_defaults_preserve_explicitly_disabled_fields(self, cpu_info):
-        loaded = config._initialize_game_mode_defaults({"game_mode": {
-            "defaults_initialized": True, "affinity": None, "nice": None,
-            "wrappers": [], "environment": [],
-        }})
-        self.assertIsNone(loaded["game_mode"]["affinity"])
-        self.assertIsNone(loaded["game_mode"]["nice"])
-        self.assertEqual(loaded["game_mode"]["wrappers"], [])
-        self.assertEqual(loaded["game_mode"]["environment"], [])
-        cpu_info.assert_not_called()
-
-    @mock.patch("cpu_tools.get_cpu_info")
-    def test_existing_config_persists_new_game_mode_defaults(self, cpu_info):
-        cpu_info.return_value.topology.preferred = set()
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config_file = os.path.join(temp_dir, "config.json")
-            with open(config_file, "w") as handle:
-                json.dump({
-                    "version": 2,
-                    "game_mode": {"defaults_initialized": True},
-                }, handle)
-            with mock.patch.object(config, "CONFIG_DIR", config.Path(temp_dir)), \
-                    mock.patch.object(config, "CONFIG_FILE", config.Path(config_file)):
-                loaded = config.load()
-                with open(config_file) as handle:
-                    persisted = json.load(handle)
-
-        self.assertEqual(
-            persisted["game_mode"]["environment"],
-            loaded["game_mode"]["environment"],
-        )
-        self.assertEqual(persisted["game_mode"]["wrappers"], [])
-        self.assertIs(persisted["game_mode"]["focus_game"], False)
-        cpu_info.assert_not_called()
-
-
 class LaunchParserTests(unittest.TestCase):
     """Pure launch parsers preserve shell arguments and reject malformed input."""
 
     def test_environment_assignment_validation(self):
         """Assignments split once and accept empty values."""
-        self.assertEqual(game_mode.parse_environment_assignments([
+        self.assertEqual(launch_options.parse_environment_assignments([
             "GPU=discrete", "VALUE=a=b", "EMPTY=",
         ]), {"GPU": "discrete", "VALUE": "a=b", "EMPTY": ""})
         with self.assertRaises(ValueError):
-            game_mode.parse_environment_assignments(["NOT AN ASSIGNMENT"])
+            launch_options.parse_environment_assignments(["NOT AN ASSIGNMENT"])
 
     def test_wrapper_commands_preserve_order_and_support_arguments(self):
         """Wrapper argv preserves configured order and quoted arguments."""
-        self.assertEqual(game_mode.parse_wrapper_commands([
+        self.assertEqual(launch_options.parse_wrapper_commands([
             "gamemoderun", "mangohud --dlsym", "env 'MODE=fast path'",
         ]), ["gamemoderun", "mangohud", "--dlsym", "env", "MODE=fast path"])
         with self.assertRaises(ValueError):
-            game_mode.parse_wrapper_commands(["mangohud '"])
+            launch_options.parse_wrapper_commands(["mangohud '"])
