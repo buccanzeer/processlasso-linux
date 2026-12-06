@@ -16,6 +16,7 @@ from gui.cpu_bars import CpuHistoryWidget
 from gui.daemon_bridge import DaemonBridge
 from gui.daemon_settings import SharedSettingsEditor
 from gui.dialogs import IoNiceDialog
+from gui.process_rule_actions import ProcessRuleActions
 from gui.resource_summary import ResourceSummaryWidget
 
 
@@ -49,6 +50,8 @@ class DaemonWindow(QMainWindow):
         self.action_status = QLabel()
         self.action_status.setTextFormat(Qt.TextFormat.PlainText)
         self.action_status.hide()
+        self.process_rules = ProcessRuleActions(self._bridge, self)
+        self.process_rules.status.connect(self._show_action_status)
         self.game_status = QLabel()
         self.scheduler_status = QLabel()
         self.cpu = CpuHistoryWidget()
@@ -248,6 +251,9 @@ class DaemonWindow(QMainWindow):
         affinity = menu.addAction("Change current affinity…")
         renice = menu.addAction("Change current nice…")
         ionice = menu.addAction("Change current I/O priority…")
+        menu.addSeparator()
+        self.process_rules.add_to_menu(menu, process)
+        menu.addSeparator()
         terminate = menu.addAction("Terminate process…")
         kill = menu.addAction("Force kill process…")
         action = menu.exec(self.processes.viewport().mapToGlobal(point))
@@ -300,8 +306,10 @@ class DaemonWindow(QMainWindow):
         )
 
     def _show_action_requested(self, submitted, message):
-        if not submitted:
-            message = "The daemon is disconnected or handling another request."
+        self._show_action_status(message if submitted else "The daemon is disconnected or handling another request.")
+
+    def _show_action_status(self, message):
+        """Display the result of an action started from the Processes screen."""
         self.action_status.setText(message)
         self.action_status.show()
 

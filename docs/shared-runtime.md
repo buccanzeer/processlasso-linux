@@ -513,10 +513,14 @@ The tray tooltip reports the connection state, then the average available CPU sa
 Without a system tray, `--minimized` starts the window minimized. Monitoring continues in the daemon.
 
 The **Shared machine settings** tab contains monitor, CPU, feature, scheduler, and ProBalance
-controls, plus saved process rules. The **My game settings** tab contains the account's profiles
+controls. The **My game settings** tab contains the account's profiles
 and launch overrides under a separate revision. The forms preserve unknown settings and
-keep invalid input in the draft. Process rules and game profiles can be added, edited, removed,
-and reordered. Profile IDs remain stable.
+keep invalid input in the draft. Game profile IDs remain stable when edited or reordered.
+
+Right-click a process owned by your account and use the **Always** actions to set CPU affinity,
+CPU priority, or I/O priority for that exact process name. These shared rules apply across enrolled
+accounts. Clear an individual field in its editor or choose **Clear Always settings** to clear all
+three for that name.
 
 Use the save button in each tab to publish the changed sections together. If someone saves
 that scope while you are editing, your draft stays open and a save against the older revision

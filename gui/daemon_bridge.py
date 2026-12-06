@@ -32,6 +32,7 @@ class DaemonBridge(QObject):
     runtime_received = pyqtSignal(object)
     status_changed = pyqtSignal(str)
     settings_result = pyqtSignal(object)
+    process_rules_result = pyqtSignal(object)
     process_signal_result = pyqtSignal(object)
     process_nice_result = pyqtSignal(object)
     process_control_result = pyqtSignal(object)
@@ -103,6 +104,10 @@ class DaemonBridge(QObject):
     def submit_settings(self, base_revision, changes):
         """Copy one revisioned edit into the slot; return False when unavailable."""
         return self._submit("settings", base_revision, deepcopy(changes))
+
+    def submit_process_rules(self, base_revision, rules):
+        """Apply a named process-rule edit through the shared settings revision."""
+        return self._submit("process_rules", base_revision, {"process_policies": deepcopy(rules)})
 
     def submit_account_settings(self, base_revision, changes):
         """Queue a copied account patch in the bounded request slot (PLL-ACCOUNT)."""
@@ -199,6 +204,7 @@ class DaemonBridge(QObject):
             try:
                 method = {
                     "settings": "patch_settings",
+                    "process_rules": "patch_settings",
                     "account_settings": "patch_settings",
                     "process": "signal_process",
                     "nice": "renice_process",
@@ -248,6 +254,7 @@ class DaemonBridge(QObject):
             kind, value = result
             output = {
                 "settings": self.settings_result,
+                "process_rules": self.process_rules_result,
                 "account_settings": self.account_settings_result,
                 "process": self.process_signal_result,
                 "nice": self.process_nice_result,

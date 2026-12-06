@@ -8,7 +8,7 @@ import copy
 import re
 import uuid
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QScrollArea,
@@ -296,11 +296,14 @@ class RecordForm(QWidget):
 class RecordDialog(QDialog):
     """Validate an isolated record before replacing its ordered draft row."""
 
-    def __init__(self, record, profile, parent=None):
+    def __init__(self, record, profile, parent=None, *, policy_fields=None):
         """Create a process policy or game profile editor without modifying its input."""
         super().__init__(parent)
         self.setWindowTitle("Game profile" if profile else "Saved process rule")
-        self.form = RecordForm(record, PROFILE if profile else POLICY, profile=profile)
+        specs = PROFILE if profile else POLICY
+        if policy_fields is not None:
+            specs = [spec for spec in specs if spec[0] in policy_fields]
+        self.form = RecordForm(record, specs, profile=profile)
         self.error = QLabel()
         self.error.setWordWrap(True)
         self.result_record = None
@@ -308,13 +311,18 @@ class RecordDialog(QDialog):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.form)
+        if policy_fields is not None:
+            name = QLabel(record["process_name"])
+            name.setTextFormat(Qt.TextFormat.PlainText)
+            layout.addWidget(name)
         layout.addWidget(scroll)
         layout.addWidget(self.error)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.resize(850, 650)
+        width, height = (850, 650) if policy_fields is None else (520, 210)
+        self.resize(width, height)
 
     def accept(self):
         """Validate required profile data and assign missing legacy IDs only on acceptance."""
@@ -344,15 +352,13 @@ class RecordList(QWidget):
 
     changed = pyqtSignal()
 
-    def __init__(self, records, *, profile=False, parent=None):
+    def __init__(self, records, parent=None):
         """Display stable IDs and names; edits preserve arbitrary per-record extensions."""
         super().__init__(parent)
         self.records = copy.deepcopy(records)
-        self.profile = profile
         self.list = QListWidget()
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Later matching process rules override earlier fields." if not profile else
-                               "Profile IDs remain stable. Launch wrappers still require account-local approval."))
+        layout.addWidget(QLabel("Profile IDs remain stable. Launch wrappers still require account-local approval."))
         layout.addWidget(self.list)
         row = QHBoxLayout()
         for label, callback in (("Add…", self.add), ("Edit…", self.edit), ("Remove", self.remove),
@@ -368,14 +374,14 @@ class RecordList(QWidget):
         """Render ordered names and immutable IDs after a draft list mutation."""
         self.list.clear()
         for record in self.records:
-            self.list.addItem(f"{record.get('name' if self.profile else 'process_name', '(unnamed)')}  ·  "
-                              f"{record.get('id' if self.profile else 'policy_id', 'legacy: no ID')}")
+            self.list.addItem(f"{record.get('name', '(unnamed)')}  ·  "
+                              f"{record.get('id', 'legacy: no ID')}")
         self.list.setCurrentRow(min(selected, len(self.records) - 1))
 
     def add(self):
         """Append one accepted new record with a fresh stable ID."""
-        record = {"id" if self.profile else "policy_id": str(uuid.uuid4())}
-        dialog = RecordDialog(record, self.profile, self)
+        record = {"id": str(uuid.uuid4())}
+        dialog = RecordDialog(record, True, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.records.append(dialog.result_record)
             self.refresh(len(self.records) - 1)
@@ -386,7 +392,7 @@ class RecordList(QWidget):
         index = self.list.currentRow()
         if index < 0:
             return
-        dialog = RecordDialog(self.records[index], self.profile, self)
+        dialog = RecordDialog(self.records[index], True, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.records[index] = dialog.result_record
             self.refresh(index)
@@ -422,7 +428,7 @@ class SharedSettingsForms(QTabWidget):
         self.dirty = False
         self.original = {}
         self.sections = {}
-        self.policies = self.games = None
+        self.games = None
 
     def _mark(self):
         """Expose raw invalid form edits as dirty to the revision owner."""
@@ -439,10 +445,7 @@ class SharedSettingsForms(QTabWidget):
     def load(self, document):
         """Load scope-specific controls while preserving wire extensions (PLL-ACCOUNT)."""
         for name, value in document.items():
-            if name == "process_policies":
-                if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
-                    raise ValueError("process_policies must be a list of objects.")
-            elif not isinstance(value, dict):
+            if name != "process_policies" and not isinstance(value, dict):
                 raise ValueError(f"{name} must be an object.")
         game = document.get("game_mode", {})
         records = game.get("games", [])
@@ -454,7 +457,7 @@ class SharedSettingsForms(QTabWidget):
             self.removeTab(0)
             widget.deleteLater()
         self.sections = {}
-        self.policies = self.games = None
+        self.games = None
         if self.scope == "shared":
             general = QWidget()
             layout = QVBoxLayout(general)
@@ -475,12 +478,8 @@ class SharedSettingsForms(QTabWidget):
             self.sections[name] = form
             form.changed.connect(self._mark)
             self._page(title, form)
-        if self.scope == "shared":
-            self.policies = RecordList(document.get("process_policies", []))
-            self.policies.changed.connect(self._mark)
-            self.addTab(self.policies, "Process rules")
-        else:
-            self.games = RecordList(records, profile=True)
+        if self.scope == "account":
+            self.games = RecordList(records)
             self.games.changed.connect(self._mark)
             self.addTab(self.games, "My game profiles")
         self.dirty = False
@@ -492,8 +491,6 @@ class SharedSettingsForms(QTabWidget):
             value = form.collect()
             if value != form.original:
                 result[name] = value
-        if self.policies is not None and self.policies.records != self.original.get("process_policies", []):
-            result["process_policies"] = copy.deepcopy(self.policies.records)
         if self.games is not None and self.games.records != self.original.get("game_mode", {}).get("games", []):
             result.setdefault("game_mode", {})["games"] = copy.deepcopy(self.games.records)
         return result

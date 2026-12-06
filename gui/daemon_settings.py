@@ -22,6 +22,11 @@ def _serialize(document):
     return json.dumps(document, sort_keys=True, allow_nan=False)
 
 
+def _machine_sections(settings):
+    """Select the settings owned by the regular forms."""
+    return {name: value for name, value in settings.items() if name != "process_policies"}
+
+
 class SharedSettingsEditor(QWidget):
     """Keep the user's draft separate from the daemon's latest committed state."""
 
@@ -99,6 +104,12 @@ class SharedSettingsEditor(QWidget):
         if self._latest is not None and snapshot.revision < self._latest.revision:
             return
         self._latest = snapshot
+        if self.forms.dirty and not self._saving and self._scope == "shared":
+            # Hidden process rules do not invalidate an unrelated machine settings draft.
+            if _serialize(_machine_sections(snapshot.settings)) == _serialize(_machine_sections(self._base.settings)):
+                self._base = snapshot
+                self.revision.setText(f"Editing revision {snapshot.revision}")
+                return
         if self._saving or self.forms.dirty:
             if snapshot.revision != self._base.revision:
                 self.revision.setText(
@@ -120,7 +131,7 @@ class SharedSettingsEditor(QWidget):
     def _save(self):
         """Validate and submit a revision patch to this editor's scope (PLL-ACCOUNT)."""
         try:
-            draft = self.forms.collect()
+            draft = _machine_sections(self.forms.collect())
             base = self._base.settings
             changes = {
                 name: value for name, value in draft.items()

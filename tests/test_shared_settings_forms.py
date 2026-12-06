@@ -82,10 +82,7 @@ class SharedSettingsFormsTests(unittest.TestCase):
         expected = copy.deepcopy(document)
         expected["monitor"]["interval_ms"] = 750
         self.assertEqual(result, expected)
-        forms.policies.list.setCurrentRow(1)
-        forms.policies.move(-1)
-        self.assertEqual([p["policy_id"] for p in forms.collect()["process_policies"]], ["b", "a"])
-        self.assertEqual(document["process_policies"][0]["policy_id"], "a")
+        self.assertEqual(forms.collect()["process_policies"], document["process_policies"])
 
     def test_invalid_form_and_conflict_keep_raw_input_and_original_revision(self):
         """Invalid edits survive stream updates; corrected saves still use the original base."""
@@ -114,7 +111,7 @@ class SharedSettingsFormsTests(unittest.TestCase):
     def test_only_structured_settings_are_shown_in_both_scopes(self):
         """Both editors expose their form pages directly."""
         for scope, tabs in (
-            ("shared", ["General", "ProBalance", "Machine game CCD", "Process rules"]),
+            ("shared", ["General", "ProBalance", "Machine game CCD"]),
             ("account", ["My game defaults", "My game profiles"]),
         ):
             with self.subTest(scope=scope):
