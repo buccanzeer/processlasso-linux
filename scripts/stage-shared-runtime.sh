@@ -38,7 +38,7 @@ client_modules=(
     mfg_discovery.py mfg_game.py mfg_pe.py mfg_runtime.py mfg_supervision.py policy_models.py
     processlasso_linux_game.py processlasso_linux_settings.py settings_migration.py windows_theme.py
     gui/__init__.py gui/cpu_bars.py gui/daemon_bridge.py gui/daemon_settings.py gui/daemon_window.py
-    gui/dialogs.py gui/mfg_dialog.py gui/process_rule_actions.py gui/resource_summary.py gui/shared_settings_forms.py
+    gui/dialogs.py gui/games_page.py gui/mfg_dialog.py gui/process_rule_actions.py gui/resource_summary.py gui/shared_settings_forms.py
 )
 for module in "${client_modules[@]}"; do
     install -m 0644 -- "$source_dir/$module" "$client_dir/$module"
