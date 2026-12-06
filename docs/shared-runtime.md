@@ -512,19 +512,15 @@ window or quit the desktop; closing the window hides it while keeping its daemon
 The tray tooltip reports the connection state, then the average available CPU sample while connected.
 Without a system tray, `--minimized` starts the window minimized. Monitoring continues in the daemon.
 
-The **Shared settings** tab provides **Structured settings** and **Advanced JSON** views over one draft.
-Structured settings group general monitor, CPU, feature, and scheduler values; ProBalance settings;
-game defaults; saved process rules; and game profiles. They preserve unknown keys and values until
-they are edited, validate changed fields, and keep invalid raw input in the draft. Process rules and
-game profiles can be added, edited, removed, and reordered; profile IDs remain stable. Advanced JSON
-edits the same settings object directly. Switch views to carry a valid draft between them, then select
-**Save shared settings** to publish changed top-level sections as one revision-checked update. Settings
-committed by other accounts appear live. If another account saves while you edit, the editor keeps
-your draft and the daemon rejects a save based on the previous revision. Select **Discard draft and
-load latest** to replace both views with the newest snapshot.
+The **Shared machine settings** tab contains monitor, CPU, feature, scheduler, and ProBalance
+controls, plus saved process rules. The **My game settings** tab contains the account's profiles
+and launch overrides under a separate revision. The forms preserve unknown settings and
+keep invalid input in the draft. Process rules and game profiles can be added, edited, removed,
+and reordered. Profile IDs remain stable.
 
-The **My game settings** tab edits that account's profiles and launch overrides against its own
-revision. It does not expose the machine's CCD preference.
+Use the save button in each tab to publish the changed sections together. If someone saves
+that scope while you are editing, your draft stays open and a save against the older revision
+is rejected. Select **Discard draft and load latest** to load the newest saved settings.
 
 ## Import an existing account's settings
 
