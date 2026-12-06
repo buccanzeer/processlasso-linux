@@ -54,6 +54,19 @@ cat > "$bin_dir/processlasso-linux-settings" <<'EOF'
 #!/usr/bin/env bash
 exec /usr/bin/python3 /usr/local/lib/processlasso-linux/processlasso_linux_settings.py "$@"
 EOF
+# PLL-STATUS-001: MFG uses the shared catalog while retaining account-local configuration.
+cat > "$bin_dir/processlasso-linux-mfg" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/python3 /usr/local/lib/processlasso-linux/mfg_game.py "$@"
+EOF
+# PLL-STATUS-001: all recognized historical global names enter the shared desktop/game client.
+for alias in processlasso process-lasso; do
+    for suffix in '' -game; do
+        printf '#!/usr/bin/env bash\nexec /usr/local/bin/processlasso-linux%s "$@"\n' "$suffix" > "$bin_dir/$alias$suffix"
+        chmod 0755 -- "$bin_dir/$alias$suffix"
+    done
+done
+chmod 0755 -- "$bin_dir/processlasso-linux-mfg"
 chmod 0755 -- "$bin_dir/processlasso-linux" "$bin_dir/processlasso-linux-game" \
     "$bin_dir/processlasso-linux-settings"
 

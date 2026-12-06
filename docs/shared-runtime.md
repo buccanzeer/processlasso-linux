@@ -1,8 +1,41 @@
 # Shared settings and runtime
 
 PLL-STATUS-001 provides a Rust settings daemon with one process, hardware, and game-session polling
-owner. The Python desktop and launcher can connect to this shared runtime. Automatic deployment
-and legacy cutover are pending. Sampling continues while all clients are disconnected.
+owner. The Python desktop and launcher can connect to this shared runtime. Sampling continues while
+all clients are disconnected. On CachyOS, `bash install-shared.sh` builds and installs the shared
+package from an ordinary local account, then requests interactive administrator authentication for
+system changes. The invoking account is enrolled by default; additional accounts use the explicit
+`--enroll ACCOUNT` operation.
+
+## Shared package lifecycle
+
+Run `bash install-shared.sh` from the source checkout as an ordinary local account. The command
+requires Rust/Cargo, Python 3 with `psutil` and `PyQt6`, systemd, sudo, and access to a local
+administrator who can enter the password interactively. It builds and stages as the caller and
+uses sudo for the package transaction. Quit the legacy application before cutover. The installer
+checks known processes and configured entrypoints and reports any running backend or entrypoint
+that could bypass the shared launchers. Put any independently maintained copies of the old
+backend out of service before switching.
+
+The invoking account is enrolled during installation. Enroll another existing local account with
+`bash install-shared.sh --enroll ACCOUNT`. After enrollment, that account must start a fresh login
+session to receive the supplementary socket-group membership. Verify managed package digests,
+socket ownership, and an authenticated read-only request as the installed account with
+`bash install-shared.sh --verify`. Re-run `bash install-shared.sh` to build and install an update.
+
+Use `bash install-shared.sh --rollback` to restore the saved prior package generation, or to undo
+an incomplete first installation. Use `bash install-shared.sh --uninstall` to remove the managed
+package. Uninstall preserves account settings, runtime ledgers, and the service identity that
+owns the saved state. Before clearing the shared-mode fence,
+uninstall checks same-boot recovery ledgers. Nonempty restoration debt, malformed or unreadable
+state, and unknown recovery files block removal. The installer retains the fence and recovery
+metadata and restarts previously active shared units when possible, so the shared runtime can
+reconcile the state; retry removal after reboot when the relevant ledgers are boot-local and no
+longer carry current-boot debt. The shared-mode marker also blocks the legacy `install.sh`.
+
+The package lifecycle was exercised in a networkless systemd guest with synthetic accounts. The
+check covered install, separate enrollment, upgrade, rollback, refusal while a legacy backend was
+active, recovery-data refusal, and uninstall with settings preserved.
 
 ## Settings protocol
 
@@ -552,12 +585,11 @@ temporary demand, and verifies game and manual ownership. It also checks cooldow
 daemon restart and retries a restoration after the target temporarily loses sufficient `RLIMIT_NICE`
 headroom.
 
-These commands build and stage files and run the isolated smoke fixture. Production deployment is
-planned as one human-facing install command that provisions
-the service identity, initial account enrollment, files, and systemd units. It will require
-interactive administrator authentication for privileged system changes. Account enrollment changes
-will remain a separate explicit action. Run normal builds as an unprivileged user; invoke authorized
-install work only from a terminal where an administrator can enter the sudo password interactively.
+These commands build and stage files and run the isolated activation fixture. For a production
+installation, use the [shared package lifecycle](#shared-package-lifecycle) command above. It
+provisions the service identity, enrolls the invoking account, installs the files and systemd units,
+and requires interactive administrator authentication for privileged system changes. Further
+account enrollment is an explicit operation.
 
 Test shared DRM sampling with a readable AMD or Intel render node. The fixture checks two
 enrolled accounts, duplicated descriptors, a non-dumpable target, and rejected caller,
@@ -574,10 +606,12 @@ PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private 
 Build with `cargo build --locked --manifest-path daemon/Cargo.toml`. Run the Rust tests with
 `cargo test --locked --manifest-path daemon/Cargo.toml` and the Python client tests with
 `python -m unittest discover -s tests -p test_daemon_client.py`.
+Run `python tests/shared_installer_smoke.py` for isolated installer transaction checks.
 
 The optional multi-account smoke test uses a disposable user namespace with subordinate UID and
 GID mappings. Three distinct kernel-authenticated UIDs save revisions, receive live updates, and
-observe an identical process and hardware generation. A fourth UID is denied. Two overlapping games
+observe an identical process and hardware generation. Concurrent edits commit once, and a failed
+durable save publishes no revision. A fourth UID is denied. Two overlapping games
 owned by different accounts survive a daemon restart while their processes stay live. Each exit is
 then published. Restart retains the committed revision and exposes a new runtime instance identifier. The actual launcher
 test rejects a stale registration, then verifies that a game inherits the selected profile's affinity and nice

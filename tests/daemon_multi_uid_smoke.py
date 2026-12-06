@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from daemon_client import DaemonClient, SettingsRejected
+from daemon_client import DaemonClient, SettingsConflict, SettingsRejected
 import daemon_launch
 import mfg_game  # Loaded before the fixture forks and changes to a mapped UID.
 import processlasso_linux_game as launcher
@@ -57,17 +57,28 @@ def serve_client(uid, socket_path, channel, enrolled):
                     channel.send(("game", (reply.id, os.getuid(), os.getpid())))
                 else:
                     revision, changes = operation
-                    channel.send(("committed", client.patch_settings(revision, changes)))
+                    try:
+                        result = client.patch_settings(revision, changes)
+                    except SettingsConflict as exc:
+                        channel.send(("conflict", exc.current))
+                    except SettingsRejected as exc:
+                        channel.send(("rejected", exc.code))
+                    else:
+                        channel.send(("committed", result))
     except Exception as exc:
         channel.send(("error", repr(exc)))
     finally:
         channel.close()
 
 
-def receive(channel, expected):
+def read_response(channel):
     if not channel.poll(5):
-        raise TimeoutError(f"client did not return {expected}")
-    kind, value = channel.recv()
+        raise TimeoutError("client did not reply")
+    return channel.recv()
+
+
+def receive(channel, expected):
+    kind, value = read_response(channel)
     if kind != expected:
         raise AssertionError(f"expected {expected}, got {kind}: {value}")
     return value
@@ -86,7 +97,7 @@ def run_daemon(command, socket_path):
     with subprocess.Popen(command) as server:
         try:
             wait_for_socket(socket_path, server)
-            yield
+            yield server
         finally:
             server.terminate()
             try:
@@ -226,7 +237,7 @@ def check_shared_runtime(binary):
                    "--runtime-state-dir", str(boot_state)]
         for uid in client_uids:
             command.extend(("--allow-uid", str(uid)))
-        with run_daemon(command, socket_path), ExitStack() as stack:
+        with run_daemon(command, socket_path) as server, ExitStack() as stack:
             clients = [start_client(context, uid, socket_path, clients_stack) for uid in client_uids]
             initial = [receive(client, "snapshot") for client in clients]
             if any(snapshot.revision != 0 for snapshot in initial):
@@ -238,6 +249,35 @@ def check_shared_runtime(binary):
                     client.send("next")
                     if receive(client, "update") != saved:
                         raise AssertionError("client did not receive the committed revision")
+            # Queue both writers before reading either reply. The losing account
+            # receives the winning revision, and all three subscriptions see it once.
+            revision = saved.revision
+            for index, client in enumerate(clients[:2]):
+                client.send((revision, {"monitor": {"interval_ms": 850 + index}}))
+            responses = dict(read_response(client) for client in clients[:2])
+            assert set(responses) == {"committed", "conflict"}
+            saved = responses["committed"]
+            assert saved.revision == revision + 1
+            assert responses["conflict"] == saved
+            for client in clients:
+                client.send("next")
+                assert receive(client, "update") == saved
+
+            # Block only the next durable temporary write inside this fixture.
+            collision = (temp_path / "settings.json").with_suffix(f".tmp.{server.pid}")
+            collision.write_bytes(b"occupied test file")
+            proposed = {"monitor": {"interval_ms": 900}}
+            clients[2].send((saved.revision, proposed))
+            assert receive(clients[2], "rejected") == "persistence_failed"
+            assert collision.read_bytes() == b"occupied test file"
+            collision.unlink()
+            clients[2].send((saved.revision, proposed))
+            saved = receive(clients[2], "committed")
+            assert saved.revision == revision + 2
+            for client in clients:
+                client.send("next")
+                assert receive(client, "update") == saved
+
             for index, client in enumerate(clients[:2]):
                 client.send(("register", f"Example game {index + 1}"))
             games = [receive(client, "game") for client in clients[:2]]
@@ -272,7 +312,8 @@ def check_shared_runtime(binary):
             verify_real_launcher(context, client_uids[1], socket_path, returning, saved.revision)
             clients[2].send("stop")
             returning.send("stop")
-    print("Three authenticated UIDs shared settings and a runtime generation. Fourth UID denied. "
+    print("Three authenticated UIDs shared a runtime generation. Concurrent edits produced one commit; "
+          "a failed save published nothing. Fourth UID denied. "
           "Restart retained settings and two live games. Each exit was published. "
           "The ordinary launcher inherited shared placement and skipped an unapproved wrapper. Policy proposals exempted games from default affinity.")
 

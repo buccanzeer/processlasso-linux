@@ -5,6 +5,12 @@
 
 set -e
 
+# PLL-STATUS-001: legacy install/uninstall must never bypass an installed shared-mode fence.
+if [[ -e /etc/processlasso-linux/daemon-mode || -L /etc/processlasso-linux/daemon-mode || -e /var/lib/processlasso-linux-installer/current.json || -e /var/lib/processlasso-linux-installer/pending.json ]]; then
+    printf 'Shared runtime is managed here. Use bash install-shared.sh (or --uninstall/--rollback).\n' >&2
+    exit 1
+fi
+
 INSTALL_DIR="$HOME/.local/share/processlasso-linux"
 LAUNCHER="/usr/local/bin/processlasso-linux"
 GAME_LAUNCHER="/usr/local/bin/processlasso-linux-game"
