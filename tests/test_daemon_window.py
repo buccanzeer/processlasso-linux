@@ -19,6 +19,9 @@ import main
 
 
 class FakeBridge(QObject):
+    account_settings_received = pyqtSignal(object)
+    account_settings_result = pyqtSignal(object)
+    account_status_changed = pyqtSignal(str)
     settings_received = pyqtSignal(object)
     runtime_received = pyqtSignal(object)
     status_changed = pyqtSignal(str)
@@ -31,12 +34,14 @@ class FakeBridge(QObject):
         super().__init__()
         self.stopped = False
         self.requests = []
+        self.account_requests = []
         self.process_requests = []
         self.nice_requests = []
         self.control_requests = []
 
     def start(self):
         self.status_changed.emit("connected")
+        self.account_status_changed.emit("connected")
 
     def stop(self):
         self.stopped = True
@@ -57,6 +62,11 @@ class FakeBridge(QObject):
         self.control_requests.append((instance, process, io_class, level))
         return True
 
+    def submit_account_settings(self, revision, changes):
+        """Capture independent account patches (PLL-ACCOUNT)."""
+        self.account_requests.append((revision, changes))
+        return True
+
     def submit_settings(self, revision, changes):
         self.requests.append((revision, changes))
         return True
@@ -72,6 +82,32 @@ class DaemonWindowTests(unittest.TestCase):
         self.window = DaemonWindow(bridge=self.bridge)
         self.addCleanup(self.window.close)
         self.editor = self.window.settings
+
+    def test_account_draft_revision_environment_and_reply_are_independent(self):
+        """Shared commits cannot overwrite account environments or edits (PLL-ACCOUNT)."""
+        account = self.window.account_settings
+        self.bridge.settings_received.emit(SettingsSnapshot(2, {"game_mode": {"ccd_preference": "cache"}}))
+        self.bridge.account_settings_received.emit(SettingsSnapshot(8, {"game_mode": {
+            "environment": ["PLAYER=one"], "games": [{"id": "game", "name": "Game",
+            "environment": ["PLAYER=two"]}]}}))
+        account.forms.sections["game_mode"].fields["environment"].input.setPlainText("PLAYER=three")
+        self.bridge.settings_received.emit(SettingsSnapshot(3, {"game_mode": {"ccd_preference": "frequency"}}))
+        account.save.click()
+        self.assertEqual(self.bridge.requests, [])
+        revision, changes = self.bridge.account_requests[0]
+        self.assertEqual(revision, 8)
+        self.assertEqual(changes["game_mode"]["environment"], ["PLAYER=three"])
+        self.assertEqual(changes["game_mode"]["games"][0]["environment"], ["PLAYER=two"])
+        self.bridge.settings_result.emit(SettingsSnapshot(4, {"game_mode": {"ccd_preference": "cache"}}))
+        self.assertTrue(account._saving)
+        self.bridge.account_settings_result.emit(SettingsConflict(SettingsSnapshot(9, {"game_mode": {}})))
+        self.assertFalse(account._saving)
+        self.assertIn("PLAYER=three", account.document.toPlainText())
+        self.assertEqual(self.editor._base.revision, 4)
+        self.assertEqual(account._base.revision, 8)
+        self.assertNotIn("ccd_preference", account.forms.sections["game_mode"].fields)
+        self.assertIsNone(self.editor.forms.games)
+        self.assertEqual(set(self.editor.forms.sections["game_mode"].fields), {"ccd_preference"})
 
     def test_remote_save_and_conflict_preserve_original_draft(self):
         initial = SettingsSnapshot(1, {"monitor": {"interval_ms": 1000}, "scheduler": {}})

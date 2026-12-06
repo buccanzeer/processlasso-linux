@@ -1,4 +1,4 @@
-"""Structured shared-setting draft controls for PLL-STATUS-001.
+"""Structured machine/account draft controls for PLL-ACCOUNT.
 
 Boundaries: controls return copied wire records, preserve untouched keys and values,
 and validate changed fields before draft replacement. Input widgets retain raw errors.
@@ -380,9 +380,10 @@ class SharedSettingsForms(QTabWidget):
 
     changed = pyqtSignal()
 
-    def __init__(self, parent=None):
-        """Start empty; load() replaces controls only when the draft owner permits it."""
+    def __init__(self, parent=None, *, scope="shared"):
+        """Own controls for shared machine or account game settings (PLL-ACCOUNT)."""
         super().__init__(parent)
+        self.scope = scope
         self.dirty = False
         self.original = {}
         self.sections = {}
@@ -401,7 +402,7 @@ class SharedSettingsForms(QTabWidget):
         self.addTab(scroll, title)
 
     def load(self, document):
-        """Load validated section shapes while preserving exact known and unknown values."""
+        """Load scope-specific controls while preserving wire extensions (PLL-ACCOUNT)."""
         for name, value in document.items():
             if name == "process_policies":
                 if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
@@ -418,39 +419,46 @@ class SharedSettingsForms(QTabWidget):
             self.removeTab(0)
             widget.deleteLater()
         self.sections = {}
-        general = QWidget()
-        layout = QVBoxLayout(general)
-        for name, specs in GENERAL.items():
-            layout.addWidget(QLabel(name.replace("_", " ").title()))
-            form = RecordForm(document.get(name, {}), specs)
-            self.sections[name] = form
-            form.changed.connect(self._mark)
-            layout.addWidget(form)
-        layout.addStretch()
-        self._page("General", general)
-        for title, name, specs in (("ProBalance", "probalance", PROBALANCE),
-                                   ("Game defaults", "game_mode", GAME)):
+        self.policies = self.games = None
+        if self.scope == "shared":
+            general = QWidget()
+            layout = QVBoxLayout(general)
+            for name, specs in GENERAL.items():
+                layout.addWidget(QLabel(name.replace("_", " ").title()))
+                form = RecordForm(document.get(name, {}), specs)
+                self.sections[name] = form
+                form.changed.connect(self._mark)
+                layout.addWidget(form)
+            layout.addStretch()
+            self._page("General", general)
+            sections = (("ProBalance", "probalance", PROBALANCE),
+                        ("Machine game CCD", "game_mode", GAME[:1]))
+        else:
+            sections = (("My game defaults", "game_mode", GAME[1:]),)
+        for title, name, specs in sections:
             form = RecordForm(document.get(name, {}), specs)
             self.sections[name] = form
             form.changed.connect(self._mark)
             self._page(title, form)
-        self.policies = RecordList(document.get("process_policies", []))
-        self.games = RecordList(records, profile=True)
-        self.policies.changed.connect(self._mark)
-        self.games.changed.connect(self._mark)
-        self.addTab(self.policies, "Process rules")
-        self.addTab(self.games, "Game profiles")
+        if self.scope == "shared":
+            self.policies = RecordList(document.get("process_policies", []))
+            self.policies.changed.connect(self._mark)
+            self.addTab(self.policies, "Process rules")
+        else:
+            self.games = RecordList(records, profile=True)
+            self.games.changed.connect(self._mark)
+            self.addTab(self.games, "My game profiles")
         self.dirty = False
 
     def collect(self):
-        """Return a validated whole draft, retaining absent sections until actually edited."""
+        """Collect changed scope controls, retaining untouched wire values (PLL-ACCOUNT)."""
         result = copy.deepcopy(self.original)
         for name, form in self.sections.items():
             value = form.collect()
             if value != form.original:
                 result[name] = value
-        if self.policies.records != self.original.get("process_policies", []):
+        if self.policies is not None and self.policies.records != self.original.get("process_policies", []):
             result["process_policies"] = copy.deepcopy(self.policies.records)
-        if self.games.records != self.original.get("game_mode", {}).get("games", []):
+        if self.games is not None and self.games.records != self.original.get("game_mode", {}).get("games", []):
             result.setdefault("game_mode", {})["games"] = copy.deepcopy(self.games.records)
         return result

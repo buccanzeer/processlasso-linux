@@ -45,6 +45,11 @@ def serve_client(uid, socket_path, channel, enrolled):
                     channel.send(("update", next(updates)))
                 elif operation == "runtime":
                     channel.send(("runtime", client.get_runtime()))
+                elif operation[0] == "account":
+                    channel.send(("account", client.get_settings(scope="account")))
+                elif operation[0] == "patch_account":
+                    revision, changes = operation[1:]
+                    channel.send(("account", client.patch_settings(revision, changes, scope="account")))
                 elif operation[0] == "register_stale":
                     try:
                         client.register_game("Stale launch", settings_revision=operation[1])
@@ -123,18 +128,23 @@ def verify_shared_generation(clients, revision, games=()):
     raise AssertionError("clients did not observe the same current runtime generation")
 
 
-def run_game_wrapper(uid, socket_path):
+def run_game_wrapper(uid, socket_path, expected_environment):
+    """Run the real launcher with a dummy game that checks one inherited variable."""
     os.setuid(uid)
     os.environ.clear()
     os.environ["PATH"] = "/usr/bin:/bin"
     daemon_launch.DaemonClient = lambda: DaemonClient(socket_path)
-    local_approvals = daemon_launch.LaunchApprovals(socket_path.parent / "unapproved")
-    daemon_launch.LaunchApprovals = lambda: local_approvals
-    raise SystemExit(launcher.main(["--daemon", "--no-mfg", "--no-focus-game", "/usr/bin/sleep", "20"]))
+    command = [
+        "/usr/bin/sh", "-c", 'test "$PLL_ACCOUNT_FIXTURE" = "$1" || exit 47; exec /usr/bin/sleep 20',
+        "fixture", expected_environment,
+    ]
+    raise SystemExit(launcher.main([
+        "--daemon", "--no-mfg", "--no-focus-game", "--profile", "launch-placement", *command,
+    ]))
 
 
-def verify_real_launcher(context, uid, socket_path, observer, revision):
-    # An unapproved `false` wrapper would exit immediately if executed.
+def verify_real_launchers(context, owners, socket_path, observer, revision):
+    """Use the same profile ID for two accounts and require different launch environments."""
     selected_cpu = min(os.sched_getaffinity(0))
     inherited_nice = os.getpriority(os.PRIO_PROCESS, 0)
     expected_nice = max(-15, min(19, inherited_nice + 3))
@@ -144,51 +154,65 @@ def verify_real_launcher(context, uid, socket_path, observer, revision):
             {"process_name": "SLEEP", "nice": 9},
             {"process_name": "sleep", "ionice_class": 2, "ionice_level": 4},
         ],
-        "game_mode": {
-        "wrappers": ["/usr/bin/false"], "nice": inherited_nice, "games": [{
-            "id": "launch-placement", "name": "sleep", "executable_aliases": ["sleep"],
-            "affinity": str(selected_cpu), "nice": {"type": "offset", "offset": 3},
-        }],
-    }}))
+    }))
     saved = receive(observer, "committed")
-    observer.send(("register_stale", revision))
-    assert receive(observer, "rejected") == "launch_settings_changed"
+    snapshots = []
+    for uid, channel, marker in owners:
+        channel.send(("account",))
+        initial = receive(channel, "account")
+        channel.send(("patch_account", initial.revision, {"game_mode": {"games": [{
+            "id": "launch-placement", "name": "sleep", "executable_aliases": ["sleep"],
+            "environment": [f"PLL_ACCOUNT_FIXTURE={marker}"],
+            "affinity": str(selected_cpu), "nice": {"type": "offset", "offset": 3},
+        }]}}))
+        private = receive(channel, "account")
+        assert private.revision == initial.revision + 1
+        channel.send(("register_stale", initial.revision))
+        assert receive(channel, "rejected") == "launch_settings_changed"
+        snapshots.append(private)
+    for (_, channel, _), snapshot in zip(owners, snapshots):
+        channel.send(("account",))
+        assert receive(channel, "account") == snapshot
     verify_shared_generation([observer], saved.revision)
-    child = context.Process(target=run_game_wrapper, args=(uid, socket_path))
-    child.start()
+
+    running = []
     try:
+        for uid, _, marker in owners:
+            process = context.Process(target=run_game_wrapper, args=(uid, socket_path, marker))
+            process.start()
+            running.append((uid, process))
         deadline = time.monotonic() + 4
-        while child.is_alive() and time.monotonic() < deadline:
+        while all(child.is_alive() for _, child in running) and time.monotonic() < deadline:
             observer.send("runtime")
             runtime = receive(observer, "runtime")
-            executed = any(
-                process.pid == child.pid and process.comm == "sleep"
-                for process in runtime.processes or ()
-            )
-            if executed and runtime.games_verified and any(
-                game.owner_uid == uid and game.root_pid == child.pid and game.name == "sleep"
-                for game in runtime.games
+            sampled = {row.pid: row for row in runtime.processes or ()}
+            active = {(row.owner_uid, row.root_pid, row.name) for row in runtime.games}
+            if runtime.games_verified and all(
+                (uid, child.pid, "sleep") in active and child.pid in sampled
+                and sampled[child.pid].comm == "sleep" for uid, child in running
             ):
-                process = next(p for p in runtime.processes if p.pid == child.pid)
-                assert process.planned_policy.affinity_kind is None
-                assert process.planned_policy.nice.value == 9
-                assert process.planned_policy.ionice == (2, 4)
-                assert any(p.planned_policy and p.planned_policy.affinity_kind == "default"
-                           for p in runtime.processes if p.pid != child.pid)
-                assert os.sched_getaffinity(child.pid) == {selected_cpu}
-                assert os.getpriority(os.PRIO_PROCESS, child.pid) == expected_nice
+                for _, child in running:
+                    row = sampled[child.pid]
+                    assert row.planned_policy.affinity_kind is None
+                    assert row.planned_policy.nice.value == 9
+                    assert row.planned_policy.ionice == (2, 4)
+                    assert os.sched_getaffinity(child.pid) == {selected_cpu}
+                    assert os.getpriority(os.PRIO_PROCESS, 0) == inherited_nice
+                    assert os.getpriority(os.PRIO_PROCESS, child.pid) == expected_nice
                 break
             time.sleep(0.05)
         else:
-            raise AssertionError("ordinary game did not launch and register with unapproved overrides")
+            results = [(uid, child.exitcode) for uid, child in running]
+            raise AssertionError(f"dummy games failed their account environment or launch checks: {results}")
     finally:
-        child.terminate()
-        child.join(2)
-        if child.is_alive():
-            child.kill()
-            child.join()
+        for _, child in running:
+            if child.is_alive():
+                child.terminate()
+            child.join(2)
+            if child.is_alive():
+                child.kill()
+                child.join()
     verify_shared_generation([observer], saved.revision)
-
 
 def start_client(context, uid, socket_path, stack, *, enrolled=True):
     caller, worker = context.Pipe()
@@ -309,13 +333,19 @@ def check_shared_runtime(binary):
             verify_shared_generation([returning], saved.revision, games[1:])
             clients[1].send("stop")
             verify_shared_generation([returning], saved.revision)
-            verify_real_launcher(context, client_uids[1], socket_path, returning, saved.revision)
+            second = start_client(context, client_uids[1], socket_path, stack)
+            assert receive(second, "snapshot") == saved
+            verify_real_launchers(context, [
+                (client_uids[0], returning, "primary"),
+                (client_uids[1], second, "streaming"),
+            ], socket_path, returning, saved.revision)
+            second.send("stop")
             clients[2].send("stop")
             returning.send("stop")
     print("Three authenticated UIDs shared a runtime generation. Concurrent edits produced one commit; "
           "a failed save published nothing. Fourth UID denied. "
           "Restart retained settings and two live games. Each exit was published. "
-          "The ordinary launcher inherited shared placement and skipped an unapproved wrapper. Policy proposals exempted games from default affinity.")
+          "Both game wrappers inherited distinct account environments and their selected placement. Policy proposals exempted games from default affinity.")
 
 
 if __name__ == "__main__":

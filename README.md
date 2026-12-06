@@ -157,6 +157,10 @@ per-game setup.
 
 ## Install the shared runtime (CachyOS)
 
+Live cutover to the account game settings change is paused. Keep the existing per-user runtime and
+Steam launch handoff in place until cutover resumes. The shared runtime documentation describes the
+account scopes, protected legacy archive, and explicit import steps.
+
 Run the installer from the source checkout as an ordinary local account. It builds and stages
 the locked Rust package, then prompts for sudo authentication in your terminal. You need Rust
 and Cargo, Python 3 with `psutil` and `PyQt6`, systemd, sudo, and a local administrator account.
@@ -183,11 +187,11 @@ recovery data, the shared-mode fence remains in place and running shared units a
 possible; use the shared runtime to reconcile the affected state or retry after reboot. Do not
 remove the fence or its recovery metadata by hand.
 
-Cutover checks reject known running legacy backends and direct or unrecognized legacy entrypoints
-that could bypass the shared launchers. Quit the legacy application before installing, then
-follow any inspection instructions printed by the installer. The cutover covers known
-processes and configured launchers. Put any independently maintained copies of the old backend
-out of service before switching. The shared mode marker blocks the legacy `install.sh`.
+When cutover resumes, checks reject known running legacy backends and direct or unrecognized legacy
+entrypoints that could bypass the shared launchers. The installer covers known processes and
+configured launchers and prints any required inspection steps. Independently maintained copies of
+the old backend must also be out of service before switching. The shared mode marker blocks the
+legacy `install.sh`.
 
 ## Install the per-user runtime
 

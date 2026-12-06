@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use settings::{error, wire, Store};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     os::{
@@ -237,14 +237,34 @@ fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// Settings scope; account identity always comes from the kernel-authenticated peer.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SettingsScope {
+    #[default]
+    Shared,
+    Account,
+}
+
+/// One store per enrolled UID bounds cached state by enrollment and the per-store wire limit.
+type AccountStores = HashMap<u32, Arc<Mutex<Store>>>;
+
 /// Strict version-1 request envelope; unknown fields and request types are rejected.
 #[derive(Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 enum Request {
     #[serde(rename = "get")]
-    Get { version: u32 },
+    Get {
+        version: u32,
+        #[serde(default)]
+        scope: SettingsScope,
+    },
     #[serde(rename = "subscribe")]
-    Subscribe { version: u32 },
+    Subscribe {
+        version: u32,
+        #[serde(default)]
+        scope: SettingsScope,
+    },
     #[serde(rename = "get_runtime")]
     GetRuntime { version: u32 },
     #[serde(rename = "subscribe_runtime")]
@@ -292,17 +312,21 @@ enum Request {
     Patch {
         version: u32,
         base_revision: u64,
+        #[serde(default)]
+        scope: SettingsScope,
         changes: Map<String, Value>,
     },
 }
 
-/// Serve bounded version-1 requests for settings, runtime snapshots, games and process actions.
+/// Serve bounded requests, selecting private settings and placement only by authenticated peer UID.
 ///
-/// A successful `register_game` reply returns its session ID and marker token only to that caller.
+/// Account commits publish only to that UID; shared commits update runtime policy. A successful
+/// `register_game` reply returns its session ID and marker token only to that caller.
 fn connection(
     mut stream: UnixStream,
     peer: Peer,
     store: Arc<Mutex<Store>>,
+    accounts: Arc<AccountStores>,
     runtime: Arc<runtime::Runtime>,
     budget: Arc<AtomicUsize>,
     process_actions_enabled: bool,
@@ -331,8 +355,8 @@ fn connection(
             }
         };
         let version = match &request {
-            Request::Get { version }
-            | Request::Subscribe { version }
+            Request::Get { version, .. }
+            | Request::Subscribe { version, .. }
             | Request::Patch { version, .. }
             | Request::GetRuntime { version }
             | Request::SubscribeRuntime { version }
@@ -352,7 +376,7 @@ fn connection(
         {
             let placement = if let Some(request) = placement {
                 let result = {
-                    let locked = store.lock().unwrap();
+                    let locked = accounts[&peer.uid].lock().unwrap();
                     launch_placement::prepare(&locked.saved, &request)
                 };
                 match result {
@@ -511,7 +535,25 @@ fn connection(
                 }
             }
         }
-        let mut locked = store.lock().unwrap();
+        let account_scope = matches!(
+            request,
+            Request::Get {
+                scope: SettingsScope::Account,
+                ..
+            } | Request::Patch {
+                scope: SettingsScope::Account,
+                ..
+            } | Request::Subscribe {
+                scope: SettingsScope::Account,
+                ..
+            }
+        );
+        let selected = if account_scope {
+            &accounts[&peer.uid]
+        } else {
+            &store
+        };
+        let mut locked = selected.lock().unwrap();
         match request {
             Request::Get { .. } => {
                 let response = wire(&locked.saved, "snapshot").unwrap();
@@ -525,7 +567,7 @@ fn connection(
             } => {
                 let previous_revision = locked.saved.revision;
                 let response = locked.patch(base_revision, &changes);
-                if locked.saved.revision != previous_revision {
+                if !account_scope && locked.saved.revision != previous_revision {
                     runtime.update_settings(runtime::PollingSettings::from_store(&locked));
                 }
                 drop(locked);
@@ -584,7 +626,7 @@ fn lock_state(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Resolve production enrollment and listener before starting the runtime owner.
+/// Resolve enrollment, lock the shared/account writer family and load one private store per enrolled UID.
 /// PLL-STATUS-001 preserves development startup behavior and removes boot-state entries for UIDs
 /// that are no longer enrolled.
 fn run(mut options: Options) -> Result<(), String> {
@@ -633,6 +675,17 @@ fn run(mut options: Options) -> Result<(), String> {
             nice: path("nice-policy.json"),
         }
     });
+    // The shared-state flock also owns every derived account filename for one durable writer.
+    let mut accounts = HashMap::new();
+    for uid in &options.allowed {
+        let mut path = options.state.as_os_str().to_owned();
+        path.push(format!(".account-{uid}.json"));
+        accounts.insert(
+            *uid,
+            Arc::new(Mutex::new(Store::open_account(PathBuf::from(path))?)),
+        );
+    }
+    let accounts = Arc::new(accounts);
     let store = Store::open(options.state)?;
     let runtime = runtime::Runtime::start(
         runtime::PollingSettings::from_store(&store),
@@ -682,12 +735,14 @@ fn run(mut options: Options) -> Result<(), String> {
             runtime.clone(),
             budget.clone(),
         );
+        let accounts = accounts.clone();
         let process_actions_enabled = options.systemd_socket;
         thread::spawn(move || {
             let _ = connection(
                 stream,
                 peer,
                 store,
+                accounts,
                 runtime,
                 budget,
                 process_actions_enabled,
