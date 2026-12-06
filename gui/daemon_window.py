@@ -1,12 +1,14 @@
 """Qt desktop for daemon-owned process, hardware, game and settings state."""
 
 from dataclasses import asdict
+from functools import lru_cache
 import os
+import pwd
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QStyle,
+    QAbstractItemView, QApplication, QCheckBox, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QStyle,
     QSystemTrayIcon, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -15,6 +17,15 @@ from gui.daemon_bridge import DaemonBridge
 from gui.daemon_settings import SharedSettingsEditor
 from gui.dialogs import IoNiceDialog
 from gui.resource_summary import ResourceSummaryWidget
+
+
+@lru_cache(maxsize=256)
+def _owner_name(uid: int) -> str:
+    """Resolve a real UID for display, with a numeric fallback for unknown accounts."""
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, OSError):
+        return str(uid)
 
 
 class DaemonWindow(QMainWindow):
@@ -27,6 +38,7 @@ class DaemonWindow(QMainWindow):
         self.resize(840, 600)
         self._bridge = bridge if bridge is not None else DaemonBridge(parent=self)
         self._runtime = None
+        self._process_sample = None
         self._own_uid = os.getuid()
         self._selected_processes = {}
         self._connected = False
@@ -42,7 +54,7 @@ class DaemonWindow(QMainWindow):
         self.cpu = CpuHistoryWidget()
         self.resources = ResourceSummaryWidget()
         self.processes = self._table(
-            "PID", "Process", "UID", "CPU %", "RAM MiB", "Nice", "GPU %", "GPU memory MiB",
+            "PID", "Process", "Owner", "CPU %", "RAM MiB", "Nice", "GPU %", "GPU memory MiB",
             "ProBalance", "Planned policy",
         )
         self.games = self._table("Game", "Owner UID", "Launcher PID")
@@ -51,9 +63,12 @@ class DaemonWindow(QMainWindow):
         self.processes.setToolTip("Right-click a process owned by your account for actions.")
         self.processes.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.processes.customContextMenuRequested.connect(self._process_menu)
+        self.hide_root = QCheckBox("Hide root processes")
+        self.hide_root.setChecked(True)
+        self.hide_root.toggled.connect(self._show_processes)
         tabs = QTabWidget()
-        tabs.addTab(self._panel(self.cpu, self.resources, self.process_status, self.processes, self.action_status),
-                    "Processes")
+        tabs.addTab(self._panel(self.cpu, self.resources, self.hide_root, self.process_status,
+                                self.processes, self.action_status), "Processes")
         tabs.addTab(self._panel(self.game_status, self.scheduler_status, self.games), "Games")
         tabs.addTab(self.account_settings, "My game settings")
         tabs.addTab(self.settings, "Shared machine settings")
@@ -153,23 +168,11 @@ class DaemonWindow(QMainWindow):
         if self._runtime is not None and frame.instance != self._runtime:
             self.cpu.clear_history()
         self._runtime = frame.instance
+        self._process_sample = frame.processes
         self._selected_processes = {
             p.pid: p for p in frame.processes or () if self._own_uid != 0 and p.uids == (self._own_uid,) * 4
         }
-        if frame.processes is None:
-            self.process_status.setText("Process sample unavailable")
-        else:
-            self.process_status.setText(f"{len(frame.processes)} processes")
-        self._set_rows(self.processes, [
-            (
-                p.pid, p.name or p.comm, str(p.uids[0]), round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1), p.nice,
-                "—" if p.gpu_percent is None else round(p.gpu_percent, 1),
-                "—" if p.gpu_memory_used is None else round(p.gpu_memory_used / 2**20, 1),
-                {None: "—", "throttled": "Throttled", "restoring": "Restoring"}[p.probalance_status],
-                self._policy_text(p.planned_policy),
-            )
-            for p in frame.processes or ()
-        ])
+        self._show_processes()
         hardware = frame.hardware
         cpu = [value for value in (hardware.cpu_percent or ()) if value is not None] if hardware else []
         if cpu:
@@ -191,6 +194,31 @@ class DaemonWindow(QMainWindow):
         mode = frame.scheduler.observed_preference if frame.scheduler else None
         state = frame.scheduler.state.replace("_", " ") if frame.scheduler else "unavailable"
         self.scheduler_status.setText(f"Scheduler {state} · Observed preference {mode or 'unknown'}")
+
+    def _show_processes(self):
+        """Apply the desktop filter to the latest process sample."""
+        sample = self._process_sample
+        if sample is None:
+            self.process_status.setText("Process sample unavailable")
+            self._set_rows(self.processes, [])
+            return
+
+        visible = [p for p in sample if p.uids[0] != 0] if self.hide_root.isChecked() else sample
+        count = str(len(visible))
+        if len(visible) != len(sample):
+            count += f" of {len(sample)}"
+        self.process_status.setText(f"{count} processes")
+        self._set_rows(self.processes, [
+            (
+                p.pid, p.name or p.comm, _owner_name(p.uids[0]),
+                round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1), p.nice,
+                "—" if p.gpu_percent is None else round(p.gpu_percent, 1),
+                "—" if p.gpu_memory_used is None else round(p.gpu_memory_used / 2**20, 1),
+                {None: "—", "throttled": "Throttled", "restoring": "Restoring"}[p.probalance_status],
+                self._policy_text(p.planned_policy),
+            )
+            for p in visible
+        ])
 
     @staticmethod
     def _policy_text(policy):

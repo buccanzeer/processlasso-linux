@@ -13,7 +13,7 @@ from daemon_client import (
     DaemonGame, DaemonHardware, DaemonProcess, DaemonScheduler, RuntimeSnapshot,
     SettingsConflict, SettingsSnapshot,
 )
-from gui.daemon_window import DaemonWindow
+from gui.daemon_window import DaemonWindow, _owner_name
 from gui.dialogs import IoNiceDialog
 import main
 
@@ -176,6 +176,43 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(self.window.processes.rowCount(), 0)
         self.assertIn("unavailable", self.window.process_status.text())
         self.assertEqual(self.window.cpu._history, [4.0])
+
+    def test_process_owners_and_root_filter_use_the_latest_sample(self):
+        root = DaemonProcess(1, 10, 0, "systemd", (0,) * 4, 0, 0, 0.0)
+        # A process with a non-root real UID remains visible, even if its effective UID is root.
+        player = DaemonProcess(15, 100, 1, "game", (42001, 0, 0, 0), 0, 0, 0.0)
+        unknown = DaemonProcess(33, 120, 1, "worker", (42002,) * 4, 0, 0, 0.0)
+
+        def get_user(uid):
+            if uid == 42002:
+                raise KeyError(uid)
+            return mock.Mock(pw_name={0: "root", 42001: "player"}[uid])
+
+        def owners_by_pid():
+            table = self.window.processes
+            return {int(table.item(row, 0).text()): table.item(row, 2).text()
+                    for row in range(table.rowCount())}
+
+        _owner_name.cache_clear()
+        self.addCleanup(_owner_name.cache_clear)
+        with mock.patch("gui.daemon_window.pwd.getpwuid", side_effect=get_user):
+            self.assertTrue(self.window.hide_root.isChecked())
+            self.bridge.runtime_received.emit(RuntimeSnapshot(
+                "daemon", 1, 5, (root, player, unknown), DaemonHardware((4.0,), None, None),
+            ))
+            self.assertEqual(self.window.processes.horizontalHeaderItem(2).text(), "Owner")
+            self.assertEqual(owners_by_pid(), {15: "player", 33: "42002"})
+            self.assertEqual(self.window.process_status.text(), "2 of 3 processes")
+
+            self.window.hide_root.setChecked(False)
+            self.assertEqual(owners_by_pid(), {1: "root", 15: "player", 33: "42002"})
+            self.assertEqual(self.window.cpu._history, [4.0])
+            self.bridge.runtime_received.emit(RuntimeSnapshot("daemon", 2, 5, (root,)))
+            self.assertEqual(owners_by_pid(), {1: "root"})
+
+            self.window.hide_root.setChecked(True)
+            self.assertEqual(owners_by_pid(), {})
+            self.assertEqual(self.window.process_status.text(), "0 of 1 processes")
 
     def test_process_action_keeps_its_captured_identity_across_restart(self):
         process = DaemonProcess(54, 430, 2, "<test>", (1000,) * 4, 5, 2**21, 65.5)
