@@ -10,7 +10,7 @@ import uuid
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QScrollArea,
     QTabWidget, QVBoxLayout, QWidget,
 )
@@ -56,77 +56,104 @@ POLICY = [("process_name", "Exact process name", "required"),
 
 
 class ValueField(QWidget):
-    """Edit one wire value; value() validates changed input, preserving untouched data."""
+    """Edit one setting and preserve untouched data when applying the draft."""
 
     changed = pyqtSignal()
 
     def __init__(self, key, kind, record, *, profile=False, parent=None):
-        """Build scalar/list/value controls from a record without normalizing saved data."""
+        """Build direct controls without normalizing missing or saved values."""
         super().__init__(parent)
         self.key, self.kind = key, kind
-        self.original = copy.deepcopy(record)
+        self.profile = profile
         self.edited = False
-        self.mode = QComboBox()
-        self.mode.addItem("Override / set value", "value")
-        if profile and key not in ("name", "source_aliases", "executable_aliases"):
-            self.mode.addItem("Inherit default", "inherit")
-        if kind in ("affinity", "nice", "policy_nice", "preference", "io_class", "io_level") or (
-            profile and key in ("wrappers", "environment")
-        ):
-            self.mode.addItem("Disabled / no policy", "disabled")
-        self.mode.addItem("Keep saved value", "keep")
-        self.input = QPlainTextEdit() if kind in ("lines", "wrappers", "environment") else QLineEdit()
-        if isinstance(self.input, QPlainTextEdit):
-            self.input.setMaximumHeight(85)
         self.choice = None
-        if kind in ("bool", "preference"):
-            self.choice = QComboBox()
-            for label, value in (("Enabled", True), ("Disabled", False)) if kind == "bool" else (
-                ("Cache", "cache"), ("Frequency", "frequency")
-            ):
-                self.choice.addItem(label, value)
+        self.inherit = None
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         value = record.get(key)
+        if kind in ("bool", "preference"):
+            self.choice = self._make_choice(value, key in record)
+            layout.addWidget(self.choice, 1)
+            return
+
+        inherited = profile and kind in ("affinity", "nice", "wrappers", "environment")
+        if inherited:
+            self.inherit = QCheckBox("Inherit default")
+            self.inherit.setChecked(key not in record or value == "inherit")
+            layout.addWidget(self.inherit)
+        controls = QWidget()
+        inputs = QHBoxLayout(controls)
+        inputs.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(controls, 1)
+
         self._nice = copy.deepcopy(value)
         if kind == "policy_nice" and value is not None:
             self._nice = {"type": record.get("nice_mode", "absolute"), "value": value,
                           "offset": record.get("nice_offset", 0),
                           "floor": record.get("nice_floor", -15),
                           "ceiling": record.get("nice_ceiling", 19)}
+        if inherited and value in ("inherit", "disabled"):
+            value = None
+            self._nice = None
         text = "\n".join(value) if isinstance(value, list) and all(isinstance(v, str) for v in value) else (
             "" if value is None else str(value))
-        if isinstance(self.input, QPlainTextEdit):
+        if kind in ("lines", "wrappers", "environment"):
+            self.input = QPlainTextEdit()
+            self.input.setMaximumHeight(85)
             self.input.setPlainText(text)
         else:
-            self.input.setText(text)
-        if self.choice is not None:
-            index = self.choice.findData(value)
-            if index >= 0:
-                self.choice.setCurrentIndex(index)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.mode)
-        layout.addWidget(self.choice if self.choice is not None else self.input, 1)
+            self.input = QLineEdit(text)
+            if kind in ("affinity", "nice", "policy_nice", "io_class", "io_level"):
+                self.input.setPlaceholderText("No policy")
+        inputs.addWidget(self.input, 1)
+
         if kind in ("affinity", "nice", "policy_nice"):
             pick = QPushButton("Choose…")
             pick.clicked.connect(self._pick)
-            layout.addWidget(pick)
-            if kind != "affinity":
-                self.input.setReadOnly(True)
-        self.mode.setCurrentIndex(self.mode.findData("keep"))
-        self.mode.currentIndexChanged.connect(self._mark)
-        self.input.textChanged.connect(self._input_changed)
-        if self.choice is not None:
-            self.choice.currentIndexChanged.connect(self._input_changed)
-        self.setToolTip("Keep saved value preserves missing keys and exact saved representation. Changes are saved explicitly.")
+            inputs.addWidget(pick)
+        if kind in ("nice", "policy_nice"):
+            self.input.setReadOnly(True)
+            clear = QPushButton("Clear")
+            clear.clicked.connect(self._clear_nice)
+            inputs.addWidget(clear)
+        else:
+            self.input.textChanged.connect(self._mark)
+        if self.inherit is not None:
+            controls.setDisabled(self.inherit.isChecked())
+            self.inherit.toggled.connect(controls.setDisabled)
+            self.inherit.toggled.connect(self._mark)
+
+    def _make_choice(self, saved, present):
+        """Offer actual settings choices and show a placeholder for unset or unknown values."""
+        choice = QComboBox()
+        if self.kind == "bool":
+            if self.profile:
+                choice.addItem("Inherit default", "inherit")
+            choice.addItem("Enabled", True)
+            choice.addItem("Disabled", False)
+            if self.profile and (not present or saved in (None, "inherit")):
+                index = choice.findData("inherit")
+            else:
+                index = choice.findData(saved) if type(saved) is bool else -1
+        else:
+            choice.addItem("Cache", "cache")
+            choice.addItem("Frequency", "frequency")
+            choice.addItem("Disabled", None)
+            index = choice.findData(saved) if present else -1
+        choice.setPlaceholderText("Unrecognized value" if present else "Default")
+        choice.setCurrentIndex(index)
+        choice.currentIndexChanged.connect(self._mark)
+        return choice
 
     def _mark(self, *_):
         """Mark raw input dirty so invalid edits remain protected from stream refresh."""
         self.edited = True
         self.changed.emit()
 
-    def _input_changed(self, *_):
-        """Choose an explicit override when a scalar/list value is edited."""
-        self.mode.setCurrentIndex(self.mode.findData("value"))
+    def _clear_nice(self):
+        """Clear the configured nice policy and preserve other fields in the draft."""
+        self._nice = None
+        self.input.clear()
         self._mark()
 
     def _pick(self):
@@ -154,25 +181,33 @@ class ValueField(QWidget):
                           if dialog.get_mode() == "offset" else
                           {"type": "absolute", "value": dialog.get_nice()})
             self.input.setText(str(self._nice))
+            self._mark()
 
     def apply(self, result):
         """Merge a validated changed value into a copied record, including flat nice fields."""
-        if not self.edited or self.mode.currentData() == "keep":
+        if not self.edited:
             return
-        mode = self.mode.currentData()
-        if mode != "value":
-            result[self.key] = "inherit" if mode == "inherit" else (
-                "disabled" if self.mode.findData("inherit") >= 0 else None)
-            return
-        raw = self.input.toPlainText() if isinstance(self.input, QPlainTextEdit) else self.input.text()
-        kind = self.kind
-        if kind not in ("lines", "wrappers", "environment"):
-            raw = raw.strip()
         if self.choice is not None:
-            value = self.choice.currentData()
-        elif kind in ("lines", "wrappers", "environment"):
+            result[self.key] = self.choice.currentData()
+            return
+        if self.inherit is not None and self.inherit.isChecked():
+            result[self.key] = "inherit"
+            return
+
+        kind = self.kind
+        raw = self.input.toPlainText() if isinstance(self.input, QPlainTextEdit) else self.input.text().strip()
+        if kind in ("affinity", "io_class", "io_level") and not raw:
+            result[self.key] = "disabled" if self.profile else None
+            return
+        if kind in ("nice", "policy_nice") and self._nice is None:
+            result[self.key] = "disabled" if self.profile else None
+            return
+        if kind in ("lines", "wrappers", "environment"):
             # Preserve literal environment values and quoted wrapper text in the wire draft.
             value = [line for line in raw.splitlines() if line.strip()]
+            if not value and self.inherit is not None:
+                result[self.key] = "disabled"
+                return
             if kind == "wrappers":
                 parse_wrapper_commands(value)
             elif kind == "environment":
@@ -244,16 +279,16 @@ class RecordForm(QWidget):
         result = copy.deepcopy(self.original)
         for field in self.fields.values():
             field.apply(result)
-        io_fields = [self.fields[key] for key in ("ionice_class", "ionice_level") if key in self.fields]
-        if any(field.edited and field.mode.currentData() != "keep" for field in io_fields):
+        io_class_field = self.fields.get("ionice_class")
+        io_level_field = self.fields.get("ionice_level")
+        if any(field is not None and field.edited for field in (io_class_field, io_level_field)):
             io_class, level = result.get("ionice_class"), result.get("ionice_level")
             if io_class is not None:
                 if type(io_class) is not int or not 0 <= io_class <= 3:
                     raise ValueError("Choose an I/O class from 0 to 3 before setting its level.")
                 if level is not None and (type(level) is not int or not 0 <= level <= 7):
                     raise ValueError("I/O level must be between 0 and 7, or disabled.")
-            elif any(field.key == "ionice_level" and field.mode.currentData() == "value"
-                     and field.edited for field in io_fields):
+            elif io_level_field is not None and io_level_field.edited and level is not None:
                 raise ValueError("Choose an I/O class from 0 to 3 before setting its level.")
         return result
 

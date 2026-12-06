@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import QApplication, QTabWidget
+from PyQt6.QtWidgets import QApplication, QComboBox, QTabWidget
 
 from daemon_client import SettingsConflict, SettingsSnapshot
 from gui.daemon_settings import SharedSettingsEditor
@@ -126,6 +126,51 @@ class SharedSettingsFormsTests(unittest.TestCase):
                 self.assertEqual(editor.findChildren(QTabWidget), [editor.forms])
                 self.assertEqual([editor.forms.tabText(i) for i in range(editor.forms.count())], tabs)
 
+    def test_direct_controls_preserve_missing_and_unknown_values(self):
+        forms = SharedSettingsForms()
+        self.addCleanup(forms.close)
+        forms.load({"monitor": {"interval_ms": 1000}, "features": {"launch_autofocus": "future"}})
+        interval = forms.sections["monitor"].fields["interval_ms"]
+        autofocus = forms.sections["features"].fields["launch_autofocus"]
+        scheduler = forms.sections["scheduler"].fields["normal_preference"]
+        self.assertEqual(interval.findChildren(QComboBox), [])
+        self.assertEqual([autofocus.choice.itemText(i) for i in range(autofocus.choice.count())],
+                         ["Enabled", "Disabled"])
+        self.assertEqual(autofocus.choice.currentIndex(), -1)
+        self.assertEqual(scheduler.choice.currentIndex(), -1)
+        interval.input.setText("750")
+        self.assertEqual(forms.collect(), {"monitor": {"interval_ms": 750},
+                                           "features": {"launch_autofocus": "future"}})
+        scheduler.choice.setCurrentIndex(scheduler.choice.findText("Disabled"))
+        self.assertIsNone(forms.collect()["scheduler"]["normal_preference"])
+        forms.load({"scheduler": {"normal_preference": None}})
+        self.assertEqual(forms.sections["scheduler"].fields["normal_preference"].choice.currentText(), "Disabled")
+
+    def test_blank_profile_overrides_disable_and_inherit_restores_defaults(self):
+        profile = {"id": "g", "name": "Game", "affinity": "0-3", "nice": {"type": "absolute", "value": 4},
+                   "environment": ["GPU=1"], "focus_game": True}
+        dialog = RecordDialog(profile, True)
+        self.addCleanup(dialog.close)
+        fields = dialog.form.fields
+        fields["affinity"].input.clear()
+        fields["nice"]._clear_nice()
+        fields["environment"].input.clear()
+        focus = fields["focus_game"].choice
+        focus.setCurrentIndex(focus.findText("Disabled"))
+        result = dialog.form.collect()
+        for key in ("affinity", "nice", "environment"):
+            self.assertEqual(result[key], "disabled")
+            fields[key].inherit.setChecked(True)
+            self.assertFalse(fields[key].input.isEnabled())
+        self.assertIs(result["focus_game"], False)
+        focus.setCurrentIndex(focus.findText("Inherit default"))
+        result = dialog.form.collect()
+        for key in ("affinity", "nice", "environment", "focus_game"):
+            self.assertEqual(result[key], "inherit")
+        fields["affinity"].inherit.setChecked(False)
+        fields["affinity"].input.setText("8-11")
+        self.assertEqual(dialog.form.collect()["affinity"], "8-11")
+
     def test_profile_inherit_disable_and_unknown_values_are_independent(self):
         """Profile modes preserve hidden values and stable identity until explicitly changed."""
         record = {"id": "stable", "name": "Game", "affinity": "0-3", "nice": "inherit",
@@ -133,9 +178,9 @@ class SharedSettingsFormsTests(unittest.TestCase):
         dialog = RecordDialog(record, True)
         self.addCleanup(dialog.close)
         field = dialog.form.fields["affinity"]
-        field.mode.setCurrentIndex(field.mode.findData("inherit"))
+        field.inherit.setChecked(True)
         wrappers = dialog.form.fields["wrappers"]
-        wrappers.mode.setCurrentIndex(wrappers.mode.findData("disabled"))
+        wrappers.input.clear()
         dialog.accept()
         expected = copy.deepcopy(record)
         expected.update(affinity="inherit", wrappers="disabled")
@@ -148,13 +193,14 @@ class SharedSettingsFormsTests(unittest.TestCase):
         self.addCleanup(form.close)
         field = form.fields["nice"]
         field._nice = {"type": "offset", "offset": 5, "floor": -10, "ceiling": 17}
-        field._input_changed()
+        field._mark()
         result = form.collect()
         self.assertEqual({key: result[key] for key in (
             "nice", "nice_mode", "nice_offset", "nice_floor", "nice_ceiling")},
             {"nice": 0, "nice_mode": "offset", "nice_offset": 5, "nice_floor": -10, "nice_ceiling": 17})
         dialog = RecordDialog({"id": "g", "name": "Game"}, True)
         self.addCleanup(dialog.close)
+        dialog.form.fields["environment"].inherit.setChecked(False)
         dialog.form.fields["environment"].input.setPlainText("bad assignment")
         dialog.accept()
         self.assertIsNone(dialog.result_record)
@@ -165,6 +211,8 @@ class SharedSettingsFormsTests(unittest.TestCase):
         """Quoted wrappers and trailing environment spaces survive; invalid syntax stays unsaved."""
         dialog = RecordDialog({"id": "game", "name": "Game"}, True)
         self.addCleanup(dialog.close)
+        for key in ("wrappers", "environment"):
+            dialog.form.fields[key].inherit.setChecked(False)
         wrappers = dialog.form.fields["wrappers"].input
         environment = dialog.form.fields["environment"].input
         wrappers.setPlainText('  wrapper --name "two words"  ')
@@ -234,7 +282,7 @@ class SharedSettingsFormsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "I/O level"):
             legacy.collect()
         level = legacy.fields["ionice_level"]
-        level.mode.setCurrentIndex(level.mode.findData("disabled"))
+        level.input.clear()
         self.assertIsNone(legacy.collect()["ionice_level"])
 
 
