@@ -108,20 +108,23 @@ class SharedSettingsFormsTests(unittest.TestCase):
         self.assertTrue(editor.forms.dirty)
         self.assertIn("revision 4", editor.revision.text())
 
-    def test_only_structured_settings_are_shown_in_both_scopes(self):
-        """Both editors expose their form pages directly."""
-        for scope, tabs in (
-            ("shared", ["General", "ProBalance", "Machine game CCD"]),
-            ("account", ["My game defaults", "My game profiles"]),
-        ):
-            with self.subTest(scope=scope):
-                bridge = Bridge()
-                editor = SharedSettingsEditor(bridge, scope=scope)
-                self.addCleanup(editor.close)
-                signal = bridge.settings_received if scope == "shared" else bridge.account_settings_received
-                signal.emit(SettingsSnapshot(1, {}))
-                self.assertEqual(editor.findChildren(QTabWidget), [editor.forms])
-                self.assertEqual([editor.forms.tabText(i) for i in range(editor.forms.count())], tabs)
+    def test_scope_pages_show_only_their_structured_settings(self):
+        bridge = Bridge()
+        machine = SharedSettingsEditor(bridge)
+        account = SharedSettingsEditor(bridge, scope="account")
+        self.addCleanup(machine.close)
+        self.addCleanup(account.close)
+        bridge.settings_received.emit(SettingsSnapshot(1, {}))
+        bridge.account_settings_received.emit(SettingsSnapshot(1, {}))
+        self.assertEqual(machine.findChildren(QTabWidget), [])
+        self.assertIsNone(machine.forms.tabs)
+        self.assertTrue(machine.forms.machine_view.isAncestorOf(machine.forms.sections["game_mode"]))
+        self.assertTrue(machine.probalance_page.isAncestorOf(machine.forms.sections["probalance"]))
+        self.assertIsNone(account.probalance_page)
+        tabs = account.forms.tabs
+        self.assertEqual(account.findChildren(QTabWidget), [tabs])
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+                         ["My game defaults", "My game profiles"])
 
     def test_direct_controls_preserve_missing_and_unknown_values(self):
         forms = SharedSettingsForms()

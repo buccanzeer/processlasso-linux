@@ -2,6 +2,9 @@
 
 Boundaries: controls return copied wire records, preserve untouched keys and values,
 and validate changed fields before draft replacement. Input widgets retain raw errors.
+The shared form owns stable scroll shells while their editable contents are rebuilt;
+account forms own tabs that are rebuilt when a document is loaded. Collection returns
+draft data without persisting it.
 """
 
 import copy
@@ -416,19 +419,35 @@ class RecordList(QWidget):
             self.changed.emit()
 
 
-class SharedSettingsForms(QTabWidget):
-    """Hold structured draft input while the parent owns revisions and explicit commits."""
+class SharedSettingsForms(QWidget):
+    """Hold one structured draft in stable machine views or account tabs."""
 
     changed = pyqtSignal()
 
     def __init__(self, parent=None, *, scope="shared"):
-        """Own controls for shared machine or account game settings (PLL-ACCOUNT)."""
+        """Create shared view shells or account tabs for one editable draft."""
         super().__init__(parent)
         self.scope = scope
         self.dirty = False
         self.original = {}
         self.sections = {}
         self.games = None
+        self.machine_view = None
+        self.probalance_view = None
+        self.tabs = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        if scope == "shared":
+            self.machine_view = QScrollArea(self)
+            self.machine_view.setWidgetResizable(True)
+            layout.addWidget(self.machine_view)
+            # Keep this shell stable so it can be mounted in the top-level ProBalance page.
+            self.probalance_view = QScrollArea(self)
+            self.probalance_view.setWidgetResizable(True)
+            self.probalance_view.hide()
+        else:
+            self.tabs = QTabWidget(self)
+            layout.addWidget(self.tabs)
 
     def _mark(self):
         """Expose raw invalid form edits as dirty to the revision owner."""
@@ -436,14 +455,14 @@ class SharedSettingsForms(QTabWidget):
         self.changed.emit()
 
     def _page(self, title, widget):
-        """Wrap a form in a resizable scroll area for ordinary desktop window sizes."""
+        """Add an account form under its title in a resizable scroll area (PLL-ACCOUNT)."""
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(widget)
-        self.addTab(scroll, title)
+        self.tabs.addTab(scroll, title)
 
     def load(self, document):
-        """Load scope-specific controls while preserving wire extensions (PLL-ACCOUNT)."""
+        """Rebuild form contents while retaining shared scroll shells and wire extensions."""
         for name, value in document.items():
             if name != "process_policies" and not isinstance(value, dict):
                 raise ValueError(f"{name} must be an object.")
@@ -452,36 +471,38 @@ class SharedSettingsForms(QTabWidget):
         if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
             raise ValueError("game_mode.games must be a list of objects.")
         self.original = copy.deepcopy(document)
-        while self.count():
-            widget = self.widget(0)
-            self.removeTab(0)
-            widget.deleteLater()
+        if self.tabs is not None:
+            while self.tabs.count():
+                widget = self.tabs.widget(0)
+                self.tabs.removeTab(0)
+                widget.deleteLater()
         self.sections = {}
         self.games = None
         if self.scope == "shared":
             general = QWidget()
             layout = QVBoxLayout(general)
-            for name, specs in GENERAL.items():
-                layout.addWidget(QLabel(name.replace("_", " ").title()))
+            groups = (*GENERAL.items(), ("game_mode", GAME[:1]))
+            labels = {"cpu": "CPU", "game_mode": "Machine game CCD"}
+            for name, specs in groups:
+                layout.addWidget(QLabel(labels.get(name, name.title())))
                 form = RecordForm(document.get(name, {}), specs)
                 self.sections[name] = form
                 form.changed.connect(self._mark)
                 layout.addWidget(form)
             layout.addStretch()
-            self._page("General", general)
-            sections = (("ProBalance", "probalance", PROBALANCE),
-                        ("Machine game CCD", "game_mode", GAME[:1]))
+            self.machine_view.setWidget(general)
+            probalance = RecordForm(document.get("probalance", {}), PROBALANCE)
+            self.sections["probalance"] = probalance
+            probalance.changed.connect(self._mark)
+            self.probalance_view.setWidget(probalance)
         else:
-            sections = (("My game defaults", "game_mode", GAME[1:]),)
-        for title, name, specs in sections:
-            form = RecordForm(document.get(name, {}), specs)
-            self.sections[name] = form
+            form = RecordForm(document.get("game_mode", {}), GAME[1:])
+            self.sections["game_mode"] = form
             form.changed.connect(self._mark)
-            self._page(title, form)
-        if self.scope == "account":
+            self._page("My game defaults", form)
             self.games = RecordList(records)
             self.games.changed.connect(self._mark)
-            self.addTab(self.games, "My game profiles")
+            self.tabs.addTab(self.games, "My game profiles")
         self.dirty = False
 
     def collect(self):

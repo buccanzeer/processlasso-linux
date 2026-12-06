@@ -73,7 +73,8 @@ class DaemonWindow(QMainWindow):
                                 self.processes, self.action_status), "Processes")
         self.games_page = GamesPage(self.games, self.account_settings, self)
         tabs.addTab(self.games_page, "Games")
-        tabs.addTab(self.settings, "Shared machine settings")
+        tabs.addTab(self.settings.probalance_page, "ProBalance")
+        tabs.addTab(self.settings, "Settings")
         self.setCentralWidget(self._panel(self.connection_status, tabs))
 
         self._bridge.status_changed.connect(self._connection_changed)

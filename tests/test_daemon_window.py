@@ -87,7 +87,7 @@ class DaemonWindowTests(unittest.TestCase):
     def test_games_tab_keeps_sessions_and_account_editor_together(self):
         tabs = self.window.centralWidget().layout().itemAt(1).widget()
         self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                         ["Processes", "Games", "Shared machine settings"])
+                         ["Processes", "Games", "ProBalance", "Settings"])
         tabs.setCurrentWidget(self.window.games_page)
         self.assertTrue(self.window.games_page.isAncestorOf(self.window.games))
         self.assertTrue(self.window.games_page.isAncestorOf(self.window.account_settings))
@@ -103,6 +103,56 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(self.window.games.rowCount(), 1)
         self.assertEqual(wrappers.toPlainText(), "game-wrapper")
         self.assertTrue(self.window.account_settings.forms.dirty)
+
+    def test_settings_and_probalance_share_one_draft_across_top_level_tabs(self):
+        tabs = self.window.centralWidget().layout().itemAt(1).widget()
+        probalance = self.editor.probalance_page
+        probalance_view = self.editor.forms.probalance_view
+        self.assertEqual(tabs.tabText(tabs.indexOf(probalance)), "ProBalance")
+        self.assertEqual(tabs.tabText(tabs.indexOf(self.editor)), "Settings")
+        self.assertFalse(probalance_view.isEnabled())
+        self.assertFalse(self.editor.forms.isEnabled())
+
+        initial = {"probalance": {"consecutive_seconds": 3}, "monitor": {"interval_ms": 1000},
+                   "game_mode": {"ccd_preference": "cache"}}
+        self.bridge.settings_received.emit(SettingsSnapshot(1, initial))
+        sections = self.editor.forms.sections
+        self.assertTrue(probalance.isAncestorOf(sections["probalance"]))
+        self.assertTrue(self.editor.isAncestorOf(sections["game_mode"]))
+        self.assertTrue(self.editor.isAncestorOf(sections["monitor"]))
+        tabs.setCurrentWidget(probalance)
+        self.assertTrue(probalance_view.isVisible())
+        qualification = sections["probalance"].fields["consecutive_seconds"].input
+        interval = sections["monitor"].fields["interval_ms"].input
+
+        interval.setText("750")
+        qualification.setText("invalid")
+        self.editor.save.click()
+        self.assertEqual(self.bridge.requests, [])
+        self.assertTrue(probalance.message.text())
+        self.assertEqual(probalance.message.text(), self.editor.message.text())
+        qualification.setText("5")
+        probalance.save.click()
+        self.assertEqual(self.bridge.requests, [(1, {
+            "monitor": {"interval_ms": 750}, "probalance": {"consecutive_seconds": 5},
+        })])
+        self.assertFalse(self.editor.forms.isEnabled())
+        self.assertFalse(probalance_view.isEnabled())
+        self.assertFalse(self.editor.save.isEnabled())
+        self.assertFalse(probalance.save.isEnabled())
+
+        remote = SettingsSnapshot(2, {**initial, "monitor": {"interval_ms": 2000}})
+        self.bridge.settings_result.emit(SettingsConflict(remote))
+        self.assertEqual(interval.text(), "750")
+        self.assertEqual(qualification.text(), "5")
+        self.assertTrue(self.editor.forms.isEnabled())
+        self.assertTrue(probalance_view.isEnabled())
+        self.assertEqual(probalance.message.text(), self.editor.message.text())
+        self.assertEqual(probalance.revision.text(), self.editor.revision.text())
+        probalance.reload.click()
+        self.assertIs(self.editor.forms.probalance_view, probalance_view)
+        self.assertEqual(self.editor.forms.collect(), remote.settings)
+        self.assertFalse(self.editor.forms.dirty)
 
     def test_account_draft_revision_environment_and_reply_are_independent(self):
         """Shared commits cannot overwrite account environments or edits (PLL-ACCOUNT)."""

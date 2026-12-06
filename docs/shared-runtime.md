@@ -511,8 +511,9 @@ window or quit the desktop; closing the window hides it while keeping its daemon
 The tray tooltip reports the connection state, then the average available CPU sample while connected.
 Without a system tray, `--minimized` starts the window minimized. Monitoring continues in the daemon.
 
-The **Shared machine settings** tab contains monitor, CPU, feature, scheduler, and ProBalance
-controls. The **Games** tab shows active sessions below the account's profiles and launch
+The **ProBalance** tab contains its machine-wide controls. **Settings** groups monitor, CPU,
+feature, scheduler, and game CCD preferences. These two tabs share a draft and a save action.
+The **Games** tab shows active sessions below the account's profiles and launch
 overrides, which use a separate revision. Newly detected sessions briefly highlight the active
 session area in green. If **Games** is hidden, the highlight appears when you return while a new
 session is still active. The forms preserve unknown settings and invalid draft input. Game profile
@@ -523,9 +524,10 @@ CPU priority, or I/O priority for that exact process name. These shared rules ap
 accounts. Clear an individual field in its editor or choose **Clear Always settings** to clear all
 three for that name.
 
-Use the save button in each tab to publish the changed sections together. If someone saves
-that scope while you are editing, your draft stays open and a save against the older revision
-is rejected. Select **Discard draft and load latest** to load the newest saved settings.
+Use **Save shared settings** from either machine tab to publish all changes in the shared draft.
+In **Games**, use **Save my game settings** for your account's draft. If someone saves the same
+settings while you are editing, your draft stays open and a save against the older revision is
+rejected. Select **Discard draft and load latest** to load the newest saved settings.
 
 ## Import an existing account's settings
 

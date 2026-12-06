@@ -27,44 +27,57 @@ def _machine_sections(settings):
     return {name: value for name, value in settings.items() if name != "process_policies"}
 
 
-class SharedSettingsEditor(QWidget):
-    """Keep the user's draft separate from the daemon's latest committed state."""
+class _SettingsPage(QWidget):
+    """Display one settings view with shared draft actions."""
+
+    def __init__(self, content, label, parent=None):
+        super().__init__(parent)
+        self.revision = QLabel(f"Waiting for {label}")
+        self.message = QLabel()
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
+        self.message.setWordWrap(True)
+        self.save = QPushButton(f"Save {label}")
+        self.reload = QPushButton("Discard draft and load latest")
+        self.buttons = QHBoxLayout()
+        self.buttons.addWidget(self.save)
+        self.buttons.addWidget(self.reload)
+        self.buttons.addStretch()
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.revision)
+        layout.addWidget(content, 1)
+        layout.addWidget(self.message)
+        layout.addLayout(self.buttons)
+
+
+class SharedSettingsEditor(_SettingsPage):
+    """Keep one draft and revision for each scope across its visible pages."""
 
     def __init__(self, bridge, parent=None, *, scope="shared"):
-        """Own one scope's revision/draft and connect its signals (PLL-ACCOUNT)."""
-        super().__init__(parent)
+        label = "my game settings" if scope == "account" else "shared settings"
+        forms = SharedSettingsForms(scope=scope)
+        super().__init__(forms, label, parent)
         self._scope = scope
-        self._label = "my game settings" if scope == "account" else "shared machine settings"
+        self._label = label
         self._bridge = bridge
         self._base = None
         self._latest = None
         self._connected = False
         self._saving = False
-        self.revision = QLabel(f"Waiting for {self._label}")
-        self.message = QLabel()
-        self.message.setTextFormat(Qt.TextFormat.PlainText)
-        self.message.setWordWrap(True)
-        self.forms = SharedSettingsForms(scope=scope)
-        self.save = QPushButton(f"Save {self._label}")
-        self.reload = QPushButton("Discard draft and load latest")
-        buttons = QHBoxLayout()
-        buttons.addWidget(self.save)
-        buttons.addWidget(self.reload)
+        self.forms = forms
+        self.probalance_page = None
+        if forms.probalance_view is not None:
+            self.probalance_page = _SettingsPage(forms.probalance_view, label)
+            forms.probalance_view.show()
         if scope == "account":
             self.mfg_setup = QPushButton("MFG Setup…")
             self.mfg_setup.hide()
             self.mfg_setup.clicked.connect(self._setup_mfg)
-            buttons.addWidget(self.mfg_setup)
+            self.buttons.insertWidget(2, self.mfg_setup)
             bridge.settings_received.connect(self._update_mfg_availability)
-        buttons.addStretch()
-        layout = QVBoxLayout(self)
-        layout.addWidget(self.revision)
-        layout.addWidget(self.forms)
-        layout.addWidget(self.message)
-        layout.addLayout(buttons)
 
-        self.save.clicked.connect(self._save)
-        self.reload.clicked.connect(self._load_latest)
+        for page in self._pages():
+            page.save.clicked.connect(self._save)
+            page.reload.clicked.connect(self._load_latest)
         self.forms.changed.connect(self._update_controls)
         prefix = "account_" if scope == "account" else ""
         getattr(bridge, f"{prefix}status_changed").connect(self._status_changed)
@@ -72,13 +85,30 @@ class SharedSettingsEditor(QWidget):
         getattr(bridge, f"{prefix}settings_result").connect(self._save_result)
         self._update_controls()
 
+    def _pages(self):
+        """Return the views whose actions and feedback share this editor."""
+        return (self, self.probalance_page) if self.probalance_page is not None else (self,)
+
+    def _set_revision(self, text):
+        for page in self._pages():
+            page.revision.setText(text)
+
+    def _set_message(self, text):
+        for page in self._pages():
+            page.message.setText(text)
+
     def _update_controls(self):
-        """Enable explicit actions according to connection, draft, and in-flight save state."""
+        """Keep both machine pages in sync before, during, and after saves."""
         have_settings = self._base is not None
         draft = self.forms.dirty
-        self.forms.setEnabled(have_settings and not self._saving)
-        self.save.setEnabled(self._connected and have_settings and draft and not self._saving)
-        self.reload.setEnabled(self._latest is not None and draft and not self._saving)
+        editable = have_settings and not self._saving
+        self.forms.setEnabled(editable)
+        if self.forms.probalance_view is not None:
+            # This view is reparented into a sibling tab and no longer inherits the forms' state.
+            self.forms.probalance_view.setEnabled(editable)
+        for page in self._pages():
+            page.save.setEnabled(self._connected and editable and draft)
+            page.reload.setEnabled(self._latest is not None and draft and not self._saving)
 
     def _status_changed(self, status):
         self._connected = status == "connected"
@@ -97,7 +127,7 @@ class SharedSettingsEditor(QWidget):
                 if profile_id and profile.get("id") == profile_id:
                     MfgSetupDialog(profile, parent=self).exec()
                     return
-        self.message.setText("Select a saved profile in My game profiles to set up MFG.")
+        self._set_message("Select a saved profile in My game profiles to set up MFG.")
 
     def _receive(self, snapshot):
         # The settings stream is ordered. A save reply can overtake its stream event.
@@ -108,11 +138,11 @@ class SharedSettingsEditor(QWidget):
             # Hidden process rules do not invalidate an unrelated machine settings draft.
             if _serialize(_machine_sections(snapshot.settings)) == _serialize(_machine_sections(self._base.settings)):
                 self._base = snapshot
-                self.revision.setText(f"Editing revision {snapshot.revision}")
+                self._set_revision(f"Editing revision {snapshot.revision}")
                 return
         if self._saving or self.forms.dirty:
             if snapshot.revision != self._base.revision:
-                self.revision.setText(
+                self._set_revision(
                     f"Editing revision {self._base.revision} · Saved revision {snapshot.revision}"
                 )
             return
@@ -124,8 +154,8 @@ class SharedSettingsEditor(QWidget):
             return
         self._base = self._latest
         self.forms.load(self._base.settings)
-        self.revision.setText(f"Saved revision {self._base.revision}")
-        self.message.clear()
+        self._set_revision(f"Saved revision {self._base.revision}")
+        self._set_message("")
         self._update_controls()
 
     def _save(self):
@@ -138,18 +168,18 @@ class SharedSettingsEditor(QWidget):
                 if name not in base or _serialize(value) != _serialize(base[name])
             }
         except (ValueError, TypeError, RecursionError) as exc:
-            self.message.setText(str(exc))
+            self._set_message(str(exc))
             return
         if not changes:
-            self.message.setText("There are no changes to save.")
+            self._set_message("There are no changes to save.")
             return
         submit = (self._bridge.submit_account_settings if self._scope == "account"
                   else self._bridge.submit_settings)
         if not submit(self._base.revision, changes):
-            self.message.setText("The daemon is unavailable. Your draft is still open.")
+            self._set_message("The daemon is unavailable. Your draft is still open.")
             return
         self._saving = True
-        self.message.setText(f"Saving {self._label}…")
+        self._set_message(f"Saving {self._label}…")
         self._update_controls()
 
     def _save_result(self, result):
@@ -159,12 +189,12 @@ class SharedSettingsEditor(QWidget):
             if self._latest is None or result.revision >= self._latest.revision:
                 self._latest = result
             self._load_latest()
-            self.message.setText(f"Your settings were saved at revision {result.revision}.")
+            self._set_message(f"Your settings were saved at revision {result.revision}.")
         elif isinstance(result, SettingsConflict):
             self._receive(result.current)
-            self.message.setText(
+            self._set_message(
                 "Settings changed elsewhere. Copy your edits before loading the latest settings."
             )
         else:
-            self.message.setText(f"Save could not be confirmed. Your draft is still open. {result}")
+            self._set_message(f"Save could not be confirmed. Your draft is still open. {result}")
         self._update_controls()
