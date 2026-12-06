@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
     QTabWidget, QVBoxLayout, QWidget,
 )
 
-from game_mode import parse_environment_assignments, parse_wrapper_commands
+from launch_options import parse_environment_assignments, parse_wrapper_commands
 from gui.dialogs import AffinityDialog, NicePriorityDialog
 from policy_models import AbsoluteNicePolicy, OffsetNicePolicy
 

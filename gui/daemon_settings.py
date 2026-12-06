@@ -12,6 +12,8 @@ from PyQt6.QtWidgets import (
 )
 
 from daemon_client import SettingsConflict, SettingsSnapshot
+from feature_flags import feature_enabled
+from gui.mfg_dialog import MfgSetupDialog
 from gui.shared_settings_forms import SharedSettingsForms
 
 
@@ -50,6 +52,12 @@ class SharedSettingsEditor(QWidget):
         buttons = QHBoxLayout()
         buttons.addWidget(self.save)
         buttons.addWidget(self.reload)
+        if scope == "account":
+            self.mfg_setup = QPushButton("MFG Setup…")
+            self.mfg_setup.hide()
+            self.mfg_setup.clicked.connect(self._setup_mfg)
+            buttons.addWidget(self.mfg_setup)
+            bridge.settings_received.connect(self._update_mfg_availability)
         buttons.addStretch()
         layout = QVBoxLayout(self)
         layout.addWidget(self.revision)
@@ -84,6 +92,21 @@ class SharedSettingsEditor(QWidget):
     def _status_changed(self, status):
         self._connected = status == "connected"
         self._update_controls()
+
+    def _update_mfg_availability(self, snapshot):
+        self.mfg_setup.setVisible(feature_enabled(snapshot.settings, "nvidia_mfg"))
+
+    def _setup_mfg(self):
+        """Configure a saved account profile using its committed identity and aliases."""
+        games = self.forms.games
+        index = games.list.currentRow() if games is not None else -1
+        if self._base is not None and 0 <= index < len(games.records):
+            profile_id = games.records[index].get("id")
+            for profile in self._base.settings.get("game_mode", {}).get("games", []):
+                if profile_id and profile.get("id") == profile_id:
+                    MfgSetupDialog(profile, parent=self).exec()
+                    return
+        self.message.setText("Select a saved profile in My game profiles to set up MFG.")
 
     def _receive(self, snapshot):
         # The settings stream is ordered. A save reply can overtake its stream event.

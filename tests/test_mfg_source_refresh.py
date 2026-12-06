@@ -10,32 +10,6 @@ import unittest
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
 
-class MfgLauncherDeployTests(unittest.TestCase):
-    def test_incremental_update_installs_the_launchers_new_dependencies(self):
-        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mfg-launcher-test-")))
-        project, home = base / "project", base / "home"
-        install_dir = home / ".local" / "share" / "processlasso-linux"
-        install_dir.mkdir(parents=True)
-        (project / "scripts").mkdir(parents=True)
-        (project / "gui").mkdir()
-        for source in SOURCE_ROOT.glob("*.py"):
-            shutil.copyfile(source, project / source.name)
-            if source.name not in {"daemon_client.py", "daemon_launch.py", "processlasso_linux_game.py"}:
-                shutil.copyfile(source, install_dir / source.name)
-        for name in ("mfg_dialog.py", "game_mode_tab.py"):
-            shutil.copyfile(SOURCE_ROOT / "gui" / name, project / "gui" / name)
-        script = project / "scripts" / "install-mfg.sh"
-        shutil.copyfile(SOURCE_ROOT / "scripts" / script.name, script)
-        (script.parent / "prepare-mfg-source.sh").write_text("exit 0\n")
-        env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / ".local" / "share"), PYTHONPATH="")
-        updated = subprocess.run(["bash", str(script)], cwd=home, env=env, text=True, capture_output=True)
-        self.assertEqual(updated.returncode, 0, updated.stdout + updated.stderr)
-        result = subprocess.run(["/usr/bin/python3", "-I", "-c",
-                                 "import sys; sys.path.insert(0, sys.argv[1]); import processlasso_linux_game",
-                                 str(install_dir)], cwd=home, env=env, text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-
 class MfgSourceRefreshTests(unittest.TestCase):
     """Use disposable Git repositories; refresh must preserve local source edits."""
 
@@ -155,48 +129,6 @@ class MfgSourceRefreshTests(unittest.TestCase):
         for prepare in (False, True):
             self.assertIn("local changes", self.refresh(success=False, prepare=prepare).stderr)
         self.assertEqual(ignored.read_text(), "preserve\n")
-
-    def installer_fixture(self):
-        """Stub external effects and force refresh failure for deployment checks."""
-        shutil.copyfile(SOURCE_ROOT / "install.sh", self.project / "install.sh")
-        shutil.copyfile(SOURCE_ROOT / "scripts/install-mfg.sh", self.project / "scripts/install-mfg.sh")
-        marker = self.base / "refresh-called"
-        effects = self.base / "effects-called"
-        home = self.base / "home"
-        home.mkdir()
-        commands = self.base / "commands"
-        commands.mkdir()
-        for name in ("sudo", "systemctl", "rm"):
-            command = commands / name
-            command.write_text('#!/bin/bash\nprintf "effect\\n" >> "$EFFECT_MARKER"\n')
-            command.chmod(0o755)
-        (self.project / "scripts/prepare-mfg-source.sh").write_text(
-            '#!/bin/bash\nprintf "refresh\\n" > "$REFRESH_MARKER"\nexit 73\n')
-        return dict(self.env, HOME=str(home), PATH=str(commands) + os.pathsep + os.environ["PATH"],
-                    REFRESH_MARKER=str(marker), EFFECT_MARKER=str(effects))
-
-    def test_installers_fail_before_deployment_side_effects(self):
-        """Both deployment paths stop on source-preparation failure before copying."""
-        env = self.installer_fixture()
-        for script in ("install.sh", "scripts/install-mfg.sh"):
-            with self.subTest(script=script):
-                marker = Path(env["REFRESH_MARKER"])
-                marker.unlink(missing_ok=True)
-                result = subprocess.run(["bash", str(self.project / script)], cwd=self.base,
-                                        env=env, text=True, capture_output=True)
-                self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
-                self.assertTrue(marker.exists())
-                self.assertFalse(Path(env["EFFECT_MARKER"]).exists())
-                self.assertEqual(list(Path(env["HOME"]).iterdir()), [])
-
-    def test_uninstall_bypasses_refresh(self):
-        """Uninstall bypasses source preparation; external operations are stubbed."""
-        env = self.installer_fixture()
-        result = subprocess.run(["bash", str(self.project / "install.sh"), "--uninstall"],
-                                cwd=self.base, env=env, text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(Path(env["REFRESH_MARKER"]).exists())
-        self.assertTrue(Path(env["EFFECT_MARKER"]).exists())
 
     def test_failed_fetch_keeps_checkout_and_fails_closed(self):
         """An unreachable origin cannot silently reuse a previously fetched SHA."""

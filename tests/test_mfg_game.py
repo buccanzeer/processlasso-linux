@@ -9,14 +9,22 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 from mfg_deployment import OwnedDeployment, merge_wine_overrides, plan_deployment
 from feature_flags import FeatureCapabilities
 from mfg_game import LaunchPlan, prepare_launch, resolve_profile, run_mfg_launch
+from daemon_launch import SharedLaunch, LaunchOverrides
 from mfg_pe import imported_dlls
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def shared_launch(policy=None, token='token', catalog=None):
+    """Return a committed launch fixture with account overrides and supported flags."""
+    policy = {} if policy is None else policy
+    return SharedLaunch({} if catalog is None else catalog, token, LaunchOverrides.from_policy('defaults', policy),
+                        policy.get('focus_game') is True, None, None)
 
 
 def pe_fixture(path,normal='version.dll',delay='winmm.dll'):
@@ -48,7 +56,7 @@ class MfgTests(unittest.TestCase):
         capabilities = patch('feature_flags.get_capabilities', return_value=FeatureCapabilities(True, True, True))
         capabilities.start()
         self.addCleanup(capabilities.stop)
-        focus_policy = patch('processlasso_linux_game.feature_enabled_from_disk', return_value=True)
+        focus_policy = patch('processlasso_linux_game.feature_enabled', return_value=True)
         focus_policy.start()
         self.addCleanup(focus_policy.stop)
         self.temp = tempfile.TemporaryDirectory()
@@ -209,16 +217,52 @@ class MfgTests(unittest.TestCase):
     def test_wrapper_optin_integration(self):
         """Opt-in uses original argv identity and final session env; disabled keeps exec."""
         import processlasso_linux_game as wrapper
-        response = {'ok':True,'token':'session-token','policy':{}}
-        with patch.object(wrapper,'_request',return_value=response), patch('mfg_game.prepare_launch',return_value='plan') as prepare, patch('mfg_game.run_mfg_launch',return_value=17) as run, patch.dict(os.environ,{},clear=True):
+        response = shared_launch(token='session-token')
+        with patch.object(wrapper,'_request_shared',return_value=response), patch('mfg_game.prepare_launch',return_value='plan') as prepare, patch('mfg_game.run_mfg_launch',return_value=17) as run, patch.dict(os.environ,{},clear=True):
             self.assertEqual(wrapper.main(['--mfg','--profile','Game','--','game.exe']),17)
             self.assertEqual(prepare.call_args.args[:2],('Game',['game.exe']))
             self.assertEqual(prepare.call_args.args[2]['PROCESS_LASSO_GAME_SESSION'],'session-token')
             run.assert_called_once_with('plan',['game.exe'])
-        with patch.object(wrapper,'_request',return_value={'ok':False,'error':'offline'}), patch('mfg_game.prepare_launch',return_value=None) as prepare, patch.object(wrapper.os,'execvp') as execute:
+        with patch.object(wrapper,'_request_shared',return_value=shared_launch()), patch('mfg_game.prepare_launch',return_value=None) as prepare, patch.object(wrapper.os,'execvp') as execute:
             wrapper.main(['--no-mfg','--','game.exe'])
             self.assertFalse(prepare.call_args.kwargs['enabled'])
             execute.assert_called_once_with('game.exe',['game.exe'])
+
+    def test_preparation_requires_a_caller_catalog(self):
+        """Runtime preparation cannot revive the retired config.json policy file."""
+        config = self.root/'mfg.json'
+        config.write_text(json.dumps({'games': {}}))
+        with patch('mfg_game.CONFIG_DIR', self.root), self.assertRaisesRegex(ValueError, 'caller catalog'):
+            prepare_launch('uuid', [], {}, enabled=True, config_path=config)
+
+    def test_cli_defaults_to_shared_account_catalog(self):
+        """MFG list reads account profiles and shared flags without a legacy catalog read."""
+        import mfg_game
+        from daemon_client import SettingsSnapshot
+        from contextlib import redirect_stdout
+        from io import StringIO
+        client = Mock()
+        client.get_settings.side_effect = [
+            SettingsSnapshot(1, {'features': {'nvidia_mfg': False}}),
+            SettingsSnapshot(2, {'game_mode': {'games': [{'id': 'account', 'name': 'Account game'}]}}),
+        ]
+        output = StringIO()
+        with patch('mfg_game.DaemonClient', return_value=client), patch('mfg_game.read_json', return_value={'games': {}}) as read, redirect_stdout(output):
+            self.assertEqual(mfg_game.main(['--config', str(self.root/'mfg.json'), 'list']), 0)
+        self.assertEqual(client.get_settings.call_args_list[1].kwargs, {'scope': 'account'})
+        read.assert_called_once_with(self.root/'mfg.json', {'version': 1, 'games': {}})
+        self.assertEqual(json.loads(output.getvalue())['id'], 'account')
+
+    def test_cli_offline_catalog_avoids_shared_runtime(self):
+        """An explicit offline catalog supports profile listing without daemon access."""
+        import mfg_game
+        from contextlib import redirect_stdout
+        from io import StringIO
+        catalog = self.root/'offline.json'
+        catalog.write_text(json.dumps({'game_mode': {'games': []}}))
+        with patch('mfg_game.DaemonClient') as client, redirect_stdout(StringIO()):
+            self.assertEqual(mfg_game.main(['--catalog', str(catalog), '--config', str(self.root/'mfg.json'), 'list']), 0)
+        client.assert_not_called()
 
     def test_preexisting_helper_excluded(self):
         """Unrelated existing helper cannot extend supervision lifetime."""

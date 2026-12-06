@@ -6,26 +6,11 @@ from copy import deepcopy
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
 import sys
 
 from daemon_client import DaemonClient, LaunchPlacement, SettingsRejected
 from game_identity import GameCatalog, effective_policy
-from game_mode import MARKER_ENV, parse_environment_assignments, parse_wrapper_commands
-
-
-SYSTEM_DAEMON_MODE = Path("/etc/processlasso-linux/daemon-mode")
-
-
-def daemon_mode_configured(path=SYSTEM_DAEMON_MODE):
-    """Treat an installed mode marker or inaccessible configuration as daemon mode."""
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return True
+from launch_options import MARKER_ENV, parse_environment_assignments, parse_wrapper_commands
 
 
 @dataclass(frozen=True)

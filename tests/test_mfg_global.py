@@ -15,7 +15,7 @@ from mfg_discovery import ExecutableCandidate
 from feature_flags import FeatureCapabilities
 from mfg_game import LaunchPlan, prepare_launch, resolve_activation, run_mfg_launch, update_game_settings
 from mfg_supervision import SupervisionError
-from test_mfg_game import pe_fixture
+from test_mfg_game import pe_fixture, shared_launch
 
 
 class GlobalMfgTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class GlobalMfgTests(unittest.TestCase):
         capabilities = patch('feature_flags.get_capabilities', return_value=FeatureCapabilities(True, True, True))
         capabilities.start()
         self.addCleanup(capabilities.stop)
-        focus_policy = patch('processlasso_linux_game.feature_enabled_from_disk', return_value=True)
+        focus_policy = patch('processlasso_linux_game.feature_enabled', return_value=True)
         focus_policy.start()
         self.addCleanup(focus_policy.stop)
         self.temp = tempfile.TemporaryDirectory()
@@ -141,7 +141,7 @@ class GlobalMfgTests(unittest.TestCase):
         environment, with CUDA bridge policy preserved (PLL-MAIN-001).
         """
         import processlasso_linux_game as wrapper
-        response = {'ok':True,'token':'token','policy':{'wrappers':['mangohud']}}
+        response = shared_launch({'wrappers':['mangohud']}, token='token')
         with self.eligible(ready=True):
             plan = prepare_launch('uuid',[str(self.exe)],{},**self.kwargs)
         self.assertNotIn('PROTON_NVIDIA_NVCUDA',plan.environment)
@@ -155,7 +155,7 @@ class GlobalMfgTests(unittest.TestCase):
                 """Inspect the inherited environment exactly when ordinary exec is requested."""
                 self.assertEqual((command,arguments),('mangohud',['mangohud','game.exe']))
                 self.assertEqual(dict(os.environ),{'PROCESS_LASSO_GAME_SESSION':'token'})
-            with self.subTest(mode=mode),patch.dict(os.environ,{},clear=True),patch.object(wrapper,'_request',return_value=response),patch('mfg_game.prepare_launch',side_effect=prepare),patch('mfg_game.run_mfg_launch',side_effect=AutoMfgUnavailable('safe acquisition failure')) as run,patch.object(wrapper.os,'execvp',side_effect=execute) as normal:
+            with self.subTest(mode=mode),patch.dict(os.environ,{},clear=True),patch.object(wrapper,'_request_shared',return_value=response),patch('mfg_game.prepare_launch',side_effect=prepare),patch('mfg_game.run_mfg_launch',side_effect=AutoMfgUnavailable('safe acquisition failure')) as run,patch.object(wrapper.os,'execvp',side_effect=execute) as normal:
                 wrapper.main(['--no-mfg','--','game.exe'] if mode == 'disabled' else ['--','game.exe'])
                 normal.assert_called_once()
                 self.assertEqual(run.call_count,1 if mode == 'fallback' else 0)
@@ -312,9 +312,9 @@ class GlobalMfgTests(unittest.TestCase):
                 faulted = True
                 raise OSError('injected inode capture failure')
             return actual_stat(path,*args,**kwargs)
-        response = {'ok':True,'token':'token','policy':{}}
+        response = shared_launch({}, token='token')
         output = io.StringIO()
-        with patch.dict(os.environ,{'XDG_STATE_HOME':str(self.root/'state')}),patch.object(wrapper,'_request',return_value=response),patch('mfg_game.prepare_launch',return_value=plan),patch('mfg_deployment.os.stat',side_effect=fail_capture),patch('mfg_game.supervise') as supervise,patch.object(wrapper.os,'execvp') as execute,patch('sys.stderr',output):
+        with patch.dict(os.environ,{'XDG_STATE_HOME':str(self.root/'state')}),patch.object(wrapper,'_request_shared',return_value=response),patch('mfg_game.prepare_launch',return_value=plan),patch('mfg_deployment.os.stat',side_effect=fail_capture),patch('mfg_game.supervise') as supervise,patch.object(wrapper.os,'execvp') as execute,patch('sys.stderr',output):
             self.assertEqual(wrapper.main(['--','game.exe']),1)
             execute.assert_not_called()
             supervise.assert_not_called()
@@ -372,7 +372,7 @@ class GlobalMfgTests(unittest.TestCase):
     def test_focus_starts_after_preparation_immediately_before_launch(self):
         """Focus follows setup and precedes supervised or ordinary launch (GLOBAL06)."""
         import processlasso_linux_game as wrapper
-        response = {'ok':True,'token':'token','policy':{'focus_game':True}}
+        response = shared_launch({'focus_game':True}, token='token')
         for prepared in ('plan',None,'skip','required-error'):
             events = []
             def prepare(*args,**kwargs):
@@ -383,7 +383,7 @@ class GlobalMfgTests(unittest.TestCase):
                 if prepared == 'required-error':
                     raise ValueError('required setup failed')
                 return prepared
-            with self.subTest(prepared=prepared),patch.object(wrapper,'_request',return_value=response),patch('mfg_game.prepare_launch',side_effect=prepare),patch.object(wrapper,'start_focus_helper',side_effect=lambda *a:events.append('focus')),patch('mfg_game.run_mfg_launch',side_effect=lambda *a:events.append('run') or 17),patch.object(wrapper.os,'execvp',side_effect=lambda *a:events.append('exec')):
+            with self.subTest(prepared=prepared),patch.object(wrapper,'_request_shared',return_value=response),patch('mfg_game.prepare_launch',side_effect=prepare),patch.object(wrapper,'start_focus_helper',side_effect=lambda *a:events.append('focus')),patch('mfg_game.run_mfg_launch',side_effect=lambda *a:events.append('run') or 17),patch.object(wrapper.os,'execvp',side_effect=lambda *a:events.append('exec')):
                 result = wrapper.main(['--','game.exe'])
                 if prepared == 'required-error':
                     self.assertEqual(events,['prepare'])
@@ -423,9 +423,9 @@ class GlobalMfgTests(unittest.TestCase):
         plan = LaunchPlan(DeploymentPlan(executable,self.dll,name),{},True)
         proxy = self.exe.parent/'WINMM.DLL'
         proxy.symlink_to('../../../missing/MFGUnlocker.dll')
-        response = {'ok':True,'token':'token','policy':{}}
+        response = shared_launch({}, token='token')
         output = io.StringIO()
-        with patch.dict(os.environ,{'XDG_STATE_HOME':str(self.root/'state')}),patch.object(wrapper,'_request',return_value=response),patch('mfg_game.prepare_launch',return_value=plan),patch('mfg_game.supervise') as supervise,patch.object(wrapper.os,'execvp') as execute,patch('sys.stderr',output):
+        with patch.dict(os.environ,{'XDG_STATE_HOME':str(self.root/'state')}),patch.object(wrapper,'_request_shared',return_value=response),patch('mfg_game.prepare_launch',return_value=plan),patch('mfg_game.supervise') as supervise,patch.object(wrapper.os,'execvp') as execute,patch('sys.stderr',output):
             self.assertEqual(wrapper.main(['--','game.exe']),1)
             supervise.assert_not_called()
             execute.assert_not_called()
@@ -443,8 +443,8 @@ class GlobalMfgTests(unittest.TestCase):
         def prepare(*args,**kwargs):
             """Use the isolated catalog/settings while preserving real global eligibility checks."""
             return original_prepare(*args,**kwargs,**self.kwargs)
-        response = {'ok':True,'token':'token','policy':{}}
-        with self.eligible() as download,patch.object(wrapper,'_request',return_value=response),patch('mfg_game.prepare_launch',side_effect=prepare),patch('mfg_game.supervise') as supervise,patch.object(wrapper.os,'execvp') as execute:
+        response = shared_launch({}, token='token', catalog=json.loads(self.catalog.read_text()))
+        with self.eligible() as download,patch.object(wrapper,'_request_shared',return_value=response),patch('mfg_game.prepare_launch',side_effect=prepare),patch('mfg_game.supervise') as supervise,patch.object(wrapper.os,'execvp') as execute:
             self.assertEqual(wrapper.main(['--profile','uuid','--','game.exe']),1)
             download.assert_not_called()
             supervise.assert_not_called()
@@ -454,16 +454,16 @@ class GlobalMfgTests(unittest.TestCase):
     def test_wrapper_skip_launches_once_required_failure_never_launches(self):
         """Wrapper fallthrough occurs only for explicit automatic pre-spawn skip signals."""
         import processlasso_linux_game as wrapper
-        response = {'ok':True,'token':'token','policy':{'wrappers':['mangohud']}}
-        with patch.object(wrapper,'_request',return_value=response),patch('mfg_game.prepare_launch',side_effect=AutoMfgUnavailable('offline')),patch.object(wrapper.os,'execvp') as execute,patch.dict(os.environ,{},clear=True):
+        response = shared_launch({'wrappers':['mangohud']}, token='token')
+        with patch.object(wrapper,'_request_shared',return_value=response),patch('mfg_game.prepare_launch',side_effect=AutoMfgUnavailable('offline')),patch.object(wrapper.os,'execvp') as execute,patch.dict(os.environ,{},clear=True):
             wrapper.main(['--','game.exe'])
             execute.assert_called_once_with('mangohud',['mangohud','game.exe'])
             self.assertEqual(os.environ['PROCESS_LASSO_GAME_SESSION'],'token')
         for failure in (ValueError('required failure'),SupervisionError('post-spawn fault'),OSError('spawn failed')):
-            with self.subTest(failure=failure),patch.object(wrapper,'_request',return_value=response),patch('mfg_game.prepare_launch',return_value='plan'),patch('mfg_game.run_mfg_launch',side_effect=failure),patch.object(wrapper.os,'execvp') as execute:
+            with self.subTest(failure=failure),patch.object(wrapper,'_request_shared',return_value=response),patch('mfg_game.prepare_launch',return_value='plan'),patch('mfg_game.run_mfg_launch',side_effect=failure),patch.object(wrapper.os,'execvp') as execute:
                 self.assertEqual(wrapper.main(['--','game.exe']),1)
                 execute.assert_not_called()
-        with patch.object(wrapper,'_request',return_value=response),patch('mfg_game.prepare_launch',return_value='plan'),patch('mfg_game.run_mfg_launch',side_effect=AutoMfgUnavailable('pre-spawn race')) as run,patch.object(wrapper.os,'execvp') as execute:
+        with patch.object(wrapper,'_request_shared',return_value=response),patch('mfg_game.prepare_launch',return_value='plan'),patch('mfg_game.run_mfg_launch',side_effect=AutoMfgUnavailable('pre-spawn race')) as run,patch.object(wrapper.os,'execvp') as execute:
             wrapper.main(['--','game.exe'])
             run.assert_called_once()
             execute.assert_called_once()

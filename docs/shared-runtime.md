@@ -1,15 +1,14 @@
 # Shared settings and runtime
 
 PLL-STATUS-001 provides a Rust settings daemon with one process, hardware, and game-session polling
-owner. The Python desktop and launcher can connect to this shared runtime. Sampling continues while
+owner. The Python desktop and launcher use this shared runtime. Sampling continues while
 all clients are disconnected. On CachyOS, `bash install-shared.sh` builds and installs the shared
 package from an ordinary local account, then requests interactive administrator authentication for
 system changes. The invoking account is enrolled by default; additional accounts use the explicit
 `--enroll ACCOUNT` operation.
 
-The account game settings change adds an independent revisioned scope for each enrolled UID. Live
-cutover to this change is paused. Keep the existing Steam launch option
-`processlasso-linux-game %command%`; Steam handoff and per-user launch preparation remain unchanged.
+Each enrolled UID has an independent, revisioned account scope. Steam uses
+`processlasso-linux-game %command%`.
 The daemon's shared Game Mode scope exposes only the public `ccd_preference`. Profiles, wrappers,
 and environment assignments belong to the authenticated account's private scope. The daemon treats
 environment values as opaque strings and never publishes them in shared snapshots. It does not seed
@@ -25,7 +24,7 @@ import occurs. Keep the archive private because older daemon versions may serve 
 Run `bash install-shared.sh` from the source checkout as an ordinary local account. The command
 requires Rust/Cargo, Python 3 with `psutil` and `PyQt6`, systemd, sudo, and access to a local
 administrator who can enter the password interactively. It builds and stages as the caller and
-uses sudo for the package transaction. When live cutover resumes, quit the legacy application first.
+uses sudo for the package transaction. For an upgrade from the per-user runtime, quit the old desktop and stop its user service first.
 The installer checks known processes and configured entrypoints and reports any running backend or
 entrypoint that could bypass the shared launchers. Put any independently maintained copies of the
 old backend out of service before switching.
@@ -39,12 +38,12 @@ socket ownership, and an authenticated read-only request as the installed accoun
 Use `bash install-shared.sh --rollback` to restore the saved prior package generation, or to undo
 an incomplete first installation. Use `bash install-shared.sh --uninstall` to remove the managed
 package. Uninstall preserves account settings, runtime ledgers, and the service identity that
-owns the saved state. Before clearing the shared-mode fence,
-uninstall checks same-boot recovery ledgers. Nonempty restoration debt, malformed or unreadable
+owns the saved state. Before removing the package, uninstall checks same-boot recovery ledgers. Nonempty restoration debt, malformed or unreadable
 state, and unknown recovery files block removal. The installer retains the fence and recovery
 metadata and restarts previously active shared units when possible, so the shared runtime can
 reconcile the state; retry removal after reboot when the relevant ledgers are boot-local and no
-longer carry current-boot debt. The shared-mode marker also blocks the legacy `install.sh`.
+longer carry current-boot debt. The installer leaves the marker in place so older
+workstation bridges cannot reactivate the retired backend after removal.
 
 The package lifecycle was exercised in a networkless systemd guest with synthetic accounts. The
 check covered install, separate enrollment, upgrade, rollback, refusal while a legacy backend was

@@ -17,8 +17,8 @@ portable paths and placeholders in general documentation.
 
 ## Reproducible MFG source
 
-Normal installation and source preparation use the MFG submodule commit
-recorded in the project. To intentionally advance it, run
+MFG source preparation uses the submodule commit recorded in the project. The shared
+installer builds the Rust daemon and the game launcher fetches the pinned MFG release when needed. To intentionally advance it, run
 `bash scripts/refresh-mfg-source.sh`, review the gitlink change, and commit that
 change only when the newer snapshot is wanted. Do not make ordinary install or
 prepare commands advance upstream source automatically.

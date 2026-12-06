@@ -8,15 +8,16 @@ it to identify running managed games.
 ## Migrate an existing installation
 
 Close the application and every game launched through its Game Mode wrapper,
-then run the installer from the updated source checkout:
+and stop any old user services, including `processlasso.service`, `process-lasso.service`,
+and the per-user `processlasso-linux.service`. Then run the storage rename helper from
+the source checkout as your normal account:
 
 ```sh
-bash install.sh
+python3 scripts/migrate-project-name.py
 ```
 
-When systemd is available, the installer stops the previous user services
-(`processlasso.service` and `process-lasso.service`) and the canonical service
-before invoking the migration helper. The helper checks for same-user
+After migration, follow the [shared installation instructions](../README.md#install-on-cachyos)
+and import the saved settings. The helper checks for same-user
 application and game-session processes, then migrates existing `process-lasso`
 storage directories. It checks the fixed
 `~/.config` directory and `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, and
