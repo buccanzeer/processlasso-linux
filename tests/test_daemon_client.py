@@ -3,11 +3,15 @@ import os
 from pathlib import Path
 import queue
 import socket
+import stat
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from daemon_client import (
+    SOCKET_PATH,
     DaemonClient,
     DaemonGame,
     DaemonGpu,
@@ -23,6 +27,7 @@ from daemon_client import (
     SettingsConflict,
     SettingsRejected,
     SettingsSnapshot,
+    _is_namespaced_system_listener,
 )
 
 
@@ -33,6 +38,35 @@ def response(kind, **fields):
 def runtime_response(generation, processes, instance="daemon-instance"):
     return response("runtime", instance=instance, generation=generation,
                     settings_revision=2, processes=processes)
+
+
+class NamespacedListenerTests(unittest.TestCase):
+    def test_requires_systemd_peer_and_protected_socket(self):
+        directory = stat.S_IFDIR | 0o755
+        endpoint = stat.S_IFSOCK | 0o660
+        cases = (
+            ("streaming", SOCKET_PATH, 1, 65534, "1501 1501 1\n", directory, endpoint, True),
+            ("different path", Path("/tmp/daemon.sock"), 1, 65534, "1501 1501 1\n", directory, endpoint, False),
+            ("different process", SOCKET_PATH, 50, 65534, "1501 1501 1\n", directory, endpoint, False),
+            ("different owner", SOCKET_PATH, 1, 1501, "1501 1501 1\n", directory, endpoint, False),
+            ("root mapped", SOCKET_PATH, 1, 65534, "0 0 4294967295\n", directory, endpoint, False),
+            ("host root mapped", SOCKET_PATH, 1, 65534, "1501 0 1\n", directory, endpoint, False),
+            ("empty map", SOCKET_PATH, 1, 65534, "", directory, endpoint, False),
+            ("writable parent", SOCKET_PATH, 1, 65534, "1501 1501 1\n", directory | 0o020, endpoint, False),
+            ("symlink", SOCKET_PATH, 1, 65534, "1501 1501 1\n", directory, stat.S_IFLNK | 0o777, False),
+        )
+        for label, path, pid, uid, uid_map, parent_mode, mode, allowed in cases:
+            with self.subTest(label):
+                def proc_file(item, *, encoding):
+                    return uid_map if item == Path("/proc/self/uid_map") else "65534\n"
+
+                def socket_metadata(item):
+                    return SimpleNamespace(st_uid=65534, st_mode=mode if item == SOCKET_PATH else parent_mode)
+
+                with (patch.object(Path, "read_text", autospec=True, side_effect=proc_file),
+                      patch.object(Path, "lstat", autospec=True, side_effect=socket_metadata),
+                      patch("os.geteuid", return_value=1501)):
+                    self.assertEqual(_is_namespaced_system_listener(path, pid, uid), allowed)
 
 
 class DaemonClientTests(unittest.TestCase):

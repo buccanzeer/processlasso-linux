@@ -13,6 +13,11 @@ enabled, the entry points run the installed shared client with the same
 arguments. The shared daemon holds private game profiles and environments
 for each account.
 
+The Games tab lists sessions registered when the launcher connects to the
+daemon. The streaming Steam sandbox can use the packaged systemd socket
+when host root is unmapped. If the launcher reports that the shared runtime
+is unavailable, quit and relaunch the game once daemon access is restored.
+
 ## Install
 
 Let managed games exit, then choose **Quit** from each legacy Process Lasso
