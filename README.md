@@ -34,11 +34,11 @@ Steam handoff.
 
 - **Processes** shows process CPU, RAM, GPU, and planned policy, along with system CPU history
   and resource use. Right-click a process owned by your account for affinity, nice, I/O priority,
-  and signal actions.
+  and signal actions. Use the **Always** actions to save shared rules for the process name.
 - **Games** lists registered game sessions and scheduler status.
 - **My game settings** manages this account's game defaults and profiles, including launch
   affinity, nice priority, wrapper commands, environment, and optional launch autofocus or MFG.
-- **Shared machine settings** manages the monitor interval, process rules, ProBalance, scheduler
+- **Shared machine settings** manages the monitor interval, ProBalance, scheduler
   preferences, and feature switches. Changes require permission to edit shared settings.
 
 See [Process policy semantics](docs/policy-semantics.md), [GPU monitoring](docs/gpu-monitoring.md),

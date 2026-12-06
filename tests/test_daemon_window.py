@@ -6,8 +6,8 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox, QSystemTrayIcon
+from PyQt6.QtCore import QObject, QPoint, pyqtSignal
+from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon
 
 from daemon_client import (
     DaemonGame, DaemonHardware, DaemonProcess, DaemonScheduler, RuntimeSnapshot,
@@ -26,6 +26,7 @@ class FakeBridge(QObject):
     runtime_received = pyqtSignal(object)
     status_changed = pyqtSignal(str)
     settings_result = pyqtSignal(object)
+    process_rules_result = pyqtSignal(object)
     process_signal_result = pyqtSignal(object)
     process_nice_result = pyqtSignal(object)
     process_control_result = pyqtSignal(object)
@@ -215,6 +216,34 @@ class DaemonWindowTests(unittest.TestCase):
             self.window.hide_root.setChecked(True)
             self.assertEqual(owners_by_pid(), {})
             self.assertEqual(self.window.process_status.text(), "0 of 1 processes")
+
+    def test_context_menu_has_current_and_always_actions_for_owned_processes(self):
+        with mock.patch.object(self.window, "_own_uid", 1000):
+            process = DaemonProcess(54, 430, 2, "game", (1000,) * 4, 5, 2**21, 65.5)
+            self.bridge.runtime_received.emit(RuntimeSnapshot("daemon", 1, 1, (process,)))
+            actions = []
+
+            def inspect(menu, _point):
+                actions.extend(action.text() for action in menu.actions())
+
+            with mock.patch.object(QMenu, "exec", new=inspect):
+                self.window._process_menu(QPoint(1, 1))
+            self.assertIn("Change current affinity…", actions)
+            self.assertIn("Set CPU affinity (Always)…", actions)
+            self.assertIn("Set CPU priority (Always)…", actions)
+            self.assertIn("Set I/O priority (Always)…", actions)
+
+    def test_process_rule_updates_preserve_unsaved_machine_edits(self):
+        initial = {"monitor": {"interval_ms": 1000}, "process_policies": {"legacy": True}}
+        self.bridge.settings_received.emit(SettingsSnapshot(1, initial))
+        interval = self.editor.forms.sections["monitor"].fields["interval_ms"].input
+        interval.setText("750")
+        updated = {**initial, "process_policies": [{"process_name": "game", "affinity": "0-3"}]}
+        self.bridge.settings_received.emit(SettingsSnapshot(2, updated))
+        self.assertEqual(interval.text(), "750")
+        self.assertTrue(self.editor.forms.dirty)
+        self.editor.save.click()
+        self.assertEqual(self.bridge.requests, [(2, {"monitor": {"interval_ms": 750}})])
 
     def test_process_action_keeps_its_captured_identity_across_restart(self):
         process = DaemonProcess(54, 430, 2, "<test>", (1000,) * 4, 5, 2**21, 65.5)

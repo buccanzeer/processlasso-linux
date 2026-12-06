@@ -203,6 +203,20 @@ class DaemonBridgeTests(unittest.TestCase):
         self.assertEqual(self.client.patches, [(1, {"features": {"enabled": True}})])
         self.assertNotEqual(self.client.thread_ids[-1], threading.get_ident())
 
+    def test_process_rules_use_shared_patch_with_a_separate_result_channel(self):
+        replies, machine_replies = [], []
+        self.bridge.process_rules_result.connect(replies.append)
+        self.bridge.settings_result.connect(machine_replies.append)
+        self.connected()
+        rules = [{"process_name": "game", "affinity": "0-3"}]
+        self.assertTrue(self.bridge.submit_process_rules(1, rules))
+        rules[0]["affinity"] = "1"
+        self.wait_for(lambda: bool(replies))
+        self.assertEqual(self.client.patches, [(1, {"process_policies": [
+            {"process_name": "game", "affinity": "0-3"},
+        ]})])
+        self.assertEqual(machine_replies, [])
+
     def test_nice_action_uses_its_own_result_channel_without_replay(self):
         partial, signals = [], []
         self.bridge.process_nice_result.connect(partial.append)
