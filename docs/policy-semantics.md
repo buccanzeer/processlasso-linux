@@ -15,7 +15,7 @@ that manage their own threads.
 | Processes → Always absolute nice | At process and thread discovery, then according to rule enforcement | Applies the configured absolute nice value while retaining per-thread original values for restoration | External drift may be corrected while the policy remains active |
 | Processes → Always offset nice | At process and thread discovery, then according to rule enforcement | Adds the offset to each thread's persisted original nice value and clamps the result to the configured floor and ceiling | The original baseline is persisted so restarts do not compound the offset; genuine external rebases become the new baseline |
 | Game Mode nice | Once, on `processlasso-linux-game`, before exec | Absolute policies use their value. Offset policies add to the launch wrapper's inherited nice value and clamp to their floor and ceiling | Inherited at launch but not continuously enforced; use an Always nice policy for ongoing enforcement |
-| ProBalance | While enabled and load conditions qualify | Temporarily increases the nice value of eligible CPU-heavy background processes | Restores the captured original value after the cooldown. A failed restore leaves the process tracked as throttled so restoration can be retried |
+| ProBalance | After consecutive valid CPU samples exceed the high threshold; releases after the low threshold remains satisfied for the hysteresis interval | Adds temporary numerical nice demand over the saved target, or the captured original when no saved rule applies, subject to the configured adjustment and floor | Uses the saved nice journal and helper. Cooldown, game membership, manual nice ownership, ineligibility, or daemon restart withdraws temporary demand; owned values revert to the current saved target or original, and denied conditional restoration remains retryable |
 
 All affinity writes are restricted to CPUs that are online at the time of the
 write. A requested mask containing no online CPU cannot be applied. Threads can
@@ -30,7 +30,10 @@ PID reuse; see [Runtime process-state ownership](runtime-state-ownership.md).
 
 Automatic saved policies, default affinity, new-thread enforcement, and ProBalance
 operate only on live processes whose real, effective, and saved UIDs all match
-the application's current UID (M1/M2). They also check each target thread's
+the application's current UID (M1/M2). ProBalance additionally requires a verified game scan,
+excludes game members and configured name exemptions, and does not apply to the daemon process.
+CPU qualification uses contiguous valid elapsed sample intervals; timers are volatile and reset
+across daemon restart. They also check each target thread's
 credentials: an eligible process leader does not authorize policy reads or writes
 for a foreign worker thread (R1). Unreadable ownership or a changed known creation
 time skips policy application and restoration. Process observation and the process

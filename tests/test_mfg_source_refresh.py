@@ -10,6 +10,32 @@ import unittest
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
 
+class MfgLauncherDeployTests(unittest.TestCase):
+    def test_incremental_update_installs_the_launchers_new_dependencies(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mfg-launcher-test-")))
+        project, home = base / "project", base / "home"
+        install_dir = home / ".local" / "share" / "processlasso-linux"
+        install_dir.mkdir(parents=True)
+        (project / "scripts").mkdir(parents=True)
+        (project / "gui").mkdir()
+        for source in SOURCE_ROOT.glob("*.py"):
+            shutil.copyfile(source, project / source.name)
+            if source.name not in {"daemon_client.py", "daemon_launch.py", "processlasso_linux_game.py"}:
+                shutil.copyfile(source, install_dir / source.name)
+        for name in ("mfg_dialog.py", "game_mode_tab.py"):
+            shutil.copyfile(SOURCE_ROOT / "gui" / name, project / "gui" / name)
+        script = project / "scripts" / "install-mfg.sh"
+        shutil.copyfile(SOURCE_ROOT / "scripts" / script.name, script)
+        (script.parent / "prepare-mfg-source.sh").write_text("exit 0\n")
+        env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / ".local" / "share"), PYTHONPATH="")
+        updated = subprocess.run(["bash", str(script)], cwd=home, env=env, text=True, capture_output=True)
+        self.assertEqual(updated.returncode, 0, updated.stdout + updated.stderr)
+        result = subprocess.run(["/usr/bin/python3", "-I", "-c",
+                                 "import sys; sys.path.insert(0, sys.argv[1]); import processlasso_linux_game",
+                                 str(install_dir)], cwd=home, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class MfgSourceRefreshTests(unittest.TestCase):
     """Use disposable Git repositories; refresh must preserve local source edits."""
 

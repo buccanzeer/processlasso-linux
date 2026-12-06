@@ -37,21 +37,21 @@ Metrics are attributed using DRM device and client identities found in each
 process's open file descriptors. Duplicate descriptors for the same device
 and client count once within a process. A shared DRM client visible in more
 than one selected process is attributed to each process, so summing process
-rows can count that shared client more than once. The monitor supplies cached
-PID and creation-time pairs; DRM checks the process identity before and after
-scanning to reject PID reuse.
+rows can count that shared client more than once. The daemon checks the PID
+and kernel start ticks before and after scanning to reject PID reuse.
 
 ## Sampling limits
 
-DRM sampling examines only the process identities supplied by the monitor. It
-reads fdinfo only for descriptors linked under `/dev/dri/` and accepts records
-with a supported driver, PCI device identity, and client ID. A scan reads at
-most 4096 file descriptors per process, and each fdinfo record is limited to
-64 KiB. Incomplete or unreadable scans do not contribute partial results for
-that process. The kernel must expose valid process start-time metadata and the
-required DRM fields; access restrictions or missing fields leave affected
-metrics unknown. The monitor stores unknown metrics as zero, which the process
-table renders as a blank cell.
+DRM sampling examines exact process identities selected by the runtime. It
+accepts fdinfo records with a supported driver, PCI device identity, and client
+ID. A scan reads at most 1024 file descriptors per process, and each fdinfo
+record is limited to 64 KiB. Incomplete or unreadable scans do not contribute
+partial results for that process. The helper accepts batches of at most 32
+process identities for one enrolled UID. Its worker permanently drops to the
+target account and verifies the process lifetime and all four UID values before
+and after scanning. Access restrictions or missing fields leave affected
+metrics unavailable. The shared process table shows an em dash for unavailable
+readings. The legacy per-user monitor scans at most 4096 descriptors per process.
 
 Support describes the implemented interfaces and fixture coverage. Physical
 GPU and kernel combinations may expose different counters; unavailable

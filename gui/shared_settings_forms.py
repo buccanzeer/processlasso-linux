@@ -1,0 +1,456 @@
+"""Structured shared-setting draft controls for PLL-STATUS-001.
+
+Boundaries: controls return copied wire records, preserve untouched keys and values,
+and validate changed fields before draft replacement. Input widgets retain raw errors.
+"""
+
+import copy
+import re
+import uuid
+
+from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtWidgets import (
+    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
+    QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QScrollArea,
+    QTabWidget, QVBoxLayout, QWidget,
+)
+
+from game_mode import parse_environment_assignments, parse_wrapper_commands
+from gui.dialogs import AffinityDialog, NicePriorityDialog
+from policy_models import AbsoluteNicePolicy, OffsetNicePolicy
+
+
+# Specs name known wire fields only; untouched values and extension keys survive.
+GENERAL = {
+    "monitor": [("interval_ms", "Monitor interval (500–10000 ms)", "interval")],
+    "cpu": [("default_affinity", "Default CPU affinity", "affinity")],
+    "features": [(key, label, "bool") for key, label in (
+        ("nvidia_mfg", "NVIDIA MFG"), ("scheduler_hints", "Scheduler hints"),
+        ("launch_autofocus", "Launch autofocus"))],
+    "scheduler": [("normal_preference", "Normal scheduler preference", "preference")],
+}
+PROBALANCE = [(key, label, kind) for key, label, kind in (
+    ("enabled", "Enable ProBalance", "bool"),
+    ("cpu_threshold_percent", "CPU threshold (%)", "percent"),
+    ("restore_threshold_percent", "Restore threshold (%)", "percent"),
+    ("consecutive_seconds", "Qualification (1–60 seconds)", "qualification"),
+    ("restore_hysteresis_seconds", "Restore hysteresis (1–120 seconds)", "hysteresis"),
+    ("nice_adjustment", "Nice adjustment", "adjustment"),
+    ("nice_floor", "Nice floor", "nice_int"),
+    ("exempt_patterns", "Exempt name patterns (one per line)", "lines"),
+)]
+GAME = [("ccd_preference", "Scheduler preference", "preference"),
+        ("affinity", "CPU affinity", "affinity"), ("nice", "Nice priority", "nice"),
+        ("wrappers", "Wrapper commands (outermost first)", "wrappers"),
+        ("environment", "Environment (NAME=value per line)", "environment"),
+        ("focus_game", "Focus once at launch", "bool"),
+        ("mfg_auto", "Automatic MFG", "bool")]
+PROFILE = [("name", "Profile name", "required"),
+           ("source_aliases", "Source aliases (one per line)", "lines"),
+           ("executable_aliases", "Executable aliases (one per line)", "lines")] + GAME[1:-1]
+POLICY = [("process_name", "Exact process name", "required"),
+          ("affinity", "Always affinity", "affinity"),
+          ("nice", "Always nice", "policy_nice"),
+          ("ionice_class", "I/O class (0–3)", "io_class"),
+          ("ionice_level", "I/O level (0–7)", "io_level")]
+
+
+class ValueField(QWidget):
+    """Edit one wire value; value() validates changed input, preserving untouched data."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, key, kind, record, *, profile=False, parent=None):
+        """Build scalar/list/value controls from a record without normalizing saved data."""
+        super().__init__(parent)
+        self.key, self.kind = key, kind
+        self.original = copy.deepcopy(record)
+        self.edited = False
+        self.mode = QComboBox()
+        self.mode.addItem("Override / set value", "value")
+        if profile and key not in ("name", "source_aliases", "executable_aliases"):
+            self.mode.addItem("Inherit default", "inherit")
+        if kind in ("affinity", "nice", "policy_nice", "preference", "io_class", "io_level") or (
+            profile and key in ("wrappers", "environment")
+        ):
+            self.mode.addItem("Disabled / no policy", "disabled")
+        self.mode.addItem("Keep saved value", "keep")
+        self.input = QPlainTextEdit() if kind in ("lines", "wrappers", "environment") else QLineEdit()
+        if isinstance(self.input, QPlainTextEdit):
+            self.input.setMaximumHeight(85)
+        self.choice = None
+        if kind in ("bool", "preference"):
+            self.choice = QComboBox()
+            for label, value in (("Enabled", True), ("Disabled", False)) if kind == "bool" else (
+                ("Cache", "cache"), ("Frequency", "frequency")
+            ):
+                self.choice.addItem(label, value)
+        value = record.get(key)
+        self._nice = copy.deepcopy(value)
+        if kind == "policy_nice" and value is not None:
+            self._nice = {"type": record.get("nice_mode", "absolute"), "value": value,
+                          "offset": record.get("nice_offset", 0),
+                          "floor": record.get("nice_floor", -15),
+                          "ceiling": record.get("nice_ceiling", 19)}
+        text = "\n".join(value) if isinstance(value, list) and all(isinstance(v, str) for v in value) else (
+            "" if value is None else str(value))
+        if isinstance(self.input, QPlainTextEdit):
+            self.input.setPlainText(text)
+        else:
+            self.input.setText(text)
+        if self.choice is not None:
+            index = self.choice.findData(value)
+            if index >= 0:
+                self.choice.setCurrentIndex(index)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.mode)
+        layout.addWidget(self.choice if self.choice is not None else self.input, 1)
+        if kind in ("affinity", "nice", "policy_nice"):
+            pick = QPushButton("Choose…")
+            pick.clicked.connect(self._pick)
+            layout.addWidget(pick)
+            if kind != "affinity":
+                self.input.setReadOnly(True)
+        self.mode.setCurrentIndex(self.mode.findData("keep"))
+        self.mode.currentIndexChanged.connect(self._mark)
+        self.input.textChanged.connect(self._input_changed)
+        if self.choice is not None:
+            self.choice.currentIndexChanged.connect(self._input_changed)
+        self.setToolTip("Keep saved value preserves missing keys and exact saved representation. Changes are saved explicitly.")
+
+    def _mark(self, *_):
+        """Mark raw input dirty so invalid edits remain protected from stream refresh."""
+        self.edited = True
+        self.changed.emit()
+
+    def _input_changed(self, *_):
+        """Choose an explicit override when a scalar/list value is edited."""
+        self.mode.setCurrentIndex(self.mode.findData("value"))
+        self._mark()
+
+    def _pick(self):
+        """Use pure value dialogs; accepted values remain in the unsaved form draft."""
+        if self.kind == "affinity":
+            dialog = AffinityDialog(self.input.text(), self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.input.setText(dialog.get_cpulist())
+            return
+        policy = self._nice if isinstance(self._nice, dict) else {"value": self._nice or 0}
+        # Unrecognized saved values remain untouched until an explicit picker choice.
+        def integer(key, fallback):
+            """Seed a numeric picker only from a saved integer, retaining safe defaults."""
+            value = policy.get(key, fallback)
+            return value if type(value) is int else fallback
+
+        dialog = NicePriorityDialog(
+            current_nice=integer("value", 0), parent=self,
+            initial_mode=policy.get("type", "absolute"), initial_offset=integer("offset", 0),
+            initial_floor=integer("floor", -15), initial_ceiling=integer("ceiling", 19),
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._nice = ({"type": "offset", "offset": dialog.get_offset(),
+                           "floor": dialog.get_floor(), "ceiling": dialog.get_ceiling()}
+                          if dialog.get_mode() == "offset" else
+                          {"type": "absolute", "value": dialog.get_nice()})
+            self.input.setText(str(self._nice))
+
+    def apply(self, result):
+        """Merge a validated changed value into a copied record, including flat nice fields."""
+        if not self.edited or self.mode.currentData() == "keep":
+            return
+        mode = self.mode.currentData()
+        if mode != "value":
+            result[self.key] = "inherit" if mode == "inherit" else (
+                "disabled" if self.mode.findData("inherit") >= 0 else None)
+            return
+        raw = self.input.toPlainText() if isinstance(self.input, QPlainTextEdit) else self.input.text()
+        kind = self.kind
+        if kind not in ("lines", "wrappers", "environment"):
+            raw = raw.strip()
+        if self.choice is not None:
+            value = self.choice.currentData()
+        elif kind in ("lines", "wrappers", "environment"):
+            # Preserve literal environment values and quoted wrapper text in the wire draft.
+            value = [line for line in raw.splitlines() if line.strip()]
+            if kind == "wrappers":
+                parse_wrapper_commands(value)
+            elif kind == "environment":
+                try:
+                    parse_environment_assignments(value)
+                except ValueError as exc:
+                    raise ValueError(f"Environment entries must use NAME=value. {exc}") from exc
+            else:
+                value = [line.strip() for line in value]
+        elif kind in ("nice", "policy_nice"):
+            value = self._nice
+            if not isinstance(value, dict):
+                raise ValueError("Choose a nice policy.")
+            if value.get("type") == "offset":
+                OffsetNicePolicy(value.get("offset"), value.get("floor", -15), value.get("ceiling", 19))
+            else:
+                AbsoluteNicePolicy(value.get("value"))
+            if kind == "policy_nice":
+                result.update(nice=value.get("value", 0), nice_mode=value.get("type", "absolute"))
+                if value.get("type") == "offset":
+                    result.update(nice_offset=value["offset"], nice_floor=value.get("floor", -15),
+                                  nice_ceiling=value.get("ceiling", 19))
+                return
+        elif kind in ("interval", "qualification", "hysteresis", "adjustment", "nice_int", "io_class", "io_level", "percent"):
+            value = float(raw) if kind == "percent" else int(raw)
+            bounds = {"interval": (500, 10000), "qualification": (1, 60), "hysteresis": (1, 120),
+                      "adjustment": (0, 39), "nice_int": (-20, 19), "io_class": (0, 3),
+                      "io_level": (0, 7), "percent": (0, 100)}[kind]
+            if not bounds[0] <= value <= bounds[1]:
+                raise ValueError(f"{self.key} must be between {bounds[0]} and {bounds[1]}.")
+        else:
+            value = raw
+            if kind == "required" and not value:
+                raise ValueError(f"{self.key} cannot be empty.")
+            if kind == "affinity":
+                for chunk in raw.split(","):
+                    endpoints = [endpoint.strip() for endpoint in chunk.strip().split("-")]
+                    if not 1 <= len(endpoints) <= 2 or any(
+                        not re.fullmatch(r"[0-9]+", endpoint) for endpoint in endpoints
+                    ):
+                        raise ValueError("Use CPU IDs/ranges, for example 0-7,16-23.")
+                    ends = [int(endpoint) for endpoint in endpoints]
+                    if any(endpoint > 65535 for endpoint in ends):
+                        raise ValueError("CPU IDs must be between 0 and 65535.")
+                    if ends[0] > ends[-1]:
+                        raise ValueError("CPU ranges must be ascending.")
+        result[self.key] = copy.deepcopy(value)
+
+
+class RecordForm(QWidget):
+    """Collect changed fields into a deep copy while retaining unknown record keys."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, record, specs, *, profile=False, parent=None):
+        """Bind field specs to one record; no persistence or runtime operations are attached."""
+        super().__init__(parent)
+        self.original = copy.deepcopy(record)
+        self.fields = {}
+        layout = QFormLayout(self)
+        for key, label, kind in specs:
+            field = ValueField(key, kind, record, profile=profile)
+            self.fields[key] = field
+            layout.addRow(label, field)
+            field.changed.connect(self.changed)
+
+    def collect(self):
+        """Validate changed fields and combined I/O policy; preserve raw input on errors."""
+        result = copy.deepcopy(self.original)
+        for field in self.fields.values():
+            field.apply(result)
+        io_fields = [self.fields[key] for key in ("ionice_class", "ionice_level") if key in self.fields]
+        if any(field.edited and field.mode.currentData() != "keep" for field in io_fields):
+            io_class, level = result.get("ionice_class"), result.get("ionice_level")
+            if io_class is not None:
+                if type(io_class) is not int or not 0 <= io_class <= 3:
+                    raise ValueError("Choose an I/O class from 0 to 3 before setting its level.")
+                if level is not None and (type(level) is not int or not 0 <= level <= 7):
+                    raise ValueError("I/O level must be between 0 and 7, or disabled.")
+            elif any(field.key == "ionice_level" and field.mode.currentData() == "value"
+                     and field.edited for field in io_fields):
+                raise ValueError("Choose an I/O class from 0 to 3 before setting its level.")
+        return result
+
+
+class RecordDialog(QDialog):
+    """Validate an isolated record before replacing its ordered draft row."""
+
+    def __init__(self, record, profile, parent=None):
+        """Create a process policy or game profile editor without modifying its input."""
+        super().__init__(parent)
+        self.setWindowTitle("Game profile" if profile else "Saved process rule")
+        self.form = RecordForm(record, PROFILE if profile else POLICY, profile=profile)
+        self.error = QLabel()
+        self.error.setWordWrap(True)
+        self.result_record = None
+        layout = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.form)
+        layout.addWidget(scroll)
+        layout.addWidget(self.error)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(850, 650)
+
+    def accept(self):
+        """Validate required profile data and assign missing legacy IDs only on acceptance."""
+        try:
+            result = self.form.collect()
+            required = "name" if "name" in self.form.fields else "process_name"
+            if not isinstance(result.get(required), str) or not result[required].strip():
+                raise ValueError(f"{required} cannot be empty.")
+            if required == "name":
+                if "id" not in result:
+                    result["id"] = str(uuid.uuid4())
+                if not isinstance(result["id"], str) or not result["id"].strip():
+                    raise ValueError("Profile ID must be a nonempty string.")
+                for key in ("source_aliases", "executable_aliases"):
+                    aliases = result.get(key, [])
+                    if not isinstance(aliases, list) or not all(isinstance(alias, str) for alias in aliases):
+                        raise ValueError(f"{key} must contain one alias per line.")
+        except (ValueError, TypeError) as exc:
+            self.error.setText(str(exc))
+            return
+        self.result_record = result
+        super().accept()
+
+
+class RecordList(QWidget):
+    """Own ordered record copies and explicit add/edit/remove/move draft operations."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, records, *, profile=False, parent=None):
+        """Display stable IDs and names; edits preserve arbitrary per-record extensions."""
+        super().__init__(parent)
+        self.records = copy.deepcopy(records)
+        self.profile = profile
+        self.list = QListWidget()
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Later matching process rules override earlier fields." if not profile else
+                               "Profile IDs remain stable. Launch wrappers still require account-local approval."))
+        layout.addWidget(self.list)
+        row = QHBoxLayout()
+        for label, callback in (("Add…", self.add), ("Edit…", self.edit), ("Remove", self.remove),
+                                ("Move up", lambda: self.move(-1)), ("Move down", lambda: self.move(1))):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.list.itemDoubleClicked.connect(lambda _: self.edit())
+        self.refresh()
+
+    def refresh(self, selected=0):
+        """Render ordered names and immutable IDs after a draft list mutation."""
+        self.list.clear()
+        for record in self.records:
+            self.list.addItem(f"{record.get('name' if self.profile else 'process_name', '(unnamed)')}  ·  "
+                              f"{record.get('id' if self.profile else 'policy_id', 'legacy: no ID')}")
+        self.list.setCurrentRow(min(selected, len(self.records) - 1))
+
+    def add(self):
+        """Append one accepted new record with a fresh stable ID."""
+        record = {"id" if self.profile else "policy_id": str(uuid.uuid4())}
+        dialog = RecordDialog(record, self.profile, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.records.append(dialog.result_record)
+            self.refresh(len(self.records) - 1)
+            self.changed.emit()
+
+    def edit(self):
+        """Replace only the selected accepted record, preserving its stable ID."""
+        index = self.list.currentRow()
+        if index < 0:
+            return
+        dialog = RecordDialog(self.records[index], self.profile, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.records[index] = dialog.result_record
+            self.refresh(index)
+            self.changed.emit()
+
+    def remove(self):
+        """Remove the selected draft row; parent discard remains available before save."""
+        index = self.list.currentRow()
+        if index >= 0:
+            self.records.pop(index)
+            self.refresh(index)
+            self.changed.emit()
+
+    def move(self, delta):
+        """Move a selected record by one place without reordering its neighbors otherwise."""
+        index = self.list.currentRow()
+        target = index + delta
+        if 0 <= index < len(self.records) and 0 <= target < len(self.records):
+            self.records[index], self.records[target] = self.records[target], self.records[index]
+            self.refresh(target)
+            self.changed.emit()
+
+
+class SharedSettingsForms(QTabWidget):
+    """Hold structured draft input while the parent owns revisions and explicit commits."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        """Start empty; load() replaces controls only when the draft owner permits it."""
+        super().__init__(parent)
+        self.dirty = False
+        self.original = {}
+        self.sections = {}
+        self.policies = self.games = None
+
+    def _mark(self):
+        """Expose raw invalid form edits as dirty to the revision owner."""
+        self.dirty = True
+        self.changed.emit()
+
+    def _page(self, title, widget):
+        """Wrap a form in a resizable scroll area for ordinary desktop window sizes."""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(widget)
+        self.addTab(scroll, title)
+
+    def load(self, document):
+        """Load validated section shapes while preserving exact known and unknown values."""
+        for name, value in document.items():
+            if name == "process_policies":
+                if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+                    raise ValueError("process_policies must be a list of objects.")
+            elif not isinstance(value, dict):
+                raise ValueError(f"{name} must be an object.")
+        game = document.get("game_mode", {})
+        records = game.get("games", [])
+        if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
+            raise ValueError("game_mode.games must be a list of objects.")
+        self.original = copy.deepcopy(document)
+        while self.count():
+            widget = self.widget(0)
+            self.removeTab(0)
+            widget.deleteLater()
+        self.sections = {}
+        general = QWidget()
+        layout = QVBoxLayout(general)
+        for name, specs in GENERAL.items():
+            layout.addWidget(QLabel(name.replace("_", " ").title()))
+            form = RecordForm(document.get(name, {}), specs)
+            self.sections[name] = form
+            form.changed.connect(self._mark)
+            layout.addWidget(form)
+        layout.addStretch()
+        self._page("General", general)
+        for title, name, specs in (("ProBalance", "probalance", PROBALANCE),
+                                   ("Game defaults", "game_mode", GAME)):
+            form = RecordForm(document.get(name, {}), specs)
+            self.sections[name] = form
+            form.changed.connect(self._mark)
+            self._page(title, form)
+        self.policies = RecordList(document.get("process_policies", []))
+        self.games = RecordList(records, profile=True)
+        self.policies.changed.connect(self._mark)
+        self.games.changed.connect(self._mark)
+        self.addTab(self.policies, "Process rules")
+        self.addTab(self.games, "Game profiles")
+        self.dirty = False
+
+    def collect(self):
+        """Return a validated whole draft, retaining absent sections until actually edited."""
+        result = copy.deepcopy(self.original)
+        for name, form in self.sections.items():
+            value = form.collect()
+            if value != form.original:
+                result[name] = value
+        if self.policies.records != self.original.get("process_policies", []):
+            result["process_policies"] = copy.deepcopy(self.policies.records)
+        if self.games.records != self.original.get("game_mode", {}).get("games", []):
+            result.setdefault("game_mode", {})["games"] = copy.deepcopy(self.games.records)
+        return result

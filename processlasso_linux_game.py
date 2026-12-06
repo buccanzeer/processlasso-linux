@@ -13,7 +13,11 @@ import time
 import psutil
 
 from game_focus import start_focus_helper
-from feature_flags import feature_enabled_from_disk
+from feature_flags import feature_enabled, feature_enabled_from_disk
+from daemon_client import DaemonProtocolError, SettingsRejected
+from daemon_launch import (
+    apply_shared_placement, daemon_mode_configured, prepare_shared_launch, review_shared_overrides,
+)
 
 from game_mode import (
     MARKER_ENV,
@@ -53,6 +57,15 @@ def _request(argv, profile=None):
     return {"ok": False, "error": "processlasso-linux IPC unavailable"}
 
 
+def _request_shared(argv, profile):
+    """Prepare a shared launch and preserve ordinary execution on failure."""
+    try:
+        return prepare_shared_launch(argv, os.environ, profile)
+    except (OSError, DaemonProtocolError, SettingsRejected, ValueError, KeyError, TypeError, AttributeError):
+        print("processlasso-linux-game: shared runtime unavailable; launching normally", file=sys.stderr)
+        return None
+
+
 def main(arguments=None):
     """Apply launch policy and prepare MFG before starting the focus helper.
 
@@ -65,6 +78,9 @@ def main(arguments=None):
     """
     parser = argparse.ArgumentParser(prog="processlasso-linux-game")
     parser.add_argument("--profile")
+    parser.add_argument("--daemon", action="store_true", help="use the shared runtime for this launch")
+    parser.add_argument("--review-shared-overrides", action="store_true",
+                        help="review and approve shared launch overrides in a terminal without launching")
     mfg = parser.add_mutually_exclusive_group()
     mfg.add_argument("--mfg", dest="mfg", action="store_true", help="enable configured MFG Unlocker")
     mfg.add_argument("--no-mfg", dest="mfg", action="store_false", help="disable MFG Unlocker")
@@ -82,44 +98,76 @@ def main(arguments=None):
         command = command[1:]
     if not command:
         parser.error("COMMAND is required")
+    if args.review_shared_overrides:
+        try:
+            review_shared_overrides(command, os.environ, args.profile)
+        except (OSError, DaemonProtocolError, SettingsRejected, ValueError, KeyError, TypeError, AttributeError, EOFError):
+            print("processlasso-linux-game: could not review the shared overrides in this terminal", file=sys.stderr)
+            return 1
+        return 0
     identity_command = list(command)
-    response = _request(command, args.profile)
-    if response.get("ok"):
-        policy = response.get("policy", {})
-        for error in apply_launch_policy(os.getpid(), policy):
-            print(f"processlasso-linux-game: {error}", file=sys.stderr)
-        try:
-            os.environ.update(parse_environment_assignments(
-                policy.get("environment", [])
-            ))
-        except ValueError as exc:
-            print(f"processlasso-linux-game: {exc}; ignoring environment overrides",
-                  file=sys.stderr)
-        try:
-            command = parse_wrapper_commands(policy.get("wrappers", [])) + command
-        except ValueError as exc:
-            print(f"processlasso-linux-game: {exc}; ignoring launch wrappers",
-                  file=sys.stderr)
-        os.environ[MARKER_ENV] = response["token"]
+    daemon_mode = args.daemon or daemon_mode_configured()
+    shared = None
+    default_focus = False
+    if daemon_mode:
+        os.environ.pop(MARKER_ENV, None)
+        shared = _request_shared(command, args.profile)
+        if shared is not None:
+            for error in apply_shared_placement(shared.placement):
+                print(f"processlasso-linux-game: {error}", file=sys.stderr)
+            if shared.warning:
+                print(f"processlasso-linux-game: {shared.warning}", file=sys.stderr)
+            if shared.overrides is not None:
+                os.environ.update(shared.overrides.environment)
+                command = [*shared.overrides.wrappers, *command]
+            os.environ[MARKER_ENV] = shared.token
+            default_focus = shared.focus_game
     else:
-        print(f"processlasso-linux-game: {response.get('error', 'activation failed')}; launching normally",
-              file=sys.stderr)
-    focus_game = (args.focus_game if args.focus_game is not None else
-                  response.get("ok") and response.get("policy", {}).get("focus_game") is True)
-    if focus_game and not feature_enabled_from_disk("launch_autofocus"):
-        print("processlasso-linux-game: autofocus disabled or unsupported; launching normally",
-              file=sys.stderr)
-        focus_game = False
+        response = _request(command, args.profile)
+        if response.get("ok"):
+            policy = response.get("policy", {})
+            for error in apply_launch_policy(os.getpid(), policy):
+                print(f"processlasso-linux-game: {error}", file=sys.stderr)
+            try:
+                os.environ.update(parse_environment_assignments(
+                    policy.get("environment", [])
+                ))
+            except ValueError as exc:
+                print(f"processlasso-linux-game: {exc}; ignoring environment overrides",
+                      file=sys.stderr)
+            try:
+                command = parse_wrapper_commands(policy.get("wrappers", [])) + command
+            except ValueError as exc:
+                print(f"processlasso-linux-game: {exc}; ignoring launch wrappers",
+                      file=sys.stderr)
+            os.environ[MARKER_ENV] = response["token"]
+            default_focus = policy.get("focus_game") is True
+        else:
+            print(f"processlasso-linux-game: {response.get('error', 'activation failed')}; launching normally",
+                  file=sys.stderr)
+
+    focus_game = args.focus_game if args.focus_game is not None else default_focus
+    if focus_game:
+        if daemon_mode:
+            focus_game = shared is not None and feature_enabled(shared.catalog, "launch_autofocus")
+        else:
+            focus_game = feature_enabled_from_disk("launch_autofocus")
+        if not focus_game:
+            print("processlasso-linux-game: autofocus disabled or unsupported; launching normally", file=sys.stderr)
     # MFG03/GLOBAL06: complete preparation before starting the bounded focus helper.
     from mfg_game import AutoMfgUnavailable, prepare_launch, run_mfg_launch
     plan = None
-    try:
-        plan = prepare_launch(args.profile, identity_command, os.environ, enabled=args.mfg)
-    except AutoMfgUnavailable as exc:
-        print(f"processlasso-linux-game: automatic MFG skipped: {exc}", file=sys.stderr)
-    except (OSError, ValueError, RuntimeError) as exc:
-        print(f"processlasso-linux-game: MFG: {exc}", file=sys.stderr)
-        return 1
+    if not daemon_mode or shared is not None:
+        options = {"enabled": args.mfg}
+        if shared is not None:
+            options["catalog_override"] = shared.catalog
+        try:
+            plan = prepare_launch(args.profile, identity_command, os.environ, **options)
+        except AutoMfgUnavailable as exc:
+            print(f"processlasso-linux-game: automatic MFG skipped: {exc}", file=sys.stderr)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"processlasso-linux-game: MFG: {exc}", file=sys.stderr)
+            return 1
     if focus_game:
         try:
             start_focus_helper(os.getpid(), psutil.Process().create_time())

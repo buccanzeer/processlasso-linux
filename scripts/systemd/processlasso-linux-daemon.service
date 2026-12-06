@@ -1,0 +1,41 @@
+# PLL-STATUS-001: policy runs as a dedicated account; PID 1 owns its listening socket.
+[Unit]
+Description=ProcessLasso Linux shared policy daemon
+Requires=processlasso-linux-daemon.socket
+After=processlasso-linux-daemon.socket
+
+[Service]
+Type=simple
+User=processlasso-linux
+Group=processlasso-linux
+Sockets=processlasso-linux-daemon.socket
+ExecStart=/usr/local/libexec/processlasso-linux/processlasso-daemon --systemd-socket --enrollment-group processlasso-users --state /var/lib/processlasso-linux/state.json --runtime-state-dir /run/processlasso-linux/state --enable-scheduler-control
+StateDirectory=processlasso-linux
+StateDirectoryMode=0700
+# Only the nested state directory belongs to the service; its socket parent stays root-owned.
+RuntimeDirectory=processlasso-linux/state
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# NVML opens the NVIDIA frontend devices with read/write access for driver queries.
+DevicePolicy=closed
+DeviceAllow=char-nvidia rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

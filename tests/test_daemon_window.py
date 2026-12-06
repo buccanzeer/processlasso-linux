@@ -1,0 +1,236 @@
+"""Desktop dispatch and revisioned drafts for PLL-STATUS-001."""
+
+import os
+import unittest
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtWidgets import QApplication, QInputDialog, QMessageBox, QSystemTrayIcon
+
+from daemon_client import (
+    DaemonGame, DaemonHardware, DaemonProcess, DaemonScheduler, RuntimeSnapshot,
+    SettingsConflict, SettingsSnapshot,
+)
+from gui.daemon_window import DaemonWindow
+from gui.dialogs import IoNiceDialog
+import main
+
+
+class FakeBridge(QObject):
+    settings_received = pyqtSignal(object)
+    runtime_received = pyqtSignal(object)
+    status_changed = pyqtSignal(str)
+    settings_result = pyqtSignal(object)
+    process_signal_result = pyqtSignal(object)
+    process_nice_result = pyqtSignal(object)
+    process_control_result = pyqtSignal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.stopped = False
+        self.requests = []
+        self.process_requests = []
+        self.nice_requests = []
+        self.control_requests = []
+
+    def start(self):
+        self.status_changed.emit("connected")
+
+    def stop(self):
+        self.stopped = True
+
+    def submit_process_signal(self, instance, process, signal):
+        self.process_requests.append((instance, process, signal))
+        return True
+
+    def submit_process_nice(self, instance, process, nice):
+        self.nice_requests.append((instance, process, nice))
+        return True
+
+    def submit_process_affinity(self, instance, process, cpulist):
+        self.control_requests.append((instance, process, cpulist))
+        return True
+
+    def submit_process_ionice(self, instance, process, io_class, level):
+        self.control_requests.append((instance, process, io_class, level))
+        return True
+
+    def submit_settings(self, revision, changes):
+        self.requests.append((revision, changes))
+        return True
+
+
+class DaemonWindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.bridge = FakeBridge()
+        self.window = DaemonWindow(bridge=self.bridge)
+        self.addCleanup(self.window.close)
+        self.editor = self.window.settings
+
+    def test_remote_save_and_conflict_preserve_original_draft(self):
+        initial = SettingsSnapshot(1, {"monitor": {"interval_ms": 1000}, "scheduler": {}})
+        remote = SettingsSnapshot(2, {"monitor": {"interval_ms": 1500}, "scheduler": {}})
+        self.bridge.settings_received.emit(initial)
+        draft = '{"monitor": {"interval_ms": 700}, "scheduler": {}}'
+        self.editor.document.setPlainText(draft)
+        self.bridge.settings_received.emit(remote)
+        self.editor.save.click()
+        self.assertEqual(self.bridge.requests, [(1, {"monitor": {"interval_ms": 700}})])
+        self.assertTrue(self.editor.document.isReadOnly())
+        self.bridge.settings_result.emit(SettingsConflict(remote))
+        self.assertEqual(self.editor.document.toPlainText(), draft)
+        self.assertFalse(self.editor.document.isReadOnly())
+        self.assertIn("revision 2", self.editor.revision.text())
+        self.editor.reload.click()
+        self.assertIn("1500", self.editor.document.toPlainText())
+        self.assertFalse(self.editor.save.isEnabled())
+
+    def test_late_edit_reply_cannot_replace_newer_snapshot(self):
+        self.bridge.settings_received.emit(SettingsSnapshot(1, {"scheduler": {}}))
+        self.editor.document.setPlainText('{"scheduler": {"normal_preference": "cache"}}')
+        self.editor.save.click()
+        self.bridge.settings_received.emit(
+            SettingsSnapshot(3, {"scheduler": {"normal_preference": "frequency"}})
+        )
+        self.bridge.settings_result.emit(
+            SettingsSnapshot(2, {"scheduler": {"normal_preference": "cache"}})
+        )
+        self.assertIn("frequency", self.editor.document.toPlainText())
+        self.assertEqual(self.editor.revision.text(), "Saved revision 3")
+
+    def test_disconnect_preserves_draft_and_marks_readings_stale(self):
+        self.bridge.settings_received.emit(SettingsSnapshot(1, {"scheduler": {}}))
+        draft = '{"scheduler": {"normal_preference": "cache"}}'
+        self.editor.document.setPlainText(draft)
+        self.bridge.status_changed.emit("disconnected")
+        self.assertEqual(self.editor.document.toPlainText(), draft)
+        self.assertFalse(self.editor.save.isEnabled())
+        self.assertIn("out of date", self.window.connection_status.text())
+        self.bridge.status_changed.emit("connected")
+        self.assertTrue(self.editor.save.isEnabled())
+        self.window.close()
+        self.assertTrue(self.bridge.stopped)
+
+    def test_renders_daemon_frames_and_resets_cpu_on_restart(self):
+        process = DaemonProcess(
+            54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5, 0.0,
+            probalance_status="throttled",
+        )
+        game = DaemonGame("session", 1000, 54, "Test Game")
+        self.bridge.runtime_received.emit(RuntimeSnapshot(
+            "first", 1, 5, (process,), DaemonHardware((1.0, None), None, None), (game,),
+            True, DaemonScheduler("applied", 5, "cache"),
+        ))
+        self.assertEqual(self.window.processes.item(0, 0).data(0), 54)
+        self.assertEqual(self.window.processes.item(0, 6).data(0), 0.0)
+        self.assertEqual(self.window.processes.item(0, 7).text(), "—")
+        self.assertEqual(self.window.processes.item(0, 8).text(), "Throttled")
+        self.assertEqual(self.window.games.item(0, 0).text(), "Test Game")
+        self.assertIn("cache", self.window.scheduler_status.text())
+        self.assertEqual(self.window.cpu._history, [1.0])
+        self.bridge.runtime_received.emit(RuntimeSnapshot(
+            "second", 1, 5, None, DaemonHardware((4.0,), None, None),
+        ))
+        self.assertEqual(self.window.processes.rowCount(), 0)
+        self.assertIn("unavailable", self.window.process_status.text())
+        self.assertEqual(self.window.cpu._history, [4.0])
+
+    def test_process_action_keeps_its_captured_identity_across_restart(self):
+        process = DaemonProcess(54, 430, 2, "<test>", (1000,) * 4, 5, 2**21, 65.5)
+        def confirm_after_restart():
+            self.bridge.runtime_received.emit(RuntimeSnapshot("new", 1, 0, ()))
+            return QMessageBox.StandardButton.Yes
+
+        with mock.patch.object(QMessageBox, "exec", side_effect=confirm_after_restart):
+            self.window._confirm_signal("old", process, "terminate")
+        self.assertEqual(self.bridge.process_requests, [("old", process, "terminate")])
+        self.bridge.process_signal_result.emit(PermissionError("Stale process selection"))
+        self.assertIn("Stale process selection", self.window.action_status.text())
+
+    def test_current_nice_uses_the_captured_selection_and_reports_partial_results(self):
+        process = DaemonProcess(54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5)
+        with mock.patch.object(QInputDialog, "getInt", return_value=(12, True)):
+            self.window._request_nice("instance", process)
+        self.assertEqual(self.bridge.nice_requests, [("instance", process, 12)])
+        self.bridge.process_nice_result.emit(OSError("some threads changed"))
+        self.assertIn("some threads changed", self.window.action_status.text())
+
+    def test_current_affinity_and_io_submit_the_captured_selection(self):
+        process = DaemonProcess(54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5)
+
+        def choose_cpus_after_refresh(*args):
+            self.bridge.runtime_received.emit(RuntimeSnapshot("new", 1, 0, ()))
+            return " 0-3,8 ", True
+
+        with mock.patch.object(QInputDialog, "getText", side_effect=choose_cpus_after_refresh):
+            self.window._request_affinity("original", process)
+        with (
+            mock.patch.object(IoNiceDialog, "exec", return_value=IoNiceDialog.DialogCode.Accepted),
+            mock.patch.object(IoNiceDialog, "get_ionice_class", return_value=3),
+        ):
+            self.window._request_ionice("original", process)
+        self.assertEqual(self.bridge.control_requests, [
+            ("original", process, "0-3,8"),
+            ("original", process, 3, 0),
+        ])
+        self.bridge.process_control_result.emit(OSError("some threads changed"))
+        self.assertIn("some threads changed", self.window.action_status.text())
+
+    def test_tray_close_keeps_connection_and_quit_stops_it(self):
+        bridge = FakeBridge()
+        with mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+            window = DaemonWindow(bridge=bridge, start_minimized=True)
+            self.assertFalse(window.isVisible())
+            window._tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
+            self.assertTrue(window.isVisible())
+            window.close()
+            self.assertFalse(window.isVisible())
+            self.assertFalse(bridge.stopped)
+
+            bridge.runtime_received.emit(RuntimeSnapshot(
+                "runtime", 1, 0, (), DaemonHardware((20.0, None, 50.0), None, None),
+            ))
+            self.assertIn("CPU avg 35%", window._tray.toolTip())
+            bridge.status_changed.emit("disconnected")
+            self.assertIn("disconnected", window._tray.toolTip())
+            with mock.patch.object(QApplication, "quit") as quit_app:
+                window._tray.contextMenu().actions()[1].trigger()
+            quit_app.assert_called_once_with()
+            self.assertTrue(bridge.stopped)
+
+    def test_minimized_without_tray_can_close_normally(self):
+        bridge = FakeBridge()
+        with mock.patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False):
+            window = DaemonWindow(bridge=bridge, start_minimized=True)
+            self.assertTrue(window.isMinimized())
+            self.assertIsNone(window._tray)
+            window.close()
+            self.assertTrue(bridge.stopped)
+
+    def test_shared_startup_uses_no_legacy_backend(self):
+        for argv, installed in [
+            (["main.py", "--daemon", "--minimized"], False),
+            (["main.py", "--minimized"], True),
+        ]:
+            with (
+                self.subTest(argv=argv),
+                mock.patch.object(main.sys, "argv", argv),
+                mock.patch.object(main, "daemon_mode_configured", return_value=installed),
+                mock.patch.object(main, "_set_process_name"),
+                mock.patch.object(main, "_apply_startup_nice", side_effect=AssertionError),
+                mock.patch.object(main.config, "load", side_effect=AssertionError),
+                mock.patch.dict(main.sys.modules, {"gui.main_window": None}),
+                mock.patch.object(main, "QApplication") as app,
+                mock.patch("gui.daemon_window.DaemonWindow") as window,
+            ):
+                app.return_value.exec.return_value = 0
+                with self.assertRaises(SystemExit):
+                    main.main()
+                window.assert_called_once_with(start_minimized=True)
+                app.assert_called_once_with(["main.py", "--minimized"])

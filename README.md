@@ -151,11 +151,45 @@ per-game setup.
 - `psutil >= 5.9`
 - `PyQt6 >= 6.4`
 - Linux kernel with the relevant scheduler/sysfs interfaces for optional CPU controls
-- `sudo` with a NOPASSWD rule for the optional sysfs helper (set up via Settings)
+- The optional legacy per-user sysfs helper uses a scoped sudo rule set up via Settings.
 
 ---
 
-## Install
+## Install the shared runtime (CachyOS)
+
+Run the installer from the source checkout as an ordinary local account. It builds and stages
+the locked Rust package, then prompts for sudo authentication in your terminal. You need Rust
+and Cargo, Python 3 with `psutil` and `PyQt6`, systemd, sudo, and a local administrator account.
+
+```bash
+bash install-shared.sh
+```
+
+The invoking account is enrolled for the shared sockets during the initial install. To enroll
+another existing local account explicitly, run `bash install-shared.sh --enroll ACCOUNT` from
+your ordinary account, replacing `ACCOUNT` with its login name. An enrolled account needs a
+fresh login session before its new supplementary socket-group membership is available. Check the
+installed package and its read-only socket request with:
+
+```bash
+bash install-shared.sh --verify
+```
+
+Run `bash install-shared.sh` again to build and install an update.
+`bash install-shared.sh --rollback` restores the saved prior package generation (or undoes an
+incomplete first install). Run `bash install-shared.sh --uninstall` to remove the managed shared
+package while preserving account settings and runtime ledgers. If it reports retained same-boot recovery debt or unknown
+recovery data, the shared-mode fence remains in place and running shared units are restored when
+possible; use the shared runtime to reconcile the affected state or retry after reboot. Do not
+remove the fence or its recovery metadata by hand.
+
+Cutover checks reject known running legacy backends and direct or unrecognized legacy entrypoints
+that could bypass the shared launchers. Quit the legacy application before installing, then
+follow any inspection instructions printed by the installer. The cutover covers known
+processes and configured launchers. Put any independently maintained copies of the old backend
+out of service before switching. The shared mode marker blocks the legacy `install.sh`.
+
+## Install the per-user runtime
 
 ```bash
 git clone https://github.com/nztom/processlasso-linux.git
@@ -178,6 +212,9 @@ The process is named `processlasso-linux` by default. To customize it, change
 Existing installations can migrate their configuration and data directories
 with the [project rename guide](docs/project-rename.md) before installing the
 renamed application.
+
+For instructions on importing account settings, see
+[Shared settings and runtime](docs/shared-runtime.md#import-an-existing-accounts-settings).
 
 For exact Current, Always, default, Game Mode, nice-offset, and ProBalance
 behavior, see [Policy semantics](docs/policy-semantics.md). Runtime state owners
