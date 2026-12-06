@@ -21,6 +21,7 @@ class DaemonWindow(QMainWindow):
     """Display shared state without starting any local process or hardware sampler."""
 
     def __init__(self, *, start_minimized=False, bridge=None):
+        """Build runtime views and independent account/machine editors (PLL-ACCOUNT)."""
         super().__init__()
         self.setWindowTitle("Process Lasso Linux")
         self.resize(840, 600)
@@ -46,6 +47,7 @@ class DaemonWindow(QMainWindow):
         )
         self.games = self._table("Game", "Owner UID", "Launcher PID")
         self.settings = SharedSettingsEditor(self._bridge)
+        self.account_settings = SharedSettingsEditor(self._bridge, scope="account")
         self.processes.setToolTip("Right-click a process owned by your account for actions.")
         self.processes.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.processes.customContextMenuRequested.connect(self._process_menu)
@@ -53,7 +55,8 @@ class DaemonWindow(QMainWindow):
         tabs.addTab(self._panel(self.cpu, self.resources, self.process_status, self.processes, self.action_status),
                     "Processes")
         tabs.addTab(self._panel(self.game_status, self.scheduler_status, self.games), "Games")
-        tabs.addTab(self.settings, "Shared settings")
+        tabs.addTab(self.account_settings, "My game settings")
+        tabs.addTab(self.settings, "Shared machine settings")
         self.setCentralWidget(self._panel(self.connection_status, tabs))
 
         self._bridge.status_changed.connect(self._connection_changed)

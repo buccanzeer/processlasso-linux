@@ -453,28 +453,36 @@ class DaemonClient:
         ) as (_, reader):
             self._receive(reader, ("process_ionice_set",))
 
-    def get_settings(self):
-        """Read the latest committed settings."""
-        with self._connect("get") as (_, reader):
+    @staticmethod
+    def _settings_scope(scope):
+        """Return account wire selection; omit shared for v1 compatibility (PLL-ACCOUNT)."""
+        if scope not in ("shared", "account"):
+            raise ValueError("Unsupported settings scope")
+        return {"scope": scope} if scope == "account" else {}
+
+    def get_settings(self, *, scope="shared"):
+        """Read committed settings in shared or peer-account scope (PLL-ACCOUNT)."""
+        with self._connect("get", **self._settings_scope(scope)) as (_, reader):
             return self._receive_settings(reader, ("snapshot",))[1]
 
-    def patch_settings(self, base_revision, changes):
-        """Commit new values for the supplied settings sections."""
-        with self._connect("patch", base_revision=base_revision, changes=changes) as (_, reader):
+    def patch_settings(self, base_revision, changes, *, scope="shared"):
+        """Commit section changes at a revision in the selected scope (PLL-ACCOUNT)."""
+        with self._connect("patch", base_revision=base_revision, changes=changes,
+                           **self._settings_scope(scope)) as (_, reader):
             response_type, current = self._receive_settings(reader, ("committed", "conflict"))
             if response_type == "conflict":
                 raise SettingsConflict(current)
             return current
 
     @contextmanager
-    def subscribe_settings(self):
-        """Yield an iterator starting with a fresh snapshot, followed by commits.
+    def subscribe_settings(self, *, scope="shared"):
+        """Yield scoped snapshots and an interrupt callback (PLL-ACCOUNT).
 
         The initial snapshot uses the request timeout. A healthy subscription
         may be idle indefinitely. Callers waiting off-thread can interrupt it
         through the second yielded value and then leave the context.
         """
-        with self._connect("subscribe") as (connection, reader):
+        with self._connect("subscribe", **self._settings_scope(scope)) as (connection, reader):
             initial = self._receive_settings(reader, ("snapshot",))[1]
             connection.settimeout(None)
 

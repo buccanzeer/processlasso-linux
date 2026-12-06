@@ -314,3 +314,85 @@ fn game_registration_uses_the_live_peer_and_publishes_only_public_fields() {
     );
     assert!(!frame.to_string().contains(token));
 }
+
+/// Account snapshots, conflicts and events retain a private revision without changing runtime policy.
+#[test]
+fn account_settings_are_separate_from_shared_policy() {
+    let daemon = Daemon::start();
+    let mut editor = daemon.client();
+    let mut subscriber = daemon.client();
+    let initial = request(
+        &mut subscriber,
+        json!({"version":1,"type":"subscribe","scope":"account"}),
+    );
+    assert_eq!(initial["settings"], json!({"game_mode":{}}));
+    let changes = json!({"game_mode":{"environment":["ACCOUNT_MARKER=one"],
+        "games":[{"id":"one","name":"Private Game","affinity":"0","nice":4}],"nice":3}});
+    let committed = request(
+        &mut editor,
+        json!({"version":1,"type":"patch","scope":"account","base_revision":0,"changes":changes}),
+    );
+    assert_eq!(committed["type"], "committed");
+    assert_eq!(committed["revision"], 1);
+    assert_eq!(receive(&mut subscriber), committed);
+    let conflict = request(
+        &mut editor,
+        json!({"version":1,"type":"patch","scope":"account","base_revision":0,"changes":{}}),
+    );
+    assert_eq!(conflict["type"], "conflict");
+    assert_eq!(conflict["settings"], changes);
+    let shared = request(&mut editor, json!({"version":1,"type":"get"}));
+    assert_eq!(shared["settings"], json!({}));
+    assert_eq!(shared["revision"], 0);
+    let runtime = request(&mut editor, json!({"version":1,"type":"get_runtime"}));
+    assert_eq!(runtime["settings_revision"], 0);
+    for invalid in [
+        json!({"version":1,"type":"get","scope":"another"}),
+        json!({"version":1,"type":"get","scope":"account","uid":123}),
+    ] {
+        assert_eq!(request(&mut editor, invalid)["code"], "invalid_request");
+    }
+    for (scope, changes) in [
+        ("shared", json!({"game_mode":{"games":[{"id":"secret"}]}})),
+        ("account", json!({"game_mode":{"ccd_preference":"cache"}})),
+        (
+            "account",
+            json!({"scheduler":{"normal_preference":"cache"}}),
+        ),
+    ] {
+        let revision = if scope == "account" { 1 } else { 0 };
+        assert_eq!(
+            request(
+                &mut editor,
+                json!({"version":1,"type":"patch","scope":scope,
+            "base_revision":revision,"changes":changes})
+            )["code"],
+            "invalid_settings"
+        );
+    }
+    // Placement matches the account revision even while the shared revision remains zero.
+    assert_eq!(
+        request(
+            &mut editor,
+            json!({"version":1,"type":"register_game","name":"Private Game",
+        "placement":{"settings_revision":0,"profile_id":"one"}})
+        )["code"],
+        "launch_settings_changed"
+    );
+    let registered = request(
+        &mut editor,
+        json!({"version":1,"type":"register_game","name":"Private Game",
+        "placement":{"settings_revision":1,"profile_id":"one"}}),
+    );
+    assert_eq!(registered["type"], "game_registered");
+    assert_eq!(registered["placement"]["affinity"], json!([0]));
+    assert_eq!(
+        registered["placement"]["nice"],
+        json!({"type":"absolute","value":4})
+    );
+    let uid = unsafe { libc::getuid() };
+    let private = daemon.dir.join(format!("state.json.account-{uid}.json"));
+    assert!(fs::read_to_string(private)
+        .unwrap()
+        .contains("ACCOUNT_MARKER=one"));
+}

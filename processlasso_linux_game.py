@@ -16,7 +16,7 @@ from game_focus import start_focus_helper
 from feature_flags import feature_enabled, feature_enabled_from_disk
 from daemon_client import DaemonProtocolError, SettingsRejected
 from daemon_launch import (
-    apply_shared_placement, daemon_mode_configured, prepare_shared_launch, review_shared_overrides,
+    apply_shared_placement, daemon_mode_configured, prepare_shared_launch, review_game_overrides,
 )
 
 from game_mode import (
@@ -79,8 +79,8 @@ def main(arguments=None):
     parser = argparse.ArgumentParser(prog="processlasso-linux-game")
     parser.add_argument("--profile")
     parser.add_argument("--daemon", action="store_true", help="use the shared runtime for this launch")
-    parser.add_argument("--review-shared-overrides", action="store_true",
-                        help="review and approve shared launch overrides in a terminal without launching")
+    parser.add_argument("--review-game-overrides", "--review-shared-overrides", action="store_true",
+                        help="review this account’s launch overrides in a terminal without launching")
     mfg = parser.add_mutually_exclusive_group()
     mfg.add_argument("--mfg", dest="mfg", action="store_true", help="enable configured MFG Unlocker")
     mfg.add_argument("--no-mfg", dest="mfg", action="store_false", help="disable MFG Unlocker")
@@ -98,11 +98,11 @@ def main(arguments=None):
         command = command[1:]
     if not command:
         parser.error("COMMAND is required")
-    if args.review_shared_overrides:
+    if args.review_game_overrides:
         try:
-            review_shared_overrides(command, os.environ, args.profile)
+            review_game_overrides(command, os.environ, args.profile)
         except (OSError, DaemonProtocolError, SettingsRejected, ValueError, KeyError, TypeError, AttributeError, EOFError):
-            print("processlasso-linux-game: could not review the shared overrides in this terminal", file=sys.stderr)
+            print("processlasso-linux-game: could not review the account overrides in this terminal", file=sys.stderr)
             return 1
         return 0
     identity_command = list(command)

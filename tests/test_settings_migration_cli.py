@@ -33,13 +33,13 @@ class MigrationCliTests(unittest.TestCase):
         self.enterContext(redirect_stdout(self.output))
         self.enterContext(redirect_stderr(self.errors))
 
-    def interact(self, answers):
+    def interact(self, answers, *, account=False):
         with (
             patch("sys.stdin.isatty", return_value=True),
             patch.object(self.output, "isatty", return_value=True),
             patch("builtins.input", side_effect=answers),
         ):
-            return migrate(self.path, client=self.client)
+            return migrate(self.path, client=self.client, account=account)
 
     def test_preview_shows_conflicts_and_preserves_local_and_shared_state(self):
         self.assertEqual(migrate(self.path, preview=True, client=self.client), 0)
@@ -88,6 +88,30 @@ class MigrationCliTests(unittest.TestCase):
             self.assertEqual(main(["show"]), 0)
         self.assertEqual(json.loads(self.output.getvalue()), self.client.get_settings.return_value.settings)
         self.client.patch_settings.assert_not_called()
+
+    def test_account_migration_saves_environment_only_to_the_private_revision(self):
+        self.client.get_settings.return_value = SettingsSnapshot(2, {})
+        self.client.patch_settings.return_value = SettingsSnapshot(3, {})
+        self.assertEqual(self.interact(["apply"], account=True), 0)
+        self.client.get_settings.assert_called_once_with(scope="account")
+        self.client.patch_settings.assert_called_once_with(
+            2, {"game_mode": {"environment": ["PRIVATE_TOKEN=private-fixture"]}}, scope="account",
+        )
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_account_migration_explains_recovery_archive_envelope(self):
+        self.path.write_text(json.dumps({
+            "version": 1, "revision": 4,
+            "settings": {"game_mode": {"environment": ["ACCOUNT_FIXTURE=example"]}},
+        }))
+        with self.assertRaisesRegex(ValueError, "Extract the reviewed settings.game_mode"):
+            migrate(self.path, preview=True, account=True, client=self.client)
+        self.client.get_settings.assert_not_called()
+
+    def test_account_show_requests_the_private_catalog(self):
+        with patch("processlasso_linux_settings.DaemonClient", return_value=self.client):
+            self.assertEqual(main(["show", "--account"]), 0)
+        self.client.get_settings.assert_called_once_with(scope="account")
 
     def test_invalid_legacy_file_is_rejected_without_reading_legacy_defaults(self):
         broken = self.base / "broken.json"

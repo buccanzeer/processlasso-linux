@@ -81,6 +81,25 @@ class DaemonClientTests(unittest.TestCase):
         self.assertEqual(self.client.get_settings(), SettingsSnapshot(3, settings))
         self.assertEqual(received.get(timeout=2), {"version": 1, "type": "get"})
 
+    def test_account_get_selects_peer_scope(self):
+        """Account get adds only the scope selector to the existing request (PLL-ACCOUNT)."""
+        settings = {"game_mode": {"environment": ["PLAYER=one"]}}
+        received = self.serve(response("snapshot", revision=9, settings=settings))
+        self.assertEqual(self.client.get_settings(scope="account"), SettingsSnapshot(9, settings))
+        self.assertEqual(received.get(timeout=2), {"version": 1, "type": "get", "scope": "account"})
+
+    def test_account_patch_and_subscribe_keep_existing_response_shapes(self):
+        """Account streams and commits retain independent revision wire shapes (PLL-ACCOUNT)."""
+        changes = {"game_mode": {"environment": ["PLAYER=two"]}}
+        received = self.serve(response("committed", revision=10, settings=changes))
+        self.assertEqual(self.client.patch_settings(9, changes, scope="account"), SettingsSnapshot(10, changes))
+        self.assertEqual(received.get(timeout=2), {"version": 1, "type": "patch", "scope": "account",
+                                                 "base_revision": 9, "changes": changes})
+        received = self.serve(response("snapshot", revision=10, settings=changes))
+        with self.client.subscribe_settings(scope="account") as (snapshots, _):
+            self.assertEqual(next(snapshots), SettingsSnapshot(10, changes))
+        self.assertEqual(received.get(timeout=2), {"version": 1, "type": "subscribe", "scope": "account"})
+
     def test_subscription_consumes_initial_and_live_settings(self):
         initial = response("snapshot", revision=3, settings={})
         update = response("committed", revision=4, settings={"features": {}})

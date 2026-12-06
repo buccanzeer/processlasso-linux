@@ -7,15 +7,28 @@ package from an ordinary local account, then requests interactive administrator 
 system changes. The invoking account is enrolled by default; additional accounts use the explicit
 `--enroll ACCOUNT` operation.
 
+The account game settings change adds an independent revisioned scope for each enrolled UID. Live
+cutover to this change is paused. Keep the existing Steam launch option
+`processlasso-linux-game %command%`; Steam handoff and per-user launch preparation remain unchanged.
+The daemon's shared Game Mode scope exposes only the public `ccd_preference`. Profiles, wrappers,
+and environment assignments belong to the authenticated account's private scope. The daemon treats
+environment values as opaque strings and never publishes them in shared snapshots. It does not seed
+account settings from shared legacy data. When opening old shared settings, it preserves legacy game
+fields in a neighboring `.legacy-game-mode.json` archive before removing them from shared snapshots.
+That archive retains the old document shape with fields nested under `settings.game_mode`, while
+`migrate --account --file` expects a top-level `game_mode` object. An administrator must extract the
+archived game mode into an account-private file for an account to review and import it; no automatic
+import occurs. Keep the archive private because older daemon versions may serve its old shared values.
+
 ## Shared package lifecycle
 
 Run `bash install-shared.sh` from the source checkout as an ordinary local account. The command
 requires Rust/Cargo, Python 3 with `psutil` and `PyQt6`, systemd, sudo, and access to a local
 administrator who can enter the password interactively. It builds and stages as the caller and
-uses sudo for the package transaction. Quit the legacy application before cutover. The installer
-checks known processes and configured entrypoints and reports any running backend or entrypoint
-that could bypass the shared launchers. Put any independently maintained copies of the old
-backend out of service before switching.
+uses sudo for the package transaction. When live cutover resumes, quit the legacy application first.
+The installer checks known processes and configured entrypoints and reports any running backend or
+entrypoint that could bypass the shared launchers. Put any independently maintained copies of the
+old backend out of service before switching.
 
 The invoking account is enrolled during installation. Enroll another existing local account with
 `bash install-shared.sh --enroll ACCOUNT`. After enrollment, that account must start a fresh login
@@ -51,6 +64,10 @@ and unauthorized peers receive protocol errors.
 The daemon obtains the peer UID from `SO_PEERCRED`. The systemd service authorizes UIDs from the
 local enrollment group. In a development invocation, authorize UIDs with repeated `--allow-uid UID`
 options and provide `--socket PATH` and `--state PATH`. The development socket has mode `0660`.
+
+Settings requests without `scope` use the shared document. Add `"scope":"account"` to `get`,
+`patch`, or `subscribe` to use the authenticated account's private `game_mode` document and
+revision. Shared `game_mode` accepts the machine-wide `ccd_preference` field.
 
 `get` returns the current settings snapshot. `subscribe` first registers a bounded event queue and
 then returns a snapshot taken under the settings lock. Later successful patches are delivered in
@@ -463,25 +480,27 @@ Standalone development mode can display samples and edit settings. Process actio
 system service and helper. The desktop never automatically retries a signal when its result is
 uncertain.
 
-## Shared launcher
+## Account game settings and launcher
 
 The game launcher can select shared-runtime behavior with `--daemon`. An installed mode marker can
-enable it by default. `--review-shared-overrides` interactively reviews shared launch overrides and
-records account-local approval. Launches proceed without overrides until the account approves the
-exact effective arguments and environment values. Launch commands, Steam/Proton setup, MFG preparation,
-and desktop focus remain in the launching account.
+enable it by default. The launcher reads game profiles and launch overrides from the launching
+account's private settings revision. The daemon returns separate shared and account revisions;
+updates and conflicts in one scope do not advance the other. Environment assignments remain opaque
+to the daemon and are applied only to games launched by that account. Launch commands, Steam/Proton
+setup, MFG preparation, and desktop focus remain in the launching account. Preserve existing
+Steam launch options and the account handoff when connecting the new wrapper during cutover.
 
 For placement, the launcher resolves the game identity locally, then includes the saved settings revision
 and the matching stored profile ID in its private `register_game` request. The daemon selects the effective
-affinity and nice values from that revision. If another account saved in the meantime, the launcher reloads
-settings and retries once before proceeding normally. The command, environment, and local approval details
-stay in the launching account.
+affinity and nice values from that revision. If this account's settings change during preparation, the
+launcher reloads that scope and retries once before proceeding normally. The command, environment, and private launch
+settings stay in the launching account.
 
 The wrapper applies the daemon's placement to itself before exec so the game inherits it. Offsets use the
 wrapper's inherited nice value. Affinity must read back as the requested mask. If Linux narrows the mask,
 the wrapper attempts to restore its inherited affinity and reports the result. Missing CPUs and denied
-priority changes are reported while the game still launches. These are one-time launch settings. Policy
-enforcement for already-running processes remains pending.
+priority changes are reported while the game still launches. Saved process policies govern ongoing
+enforcement. Game placement applies once at launch.
 
 ## Shared desktop preview
 
@@ -494,7 +513,7 @@ window or quit the desktop; closing the window hides it while keeping its daemon
 The tray tooltip reports the connection state, then the average available CPU sample while connected.
 Without a system tray, `--minimized` starts the window minimized. Monitoring continues in the daemon.
 
-The Shared settings tab provides **Structured settings** and **Advanced JSON** views over one draft.
+The **Shared settings** tab provides **Structured settings** and **Advanced JSON** views over one draft.
 Structured settings group general monitor, CPU, feature, and scheduler values; ProBalance settings;
 game defaults; saved process rules; and game profiles. They preserve unknown keys and values until
 they are edited, validate changed fields, and keep invalid raw input in the draft. Process rules and
@@ -505,6 +524,9 @@ committed by other accounts appear live. If another account saves while you edit
 your draft and the daemon rejects a save based on the previous revision. Select **Discard draft and
 load latest** to replace both views with the newest snapshot.
 
+The **My game settings** tab edits that account's profiles and launch overrides against its own
+revision. It does not expose the machine's CCD preference.
+
 ## Import an existing account's settings
 
 Once the shared daemon is running, each enrolled account can review and import its existing settings
@@ -513,31 +535,34 @@ from `~/.config/processlasso-linux/config.json`. Run these commands from that ac
 ```sh
 processlasso-linux-settings migrate --preview
 processlasso-linux-settings migrate
+processlasso-linux-settings migrate --account --preview
+processlasso-linux-settings migrate --account
 ```
 
-Preview shows proposed changes and conflicts without saving. In an interactive import, choose the
-shared or local value for each conflict. The command shows the final proposed changes before asking
-for confirmation. Imports use the displayed shared revision. If another account saves during review,
-rerun the command to review the new values. Use `--file PATH` for an archived copy of the legacy
-configuration. From a source checkout, use `python processlasso_linux_settings.py` followed by the
-same arguments.
+The first pair reviews machine settings; the second pair reviews this account's game profiles and
+launch settings. Preview shows proposed changes and conflicts without saving. In an interactive
+import, choose the saved or local value for each conflict. The command shows the final proposed
+changes before asking for confirmation. Each import uses the revision for its selected scope. If
+that scope changes during review, rerun the command to review the new values. Use `--file PATH` for
+an archived copy of the legacy configuration. From a source checkout, use
+`python processlasso_linux_settings.py` followed by the same arguments.
 
 Settings unique to either account are carried forward. Overlapping process policies are reviewed as
 an ordered group for that process. Game profiles with matching IDs, names or aliases are reviewed
-together. Keeping a shared ID can require the importing account to relink its local MFG mapping.
-Replacing a shared ID can require relinking for accounts already using that profile. Use the
-committed profile ID when relinking. Migration preserves the original local files for rollback.
+together within the importing account. If an import changes a profile ID, update that account's MFG
+mapping to use the committed profile ID. Migration preserves the original local files for rollback.
 
-To relink an existing MFG setup, use a private temporary snapshot of the shared catalog. Look up
-the profile in the list, then configure that shared ID with the executable and options for this
-account. The MFG command adds or updates the entry for that ID in the local MFG file.
+To relink an existing MFG setup, read this account's game catalog into a private temporary snapshot
+with `show --account`. Look up the profile in the list, then configure that account's profile ID
+with the executable and options for this account. The MFG command adds or updates the entry for that
+ID in the local MFG file.
 
 ```sh
 review_dir=$(mktemp -d /tmp/processlasso-mfg.XXXXXX)
 catalog="$review_dir/catalog.json"
-processlasso-linux-settings show > "$catalog"
+processlasso-linux-settings show --account > "$catalog"
 processlasso-linux-mfg --catalog "$catalog" list
-processlasso-linux-mfg --catalog "$catalog" configure SHARED_PROFILE_ID --exe /path/to/game.exe
+processlasso-linux-mfg --catalog "$catalog" configure PROFILE_ID --exe /path/to/game.exe
 rm -- "$catalog"
 rmdir -- "$review_dir"
 ```
@@ -546,12 +571,12 @@ From a source checkout, the MFG command is `python mfg_game.py`. If you saved a 
 disabled individual MFG settings, pass the corresponding `--dll-name` or `--disabled` option to
 `configure`.
 
-Window settings, retired rules, private MFG configuration and launch approvals stay in each account.
-Wrapper commands and environment overrides are excluded by default. To include them in your review,
-add `--include-launch-overrides`. The overrides become readable by enrolled accounts after the save.
-The launcher still requires each account's local approval before using them. Keep secrets and
-account-specific paths out of shared values. The migration reads existing account files without
-changing them and saves through the same revisioned daemon API as the desktop.
+Window settings, retired rules, and private MFG configuration stay in each account. Account-scoped
+migration includes that account's wrappers and environment assignments; they are saved only in that
+account's private settings file and are not readable through shared settings. Environment values
+remain opaque to the daemon. The migration reads existing account files without changing them and
+saves through the revisioned daemon API. Existing shared launch data remains in its protected
+archive and is not automatically copied into account settings.
 
 ## Staging and isolated activation check
 
@@ -613,9 +638,10 @@ GID mappings. Three distinct kernel-authenticated UIDs save revisions, receive l
 observe an identical process and hardware generation. Concurrent edits commit once, and a failed
 durable save publishes no revision. A fourth UID is denied. Two overlapping games
 owned by different accounts survive a daemon restart while their processes stay live. Each exit is
-then published. Restart retains the committed revision and exposes a new runtime instance identifier. The actual launcher
-test rejects a stale registration, then verifies that a game inherits the selected profile's affinity and nice
-while skipping an executable override without local approval. Run as a regular user from the repository root.
+then published. Restart retains the committed revision and exposes a new runtime instance identifier.
+The actual launcher test rejects a stale registration, then verifies that dummy game wrappers for
+two accounts inherit distinct configured environment values and the selected placement. Run as a
+regular user from the repository root.
 
 ```sh
 PYTHONPATH=. unshare --map-root-user --map-subids python tests/daemon_multi_uid_smoke.py \

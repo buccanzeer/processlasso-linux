@@ -1,11 +1,11 @@
-//! Provides the PLL-STATUS-001 shared settings store and version-1 JSON frames.
+//! Provides the PLL-STATUS-001 shared/account settings stores and version-1 JSON frames.
 //!
-//! The store validates shared sections, commits monotonically increasing revisions, and publishes
+//! Each store validates its scope, commits monotonically increasing revisions, and publishes
 //! each accepted revision to bounded subscriber queues.
 //!
 //! # Boundaries
 //!
-//! This module owns serialization and persistence of shared settings. A failed write before rename
+//! This module owns serialization and persistence of shared and private account settings. A failed write before rename
 //! leaves the live revision unchanged; a failure after rename marks durability uncertain and
 //! rejects further edits until restart.
 use crate::MAX_JSON;
@@ -22,7 +22,7 @@ use std::{
 };
 /// A bounded event queue and receiver-lifetime marker for removing stale registrations.
 type Subscriber = (SyncSender<Arc<Vec<u8>>>, Weak<()>);
-/// Persisted revision and shared sections; validation rejects account-local section names.
+/// Persisted revision and sections, validated against the owning store scope.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Saved {
@@ -37,11 +37,22 @@ pub(crate) struct Store {
     path: PathBuf,
     pub(crate) subscribers: Vec<Subscriber>,
     uncertain: bool,
+    account: bool,
 }
 impl Store {
-    /// Load validated durable state, or start revision zero only when absent.
+    /// Load shared durable state, redacting legacy launch fields; absent state starts at revision zero.
     pub(crate) fn open(path: PathBuf) -> Result<Self, String> {
-        let saved = match File::open(&path) {
+        Self::open_scope(path, false)
+    }
+
+    /// Load only a UID account's launch settings; callers own UID authentication and serialization.
+    pub(crate) fn open_account(path: PathBuf) -> Result<Self, String> {
+        Self::open_scope(path, true)
+    }
+
+    /// Validate persisted scope and preserve legacy shared launch fields in a private recovery file.
+    fn open_scope(path: PathBuf, account: bool) -> Result<Self, String> {
+        let mut saved = match File::open(&path) {
             Ok(file) => {
                 let mut bytes = Vec::new();
                 file.take((MAX_JSON + 1) as u64)
@@ -62,17 +73,45 @@ impl Store {
         if saved.version != 1 {
             return Err("unsupported persisted version".into());
         }
-        validate(&saved.settings)?;
+        if account {
+            saved
+                .settings
+                .entry("game_mode")
+                .or_insert_with(|| json!({}));
+        } else {
+            // Legacy launch data stays recoverable locally but never enters shared wire frames.
+            if let Some(game) = saved.settings.get("game_mode").and_then(Value::as_object) {
+                if game.keys().any(|key| key != "ccd_preference") {
+                    let mut recovery = path.as_os_str().to_owned();
+                    recovery.push(".legacy-game-mode.json");
+                    let recovery = PathBuf::from(recovery);
+                    if !recovery.exists() {
+                        persist(&recovery, &saved)
+                            .map_err(|_| "cannot preserve legacy launch settings")?;
+                    }
+                    let shared = game
+                        .iter()
+                        .filter(|(key, _)| key.as_str() == "ccd_preference")
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect();
+                    saved
+                        .settings
+                        .insert("game_mode".into(), Value::Object(shared));
+                }
+            }
+        }
+        validate(&saved.settings, account)?;
         wire(&saved, "snapshot")?;
         Ok(Self {
             saved,
             path,
             subscribers: Vec::new(),
             uncertain: false,
+            account,
         })
     }
 
-    /// Replace supplied top-level sections after revision and durability checks.
+    /// Replace supplied sections after scope, revision and durability checks; publish only after persistence.
     pub(crate) fn patch(&mut self, base: u64, changes: &Map<String, Value>) -> Arc<Vec<u8>> {
         if self.uncertain {
             return error(
@@ -83,7 +122,7 @@ impl Store {
         if base != self.saved.revision {
             return wire(&self.saved, "conflict").unwrap();
         }
-        if let Err(e) = validate(changes) {
+        if let Err(e) = validate(changes, self.account) {
             return error("invalid_settings", &e);
         }
         let mut next = self.saved.clone();
@@ -119,9 +158,12 @@ impl Store {
     }
 }
 
-/// Validate shared sections and known cache/frequency scheduler targets before persistence (PLL-STATUS-001).
-fn validate(sections: &Map<String, Value>) -> Result<(), String> {
+/// Validate scope ownership and known launch/scheduler field types before persistence (PLL-STATUS-001).
+fn validate(sections: &Map<String, Value>, account: bool) -> Result<(), String> {
     for (name, value) in sections {
+        if account && name != "game_mode" {
+            return Err("account settings accept only game_mode".into());
+        }
         if name == "process_policies" {
             if !value
                 .as_array()
@@ -141,6 +183,9 @@ fn validate(sections: &Map<String, Value>) -> Result<(), String> {
             .as_object()
             .ok_or_else(|| format!("{name} must be an object"))?;
         for (key, val) in obj {
+            if name == "game_mode" && (account == (key == "ccd_preference")) {
+                return Err("game_mode field belongs to another scope".into());
+            }
             let valid = match (name.as_str(), key.as_str()) {
                 ("features", _) => val.is_boolean(),
                 ("cpu", "default_affinity") | ("game_mode", "affinity") => {
@@ -361,6 +406,125 @@ mod tests {
         assert!(store.subscribers.is_empty());
         assert!(rx.recv().is_ok());
         assert!(rx.recv().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Private documents reject machine sections and shared stores reject account launch fields.
+    #[test]
+    fn account_scope_persists_and_shared_legacy_is_redacted() {
+        let dir = directory();
+        let path = dir.join("state.json");
+        let legacy = json!({"version":1,"revision":5,"settings":{"game_mode":{
+            "ccd_preference":"cache","environment":["PRIVATE_MARKER=legacy"],
+            "games":[{"id":"legacy","name":"secret"}]}}});
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut shared = Store::open(path.clone()).unwrap();
+        assert_eq!(
+            shared.saved.settings["game_mode"],
+            json!({"ccd_preference":"cache"})
+        );
+        let recovery = path.with_file_name("state.json.legacy-game-mode.json");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(recovery).unwrap()).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(
+                &shared.patch(
+                    5,
+                    json!({"game_mode":{"environment":["PRIVATE_MARKER=blocked"]}})
+                        .as_object()
+                        .unwrap()
+                )
+            )
+            .unwrap()["code"],
+            "invalid_settings"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(
+                &shared.patch(
+                    5,
+                    json!({"game_mode":{"ccd_preference":"frequency"}})
+                        .as_object()
+                        .unwrap()
+                )
+            )
+            .unwrap()["type"],
+            "committed"
+        );
+        assert!(!fs::read_to_string(&path)
+            .unwrap()
+            .contains("PRIVATE_MARKER"));
+        let private = dir.join("account.json");
+        let mut account = Store::open_account(private.clone()).unwrap();
+        assert_eq!(
+            account.saved.settings,
+            json!({"game_mode":{}}).as_object().unwrap().clone()
+        );
+        for invalid in [
+            json!({"monitor":{}}),
+            json!({"game_mode":{"ccd_preference":"cache"}}),
+        ] {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&account.patch(0, invalid.as_object().unwrap()))
+                    .unwrap()["code"],
+                "invalid_settings"
+            );
+        }
+        let changes =
+            json!({"game_mode":{"environment":["PRIVATE_MARKER=account"],"affinity":"0","nice":3}});
+        assert_eq!(
+            serde_json::from_slice::<Value>(&account.patch(0, changes.as_object().unwrap()))
+                .unwrap()["type"],
+            "committed"
+        );
+        assert_eq!(
+            Store::open_account(private).unwrap().saved.settings,
+            changes.as_object().unwrap().clone()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Different UID files isolate identical profile IDs, private environment values, events and revisions.
+    #[test]
+    fn account_uids_keep_distinct_wire_profiles_and_revisions() {
+        let dir = directory();
+        let mut first = Store::open_account(dir.join("state.account-1001.json")).unwrap();
+        let mut second = Store::open_account(dir.join("state.account-1002.json")).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let alive = Arc::new(());
+        second.subscribers.push((tx, Arc::downgrade(&alive)));
+        for (store, marker, nice) in [(&mut first, "ALICE", 3), (&mut second, "BOB", 7)] {
+            let changes = json!({"game_mode":{"environment":[format!("PRIVATE_MARKER={marker}")],
+                "games":[{"id":"same-id","nice":nice}]}});
+            let response = store.patch(0, changes.as_object().unwrap());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&response).unwrap()["type"],
+                "committed"
+            );
+            let placement = crate::launch_placement::prepare(
+                &store.saved,
+                &serde_json::from_value(json!({"settings_revision":1,"profile_id":"same-id"}))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(placement).unwrap()["nice"]["value"],
+                nice
+            );
+        }
+        let second_event = String::from_utf8(rx.try_recv().unwrap().as_ref().clone()).unwrap();
+        assert!(second_event.contains("BOB"));
+        assert!(!second_event.contains("ALICE"));
+        first.patch(1, &Map::new());
+        assert_eq!(second.saved.revision, 1);
+        assert_eq!(first.saved.revision, 2);
+        assert!(rx.try_recv().is_err());
+        assert!(
+            !String::from_utf8(wire(&first.saved, "snapshot").unwrap().as_ref().clone())
+                .unwrap()
+                .contains("BOB")
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

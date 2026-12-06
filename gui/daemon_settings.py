@@ -1,4 +1,4 @@
-"""Edit revisioned shared settings for PLL-STATUS-001.
+"""Edit independently revisioned shared/account settings for PLL-ACCOUNT.
 
 Boundaries: this widget owns the original revision, latest snapshot, draft views,
 and explicit commit requests. Invalid input remains in its current draft view.
@@ -22,28 +22,30 @@ def _serialize(document):
 class SharedSettingsEditor(QWidget):
     """Keep the user's draft separate from the daemon's latest committed state."""
 
-    def __init__(self, bridge, parent=None):
-        """Connect draft controls to a bridge's revisioned settings signals."""
+    def __init__(self, bridge, parent=None, *, scope="shared"):
+        """Own one scope's revision/draft and connect its signals (PLL-ACCOUNT)."""
         super().__init__(parent)
+        self._scope = scope
+        self._label = "my game settings" if scope == "account" else "shared machine settings"
         self._bridge = bridge
         self._base = None
         self._latest = None
         self._base_text = ""
         self._connected = False
         self._saving = False
-        self.revision = QLabel("Waiting for shared settings")
+        self.revision = QLabel(f"Waiting for {self._label}")
         self.message = QLabel()
         self.message.setTextFormat(Qt.TextFormat.PlainText)
         self.message.setWordWrap(True)
         self.document = QPlainTextEdit()
-        self.document.setPlaceholderText("Shared settings appear here when the daemon connects.")
-        self.forms = SharedSettingsForms()
+        self.document.setPlaceholderText(f"{self._label.capitalize()} appear here when the daemon connects.")
+        self.forms = SharedSettingsForms(scope=scope)
         self.views = QTabWidget()
         self.views.addTab(self.forms, "Structured settings")
         self.views.addTab(self.document, "Advanced JSON")
         self._view = 0
         self._switching = False
-        self.save = QPushButton("Save shared settings")
+        self.save = QPushButton(f"Save {self._label}")
         self.reload = QPushButton("Discard draft and load latest")
         buttons = QHBoxLayout()
         buttons.addWidget(self.save)
@@ -60,9 +62,10 @@ class SharedSettingsEditor(QWidget):
         self.document.textChanged.connect(self._update_controls)
         self.forms.changed.connect(self._update_controls)
         self.views.currentChanged.connect(self._switch_view)
-        bridge.status_changed.connect(self._status_changed)
-        bridge.settings_received.connect(self._receive)
-        bridge.settings_result.connect(self._save_result)
+        prefix = "account_" if scope == "account" else ""
+        getattr(bridge, f"{prefix}status_changed").connect(self._status_changed)
+        getattr(bridge, f"{prefix}settings_received").connect(self._receive)
+        getattr(bridge, f"{prefix}settings_result").connect(self._save_result)
         self._update_controls()
 
     def _has_draft(self):
@@ -124,7 +127,7 @@ class SharedSettingsEditor(QWidget):
             else:
                 draft = json.loads(self.document.toPlainText())
                 if not isinstance(draft, dict):
-                    raise ValueError("Shared settings must be a JSON object.")
+                    raise ValueError("Settings must be a JSON object.")
                 self.forms.load(draft)
         except (ValueError, TypeError, RecursionError) as exc:
             self.message.setText(str(exc))
@@ -137,12 +140,12 @@ class SharedSettingsEditor(QWidget):
         self._update_controls()
 
     def _save(self):
-        """Submit one revision-checked section patch after validating the active draft."""
+        """Validate and submit a revision patch to this editor's scope (PLL-ACCOUNT)."""
         try:
             self._flush_forms()
             draft = json.loads(self.document.toPlainText())
             if not isinstance(draft, dict):
-                raise ValueError("Shared settings must be a JSON object.")
+                raise ValueError("Settings must be a JSON object.")
             base = self._base.settings
             if base.keys() - draft.keys():
                 raise ValueError("To clear a section, use an empty object or array.")
@@ -156,14 +159,17 @@ class SharedSettingsEditor(QWidget):
         if not changes:
             self.message.setText("There are no changes to save.")
             return
-        if not self._bridge.submit_settings(self._base.revision, changes):
+        submit = (self._bridge.submit_account_settings if self._scope == "account"
+                  else self._bridge.submit_settings)
+        if not submit(self._base.revision, changes):
             self.message.setText("The daemon is unavailable. Your draft is still open.")
             return
         self._saving = True
-        self.message.setText("Saving shared settings…")
+        self.message.setText(f"Saving {self._label}…")
         self._update_controls()
 
     def _save_result(self, result):
+        """Apply only this scope's reply while retaining conflict drafts (PLL-ACCOUNT)."""
         self._saving = False
         if isinstance(result, SettingsSnapshot):
             if self._latest is None or result.revision >= self._latest.revision:
@@ -173,7 +179,7 @@ class SharedSettingsEditor(QWidget):
         elif isinstance(result, SettingsConflict):
             self._receive(result.current)
             self.message.setText(
-                "Another account saved changes. Copy your edits before loading the latest settings."
+                "Settings changed elsewhere. Copy your edits before loading the latest settings."
             )
         else:
             self.message.setText(f"Save could not be confirmed. Your draft is still open. {result}")

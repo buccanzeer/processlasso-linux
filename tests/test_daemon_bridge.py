@@ -29,10 +29,11 @@ class FakeClient:
 
     def __init__(self):
         """Start both streams with one snapshot and an interruptible idle queue."""
-        self.queues = {kind: queue.Queue() for kind in ("settings", "runtime")}
+        self.queues = {kind: queue.Queue() for kind in ("settings", "runtime", "account_settings")}
         self.queues["settings"].put(SettingsSnapshot(1, {}))
+        self.queues["account_settings"].put(SettingsSnapshot(7, {"game_mode": {"environment": ["ACCOUNT=A"]}}))
         self.queues["runtime"].put(RuntimeSnapshot("test", 1, 1, ()))
-        self.calls = {"settings": 0, "runtime": 0}
+        self.calls = {"settings": 0, "runtime": 0, "account_settings": 0}
         self.thread_ids = []
         self.patches = []
         self.process_signals = []
@@ -59,18 +60,18 @@ class FakeClient:
 
         yield snapshots(), lambda: pending.put(ConnectionError("interrupted"))
 
-    def subscribe_settings(self):
+    def subscribe_settings(self, *, scope="shared"):
         """Return the settings test stream context."""
-        return self.subscribe("settings")
+        return self.subscribe("account_settings" if scope == "account" else "settings")
 
     def subscribe_runtime(self):
         """Return the runtime test stream context."""
         return self.subscribe("runtime")
 
-    def patch_settings(self, revision, changes):
+    def patch_settings(self, revision, changes, *, scope="shared"):
         """Capture a single edit and optionally block or raise its reply."""
         self.thread_ids.append(threading.get_ident())
-        self.patches.append((revision, changes))
+        self.patches.append((revision, changes) if scope == "shared" else (revision, changes, scope))
         self.patch_entered.set()
         if not self.patch_release.wait(3):
             raise TimeoutError("test patch blocked")
@@ -118,15 +119,34 @@ class DaemonBridgeTests(unittest.TestCase):
     def connected(self):
         """Start both subscriptions and await their shared connected state."""
         self.bridge.start()
-        self.wait_for(lambda: "connected" in self.statuses)
+        self.wait_for(lambda: "connected" in self.statuses and self.bridge._account_status == "connected")
 
     def test_subscriptions_run_off_qt_and_deliver_on_qt(self):
         received = []
         self.bridge.runtime_received.connect(lambda snapshot: received.append(threading.get_ident()))
         self.connected()
-        self.assertEqual(self.client.calls, {"settings": 1, "runtime": 1})
+        self.assertEqual(self.client.calls, {"settings": 1, "runtime": 1, "account_settings": 1})
         self.assertEqual(received, [threading.get_ident()])
         self.assertTrue(all(identity != threading.get_ident() for identity in self.client.thread_ids))
+
+    def test_account_stream_and_patch_have_separate_channels(self):
+        """Account revisions and replies remain distinct from shared settings (PLL-ACCOUNT)."""
+        account, shared, replies, shared_replies = [], [], [], []
+        self.bridge.account_settings_received.connect(account.append)
+        self.bridge.settings_received.connect(shared.append)
+        self.bridge.account_settings_result.connect(replies.append)
+        self.bridge.settings_result.connect(shared_replies.append)
+        self.connected()
+        self.assertEqual(account[0].revision, 7)
+        self.assertEqual(shared[0].revision, 1)
+        changes = {"game_mode": {"environment": ["ACCOUNT=B"]}}
+        self.assertTrue(self.bridge.submit_account_settings(7, changes))
+        self.wait_for(lambda: bool(replies))
+        self.assertEqual(self.client.patches, [(7, changes, "account")])
+        self.assertEqual(shared_replies, [])
+        self.client.queues["account_settings"].put(ConnectionError("account lost"))
+        self.wait_for(lambda: self.bridge._account_status == "disconnected")
+        self.assertEqual(self.statuses[-1], "connected")
 
     def test_runtime_backlog_is_coalesced_before_qt_delivery(self):
         received = []
