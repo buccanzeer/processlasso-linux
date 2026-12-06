@@ -43,7 +43,17 @@ class SharedRuntimePackageTests(unittest.TestCase):
         )
         self.assertTrue((client / "processlasso_linux_settings.py").is_file())
         self.assertTrue((client / "settings_migration.py").is_file())
-        self.assertTrue((client / "gui/main_window.py").is_file())
+        self.assertTrue((client / "gui/daemon_window.py").is_file())
+        for removed in ("monitor.py", "rules.py", "gui/main_window.py"):
+            self.assertFalse((client / removed).exists())
+        imported = subprocess.run(
+            ["python3", "-I", "-B", "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); "
+             "import main, processlasso_linux_game, processlasso_linux_settings, mfg_game; "
+             "from gui.daemon_window import DaemonWindow", str(client)],
+            cwd=self.root, text=True, capture_output=True,
+        )
+        self.assertEqual(imported.returncode, 0, imported.stderr)
         accounts = (self.package / "usr/local/lib/sysusers.d/processlasso-linux.conf").read_text()
         daemon = (units / "processlasso-linux-daemon.service").read_text()
         helper = (units / "processlasso-linux-scheduler.service").read_text()
@@ -70,3 +80,12 @@ class SharedRuntimePackageTests(unittest.TestCase):
         self.assertIn("empty directory", result.stderr)
         self.assertEqual(existing.read_text(), "preserve this\n")
         self.assertEqual(list(self.package.iterdir()), [existing])
+
+    def test_previous_installer_name_preserves_shared_operation_arguments(self):
+        wrapper = self.root / "install.sh"
+        wrapper.write_bytes((PROJECT / "install.sh").read_bytes())
+        (self.root / "install-shared.sh").write_text('printf "<%s>\\n" "$@"\n')
+        result = subprocess.run(["bash", str(wrapper), "--enroll", "test-account"],
+                                cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["<--enroll>", "<test-account>"])

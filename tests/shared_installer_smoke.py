@@ -8,6 +8,7 @@ import importlib.util
 import errno
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -207,7 +208,7 @@ class InstallerLifecycle(unittest.TestCase):
         self.ledger('manual-overrides.json', {'version': 1, 'boot_id': 'test-boot', 'marks': [
             {'uid': 1000, 'identity': {'pid': 12, 'start_time_ticks': 123}, 'field': 'nice'}]})
         self.install.remove()
-        self.assertFalse(self.install.path(installer.MARKER).exists())
+        self.assertTrue(self.install.path(installer.MARKER).exists())
         self.assertTrue(self.install.path('/run/processlasso-linux/state/manual-overrides.json').exists())
         self.assertEqual(self.host.active, set())
 
@@ -251,9 +252,37 @@ class InstallerLifecycle(unittest.TestCase):
         self.install.remove(rollback=True)
         disabled = [args[2:] for args in self.host.calls if args[:2] == ('/usr/bin/systemctl', 'disable')]
         self.assertEqual(disabled, [tuple(installer.UNITS)])
-        self.assertFalse(self.install.path(installer.MARKER).exists())
+        self.assertTrue(self.install.path(installer.MARKER).exists())
         self.assertFalse((self.install.private / 'pending.json').exists())
         self.assertFalse(self.install.path('/usr/local/bin/processlasso-linux').exists())
+
+    def test_initial_rollback_never_restores_pre_cutover_launchers(self):
+        """Initial journals remove managed paths and retain the WS1 fallback fence (PLL-SHARED-ONLY)."""
+        launcher = self.install.path('/usr/local/bin/processlasso-linux')
+        launcher.parent.mkdir(parents=True)
+        old = b'#!/bin/bash\nexec -a processlasso-linux python3 "/home/user/.local/share/processlasso-linux/main.py" "$@"\n'
+        launcher.write_bytes(old)
+        self.install.install(self.stage, 'captain')
+        self.install.remove(rollback=True)
+        self.assertFalse(launcher.exists())
+        self.assertTrue(self.install.path(installer.MARKER).exists())
+        self.assertFalse((self.install.private / 'current.json').exists())
+
+    def test_interrupted_initial_journal_keeps_legacy_backup_archival(self):
+        """Interrupted initial rollback leaves pre-cutover launcher bytes only in its backup."""
+        launcher = self.install.path('/usr/local/bin/processlasso-linux')
+        launcher.parent.mkdir(parents=True)
+        old = b'#!/bin/bash\nexec python3 "/home/user/.local/share/processlasso-linux/main.py" "$@"\n'
+        launcher.write_bytes(old)
+        self.host.failure = True
+        with self.assertRaisesRegex(RuntimeError, 'snapshot failure'):
+            self.install.install(self.stage, 'captain')
+        journal = self.install.document('pending.json')
+        backup = self.install.private / journal['directory'] / 'before' / journal['files']['/usr/local/bin/processlasso-linux']['backup']
+        self.install.remove(rollback=True)
+        self.assertEqual(backup.read_bytes(), old)
+        self.assertFalse(launcher.exists())
+        self.assertTrue(self.install.path(installer.MARKER).exists())
 
     def test_failed_prepublication_rollback_avoids_missing_units(self):
         """A journal before any unit publication rolls back without disabling absent units."""
@@ -267,6 +296,22 @@ class InstallerLifecycle(unittest.TestCase):
         self.host.calls.clear()
         self.install.remove(rollback=True)
         self.assertFalse(any(args[:2] == ('/usr/bin/systemctl', 'disable') for args in self.host.calls))
+
+
+class InstallEntrypoint(unittest.TestCase):
+    """Exercise the public shell entrypoint without privilege or build operations."""
+    def test_delegates_arguments_and_exit_status(self):
+        """Forward shared operations from any working directory (PLL-SHARED-ONLY)."""
+        with tempfile.TemporaryDirectory(prefix='pll-entrypoint-') as directory:
+            root = Path(directory)
+            entrypoint = root / 'install.sh'
+            entrypoint.write_bytes((MODULE.parents[1] / 'install.sh').read_bytes())
+            (root / 'install-shared.sh').write_text("#!/bin/bash\nprintf '%s\\n' \"$@\"\nexit 23\n")
+            for arguments in ([], ['--verify'], ['--rollback'], ['--uninstall'], ['--enroll', 'account with spaces']):
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run(['bash', str(entrypoint), *arguments], cwd='/', capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 23, result.stderr)
+                    self.assertEqual(result.stdout, '\n'.join(arguments) + '\n')
 
 
 class HostInputContracts(unittest.TestCase):

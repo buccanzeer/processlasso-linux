@@ -43,8 +43,8 @@ class BridgeTests(unittest.TestCase):
         with mock.patch.object(sys, 'argv', ['worker', operation, '/home/user']), mock.patch('os.open', side_effect=fixture_open):
             exec(adapter.worker_source(), {'__name__': '__main__'})
 
-    def test_install_idempotent_and_restore(self):
-        """Keep originals and modes across repeated install and recovery with no marker (WS1)."""
+    def test_install_idempotent_retains_archival_originals(self):
+        """Keep archival originals and modes while publishing only shared bridges (PLL-SHARED-ONLY)."""
         (self.runtime / 'main.py').chmod(0o750)
         self.worker('check')
         self.worker('install')
@@ -53,15 +53,14 @@ class BridgeTests(unittest.TestCase):
         self.worker('install')
         self.assertEqual((self.runtime / 'main.py').read_bytes(), installed)
         self.assertEqual((self.runtime / 'main.py').stat().st_mode & 0o777, 0o750)
-        self.worker('restore')
         for name, original in self.original.items():
-            self.assertEqual((self.runtime / name).read_bytes(), original)
+            self.assertNotEqual((self.runtime / name).read_bytes(), original)
             self.assertEqual((self.runtime / ('.pll-original-' + name)).read_bytes(), original)
 
     def test_upgrade_previous_bridges_with_marker_present(self):
         self.worker('install')
         for name, original in self.original.items():
-            previous = adapter.shim(name, hashlib.sha256(original).hexdigest(), namespace_marker=False)
+            previous = self.historical_bridge(name, original)
             (self.runtime / name).write_bytes(previous)
         self.marker.parent.mkdir(parents=True)
         self.marker.write_text('shared\n')
@@ -94,29 +93,38 @@ class BridgeTests(unittest.TestCase):
             self.worker('install')
         self.assertFalse((self.runtime / '.pll-original-main.py').exists())
 
-    def test_retained_marker_blocks_restore(self):
-        """Keep bridges whenever a marker entry remains, including an unsafe symlink (WS1)."""
-        self.worker('install')
-        self.marker.parent.mkdir(parents=True)
-        self.marker.write_text('shared\n')
-        with self.assertRaisesRegex(RuntimeError, 'marker retained'):
-            self.worker('restore')
-        self.marker.unlink()
-        self.marker.symlink_to('/missing-marker-target')
-        with self.assertRaises(OSError):
-            self.worker('restore')
+    def historical_bridge(self, name, original, namespace=False):
+        """Render independently captured historical WS1 fixture bytes for migration tests."""
+        fixture = SCRIPTS.parent / 'tests/fixtures' / f'ws1-bridge-{namespace}.txt'
+        return (fixture.read_bytes().replace(b'main.py', name.encode())
+                .replace(b'a' * 64, hashlib.sha256(original).hexdigest().encode()))
 
-    def test_legacy_import_preserves_filename_and_arguments(self):
-        """Execute the preserved module using the original import filename and argv (WS1)."""
+    def test_historical_bridge_digests(self):
+        """Match both historical WS1 forms exactly, preserving the migration contract."""
+        for name, original in self.original.items():
+            for namespace in (False, True):
+                data = self.historical_bridge(name, original, namespace)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), adapter.previous_bridge_digest(
+                    name, hashlib.sha256(original).hexdigest(), namespace_marker=namespace))
+
+    def test_restore_operation_is_rejected(self):
+        """Reject attempts to republish archived account entrypoints (PLL-SHARED-ONLY)."""
+        self.worker('install')
+        before = (self.runtime / 'main.py').read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'ordinary account'):
+            self.worker('restore')
+        self.assertEqual((self.runtime / 'main.py').read_bytes(), before)
+
+    def test_missing_marker_never_imports_original(self):
+        """Missing shared deployment fails before archived code can execute (PLL-SHARED-ONLY)."""
         self.worker('install')
         code = (self.runtime / 'main.py').read_text().replace(repr(adapter.MARKER), repr(str(self.marker)))
         path = str(self.runtime / 'main.py')
         namespace = {'__name__': 'legacy_test', '__file__': path}
-        with mock.patch.object(sys, 'argv', [path, '--minimized']):
+        with self.assertRaises(FileNotFoundError):
             exec(compile(code, path, 'exec'), namespace)
-            self.assertEqual(sys.argv, [path, '--minimized'])
-        self.assertEqual(namespace['value'], 'main.py')
-        self.assertEqual(namespace['observed_file'], path)
+        self.assertNotIn('value', namespace)
+        self.assertNotIn('.pll-original-', code)
 
     def test_missing_original_fails_closed(self):
         """Refuse an orphan bridge instead of treating its source as a fresh original (WS1)."""
@@ -142,6 +150,29 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 exec(code, {'__name__': '__main__', '__file__': str(self.runtime / 'main.py')})
         execute.assert_called_once_with('/usr/bin/python3', ['/usr/bin/python3', '/usr/local/lib/processlasso-linux/main.py', '--', 'game', 'arg space'])
+
+    def test_shared_import_uses_only_fixed_package(self):
+        """Preserve imports and argv while executing only shared source (PLL-SHARED-ONLY)."""
+        self.worker('install')
+        shared = self.root / 'shared.py'
+        shared.write_text("value = 'shared'\nobserved_file = __file__\n")
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text('shared\n')
+        code = (self.runtime / 'main.py').read_text().replace(repr(adapter.MARKER), repr(str(self.marker)))
+        code = code.replace("'/usr/local/lib/processlasso-linux/main.py'", repr(str(shared)))
+        original_fstat = os.fstat
+        def root_owner(fd):
+            """Model root ownership for the marker fixture only (WS1)."""
+            fields = list(original_fstat(fd))
+            fields[4] = 0
+            return os.stat_result(fields)
+        namespace = {'__name__': 'shared_test', '__file__': str(self.runtime / 'main.py')}
+        arguments = ['original-route', '--minimized']
+        with mock.patch('os.fstat', side_effect=root_owner), mock.patch.object(sys, 'argv', arguments), mock.patch.object(sys, 'path', list(sys.path)):
+            exec(code, namespace)
+            self.assertEqual(sys.argv, arguments)
+        self.assertEqual(namespace['value'], 'shared')
+        self.assertEqual(namespace['observed_file'], str(shared))
 
     def test_overflow_uid_is_accepted_only_without_mapped_root(self):
         digest = hashlib.sha256(self.original['main.py']).hexdigest()

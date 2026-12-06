@@ -32,8 +32,14 @@ HANDOFF_SHA256 = '3197319a49ebde3e72be9c0adc5b5109013ac9254f1cd6b19ce04c7f13569c
 LIMIT = 8 * 1024 * 1024
 
 
-def shim(name, digest, *, namespace_marker=True):
-    """Return a digest-bound bridge retaining legacy imports without a shared marker (WS1)."""
+def previous_bridge_digest(name, digest, *, namespace_marker=True):
+    """Return the digest of one exact historical WS1 bridge for migration recognition.
+
+    ``name`` and ``digest`` identify a supported module and its archived original.
+    ``namespace_marker`` selects the historical marker-validation variant. The
+    result recognizes old bridge bytes so installation can replace them safely;
+    it does not authorize executing archived account code (PLL-SHARED-ONLY).
+    """
     if name not in MODULES or not re.fullmatch('[0-9a-f]{64}', digest):
         raise ValueError('Invalid compatibility shim identity')
     owner_check = '_row.st_uid != 0 or _row.st_mode & 0o022'
@@ -50,7 +56,7 @@ def shim(name, digest, *, namespace_marker=True):
         ranges = [tuple(map(int, line.split())) for line in stream]
     return bool(ranges) and all(start > 0 and host >= 0 and size > 0 for start, host, size in ranges)
 '''
-    return f'''#!/usr/bin/env python3
+    historical = f'''#!/usr/bin/env python3
 """Workstation shared-mode compatibility bridge (WS1)."""
 import hashlib as _hashlib
 import os as _os
@@ -89,6 +95,57 @@ if not _shared and _hashlib.sha256(_data).hexdigest() != {digest!r}:
     raise RuntimeError('Legacy compatibility source changed')
 exec(compile(_data, __file__, 'exec'), globals())
 '''.encode()
+    return hashlib.sha256(historical).hexdigest()
+
+
+def shim(name, digest):
+    """Build a WS1 bridge that requires the marker and forwards only shared code.
+
+    ``name`` and ``digest`` identify the supported module and its archival original.
+    The returned bytes validate the shared marker and load the fixed shared package
+    for either direct execution or import (PLL-SHARED-ONLY).
+    """
+    if name not in MODULES or not re.fullmatch('[0-9a-f]{64}', digest):
+        raise ValueError('Invalid compatibility shim identity')
+    # Preserve the audited namespace marker contract for Steam account namespaces.
+    validation = """#!/usr/bin/env python3
+\"\"\"Workstation shared-mode compatibility bridge (WS1).\"\"\"
+import os as _os
+import stat as _stat
+import sys as _sys
+def _unmapped_owner(uid):
+    '''Accept overflow ownership only when UID maps omit root (WS1).'''
+    # Steam may map only the calling account into its user namespace.
+    with open('/proc/sys/kernel/overflowuid', encoding='ascii') as stream:
+        overflow = int(stream.read())
+    if uid != overflow or uid == _os.geteuid():
+        return False
+    with open('/proc/self/uid_map', encoding='ascii') as stream:
+        ranges = [tuple(map(int, line.split())) for line in stream]
+    return bool(ranges) and all(start > 0 and host >= 0 and size > 0 for start, host, size in ranges)
+"""
+    return (validation + f'''_fd = _os.open({MARKER!r}, _os.O_RDONLY | _os.O_NOFOLLOW | _os.O_NONBLOCK)
+try:
+    _row = _os.fstat(_fd)
+    if not _stat.S_ISREG(_row.st_mode) or _row.st_mode & 0o022 or (_row.st_uid != 0 and not _unmapped_owner(_row.st_uid)) or _os.read(_fd, 64) != b'shared\\n':
+        raise RuntimeError('Unsafe shared-mode marker')
+finally:
+    _os.close(_fd)
+_source = '/usr/local/lib/processlasso-linux/{name}'
+if __name__ == '__main__':
+    _os.execv('/usr/bin/python3', ['/usr/bin/python3', _source, *_sys.argv[1:]])
+__file__ = _source
+_sys.path.insert(0, '/usr/local/lib/processlasso-linux')
+_fd = _os.open(_source, _os.O_RDONLY | _os.O_NOFOLLOW | _os.O_NONBLOCK)
+try:
+    _row = _os.fstat(_fd)
+    if not _stat.S_ISREG(_row.st_mode) or _row.st_size > {LIMIT}:
+        raise RuntimeError('Unsafe compatibility source')
+    _data = _os.read(_fd, {LIMIT + 1})
+finally:
+    _os.close(_fd)
+exec(compile(_data, __file__, 'exec'), globals())
+''').encode()
 
 
 # This fixed source runs only after runuser changes UID; root never imports account code.
@@ -96,7 +153,7 @@ WORKER = r'''
 import hashlib, os, stat, sys, tempfile
 operation, home = sys.argv[1:]
 uid = os.geteuid()
-if uid == 0 or operation not in ('check', 'install', 'restore', 'verify', 'verify-compatible'):
+if uid == 0 or operation not in ('check', 'install', 'verify', 'verify-compatible'):
     raise RuntimeError('Compatibility worker requires an ordinary account')
 fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 try:
@@ -128,7 +185,7 @@ try:
         finally:
             os.close(item)
     def publish(name, data, mode, exclusive=False):
-        """Durably publish account bytes, with exclusive originals retained for recovery (WS1)."""
+        """Durably publish account bytes and retain exclusive archival originals (PLL-SHARED-ONLY)."""
         temporary = '.pll-tmp-' + os.urandom(12).hex()
         out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
         try:
@@ -162,29 +219,19 @@ try:
             has_backup = True
         digest = hashlib.sha256(saved).hexdigest()
         expected = shim(name, digest)
-        previous = shim(name, digest, namespace_marker=False)
-        if has_backup and data not in (saved, expected, previous):
+        historical = {previous_bridge_digest(name, digest, namespace_marker=value) for value in (False, True)}
+        recognized = data == expected or hashlib.sha256(data).hexdigest() in historical
+        if has_backup and data != saved and not recognized:
             raise RuntimeError('Compatibility source changed: ' + name)
         if (operation == 'verify' and data != expected
-                or operation == 'verify-compatible' and data not in (expected, previous)):
+                or operation == 'verify-compatible' and not recognized):
             raise RuntimeError('Compatibility bridge missing: ' + name)
         entries.append((name, original, saved, original_mode, expected, has_backup))
-    if operation == 'restore':
-        try:
-            marker = os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            pass
-        else:
-            os.close(marker)
-            raise RuntimeError('Shared marker retained; compatibility bridges must remain')
     for name, original, saved, mode, expected, has_backup in entries:
         if operation == 'install':
             if not has_backup:
                 publish(original, saved, mode, exclusive=True)
             publish(name, expected, mode)
-        elif operation == 'restore' and has_backup:
-            publish(name, saved, mode)
-            # Keep originals for interrupted/repeated cutover and forensic recovery.
 finally:
     os.close(fd)
 '''
@@ -193,8 +240,8 @@ finally:
 def worker_source():
     """Build fixed isolated account-worker source; includes no repository or account imports (WS1)."""
     import inspect
-    return ('import re\n' + f'MARKER = {MARKER!r}\nLIMIT = {LIMIT}\nMODULES = {MODULES!r}\n'
-            + inspect.getsource(shim) + '\n' + WORKER)
+    return ('import re, hashlib\n' + f'MARKER = {MARKER!r}\nLIMIT = {LIMIT}\nMODULES = {MODULES!r}\n'
+            + inspect.getsource(previous_bridge_digest) + '\n' + inspect.getsource(shim) + '\n' + WORKER)
 
 
 class WorkstationHost(Host):
@@ -402,11 +449,9 @@ def main(argv=None):
                 installer.remove(rollback=args.rollback)
             elif not args.rollback:
                 raise RuntimeError('No managed shared package to remove')
-            if not Path(MARKER).exists():
-                host.worker('restore')
     finally:
         os.close(fd)
-    print('Workstation shared-runtime operation complete; original launch routes retained')
+    print('Workstation shared-runtime operation complete; account routes remain shared-only')
 
 
 if __name__ == '__main__':

@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
 )
 from PyQt6.QtCore import Qt, QTimer
-import utils
+import cpu_tools
 
 
 class AffinityDialog(QDialog):
@@ -22,7 +22,6 @@ class AffinityDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(f"Set CPU Affinity{' — ' + title_suffix if title_suffix else ''}")
         # Always use total CPU count (present), not just online count
-        import cpu_tools
         self._cpu_info = cpu_tools.get_cpu_info()
         self._cpu_count = self._cpu_info.cpu_count
         self._checkboxes: list[QCheckBox] = []
@@ -41,7 +40,6 @@ class AffinityDialog(QDialog):
 
         # Gather topology info for CCD-aware display
         try:
-            import cpu_tools
             offline = self._cpu_info.offline
             topo = self._cpu_info.topology
             smt_siblings = self._cpu_info.smt_siblings
@@ -123,7 +121,7 @@ class AffinityDialog(QDialog):
         self._checkboxes = [cb_map.get(i, QCheckBox(str(i))) for i in range(self._cpu_count)]
 
         if offline:
-            offline_str = utils._cpuset_to_cpulist(offline)
+            offline_str = cpu_tools._fmt(offline)
             note = QLabel(f"⚠  CPUs {offline_str} are currently offline and cannot be selected.")
             note.setStyleSheet("color: rgba(249,226,175,0.85); font-size: 11px;")
             note.setWordWrap(True)

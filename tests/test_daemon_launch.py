@@ -8,7 +8,7 @@ from daemon_client import GameRegistration, LaunchNice, LaunchPlacement, Setting
 from daemon_launch import (
     LaunchOverrides, apply_shared_placement, prepare_shared_launch, review_game_overrides,
 )
-from game_mode import MARKER_ENV
+from launch_options import MARKER_ENV
 import processlasso_linux_game as launcher
 
 
@@ -116,36 +116,42 @@ class SharedLaunchTests(unittest.TestCase):
     def test_daemon_outage_uses_plain_game_and_never_starts_legacy_backend(self):
         with (patch.dict(os.environ, {MARKER_ENV: "stale", "INHERITED": "present"}, clear=True),
               patch.object(launcher, "prepare_shared_launch", side_effect=ConnectionError),
-              patch.object(launcher, "daemon_mode_configured", return_value=True),
-              patch.object(launcher, "_request") as legacy,
-              patch.object(launcher, "apply_launch_policy") as local_policy,
               patch.object(launcher, "apply_shared_placement", return_value=[]) as placement,
               patch("mfg_game.prepare_launch") as mfg,
               patch.object(launcher.os, "execvp") as execute, redirect_stderr(StringIO())):
             launcher.main(["--mfg", "game", "arg"])
             self.assertNotIn(MARKER_ENV, os.environ)
             self.assertEqual(os.environ["INHERITED"], "present")
-        legacy.assert_not_called()
-        local_policy.assert_not_called()
         placement.assert_not_called()
         mfg.assert_not_called()
         execute.assert_called_once_with("game", ["game", "arg"])
+
+    def test_malformed_account_overrides_preserve_original_argv_and_environment(self):
+        """Invalid account wrappers warn and retain plain argv after shared registration."""
+        self.catalog['game_mode']['wrappers'] = ["mangohud '"]
+        shared = self.prepare()
+        self.assertIsNone(shared.overrides)
+        self.assertIsNotNone(shared.warning)
+        with (patch.dict(os.environ, {'LD_PRELOAD': 'libexample.so'}, clear=True),
+              patch.object(launcher, 'prepare_shared_launch', return_value=shared),
+              patch('mfg_game.prepare_launch', return_value=None),
+              patch.object(launcher.os, 'execvp') as execute, redirect_stderr(StringIO())):
+            launcher.main(['--daemon', '--', 'game', 'two words', '--flag'])
+            self.assertEqual(os.environ['LD_PRELOAD'], 'libexample.so')
+            self.assertEqual(os.environ[MARKER_ENV], 'private')
+        execute.assert_called_once_with('game', ['game', 'two words', '--flag'])
 
     def test_daemon_launch_applies_the_account_overrides(self):
         shared = self.prepare()
         with (patch.dict(os.environ, {}, clear=True),
               patch.object(launcher, "prepare_shared_launch", return_value=shared),
-              patch.object(launcher, "_request") as legacy,
-              patch.object(launcher, "apply_launch_policy") as local_policy,
               patch.object(launcher, "apply_shared_placement", return_value=[]) as placement,
               patch("mfg_game.prepare_launch", return_value=None) as mfg,
               patch.object(launcher.os, "execvp") as execute):
-            launcher.main(["--daemon", "game"])
+            launcher.main(["game"])
             self.assertEqual(os.environ[MARKER_ENV], "private")
             self.assertEqual(os.environ["EXAMPLE"], "first")
             self.assertEqual(mfg.call_args.kwargs["catalog_override"], {**self.catalog, "features": self.features})
             self.assertEqual(mfg.call_args.args[1], ["game"])
-        legacy.assert_not_called()
-        local_policy.assert_not_called()
         placement.assert_called_once_with(shared.placement)
         execute.assert_called_once_with("env", ["env", "--ignore-environment", "game"])

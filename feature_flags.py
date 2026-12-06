@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 import re
-import json
 import os
 
 import cpu_tools
@@ -90,25 +89,3 @@ def feature_enabled(config: dict, name: str, capabilities: FeatureCapabilities |
         return False
     flags = config.get("features", {})
     return isinstance(flags, dict) and flags.get(name, True) is True
-
-
-def feature_enabled_from_disk(name: str, config_path: Path | None = None) -> bool:
-    """Read persisted wrapper policy without migration writes (PLL-FLAGS-001).
-
-    Missing files use default switches; unreadable, oversized, malformed, or
-    non-object documents fail closed. Reads are bounded to 4 MiB.
-    """
-    if config_path is None:
-        from config import CONFIG_FILE
-        config_path = CONFIG_FILE
-    try:
-        with Path(config_path).open("rb") as stream:
-            raw = stream.read(4 * 1024 * 1024 + 1)
-        if len(raw) > 4 * 1024 * 1024:
-            return False
-        config = json.loads(raw)
-    except FileNotFoundError:
-        config = {}
-    except (OSError, ValueError, UnicodeError):
-        return False
-    return feature_enabled(config, name)

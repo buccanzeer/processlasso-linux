@@ -31,8 +31,18 @@ sysusers_dir="$package_root/usr/local/lib/sysusers.d"
 desktop_dir="$package_root/usr/local/share/applications"
 install -d -m 0755 -- "$libexec" "$client_dir/gui" "$bin_dir" "$units_dir" "$sysusers_dir" "$desktop_dir"
 install -m 0755 -t "$libexec" -- "$binary_dir/processlasso-daemon" "$binary_dir/processlasso-privileged"
-install -m 0644 -t "$client_dir" -- "$source_dir"/*.py
-install -m 0644 -t "$client_dir/gui" -- "$source_dir"/gui/*.py
+# Stage only the desktop, launcher, migration tools and their shared dependencies.
+client_modules=(
+    app_identity.py config.py cpu_tools.py daemon_client.py daemon_launch.py feature_flags.py
+    game_focus.py game_identity.py launch_options.py main.py mfg_auto.py mfg_deployment.py
+    mfg_discovery.py mfg_game.py mfg_pe.py mfg_runtime.py mfg_supervision.py policy_models.py
+    processlasso_linux_game.py processlasso_linux_settings.py settings_migration.py windows_theme.py
+    gui/__init__.py gui/cpu_bars.py gui/daemon_bridge.py gui/daemon_settings.py gui/daemon_window.py
+    gui/dialogs.py gui/mfg_dialog.py gui/resource_summary.py gui/shared_settings_forms.py
+)
+for module in "${client_modules[@]}"; do
+    install -m 0644 -- "$source_dir/$module" "$client_dir/$module"
+done
 
 for kind in daemon scheduler; do
     for type in service socket; do

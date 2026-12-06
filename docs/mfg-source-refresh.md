@@ -23,8 +23,7 @@ bash scripts/refresh-mfg-source.sh
 ```
 
 Review and commit the resulting submodule change when a new source snapshot is
-desired. Normal `install.sh`, `scripts/install-mfg.sh`, and
-`scripts/prepare-build.sh` runs keep using the project-recorded commit.
+desired. `scripts/prepare-build.sh` uses the project-recorded commit.
 
 ## Refresh safety
 

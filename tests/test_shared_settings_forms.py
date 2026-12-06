@@ -5,6 +5,7 @@ Boundaries: offscreen widgets use an in-memory bridge and never contact a daemon
 
 import copy
 import unittest
+from unittest.mock import patch
 
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtWidgets import QApplication
@@ -20,6 +21,9 @@ class Bridge(QObject):
     settings_received = pyqtSignal(object)
     settings_result = pyqtSignal(object)
     status_changed = pyqtSignal(str)
+    account_settings_received = pyqtSignal(object)
+    account_settings_result = pyqtSignal(object)
+    account_status_changed = pyqtSignal(str)
 
     def __init__(self):
         """Initialize an isolated request recorder."""
@@ -39,6 +43,28 @@ class SharedSettingsFormsTests(unittest.TestCase):
     def setUpClass(cls):
         """Reuse one QApplication for isolated offscreen form instances."""
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_mfg_setup_uses_a_committed_account_profile(self):
+        bridge = Bridge()
+        editor = SharedSettingsEditor(bridge, scope="account")
+        self.addCleanup(editor.close)
+        saved = {"id": "saved", "name": "Game", "source_aliases": ["steam:42"]}
+        bridge.account_settings_received.emit(
+            SettingsSnapshot(1, {"game_mode": {"games": [saved]}})
+        )
+        with patch("gui.daemon_settings.feature_enabled", side_effect=[True, False]), \
+                patch("gui.daemon_settings.MfgSetupDialog") as setup:
+            bridge.settings_received.emit(SettingsSnapshot(1, {}))
+            self.assertFalse(editor.mfg_setup.isHidden())
+            editor.forms.games.records[0]["name"] = "Draft name"
+            editor.mfg_setup.click()
+            setup.assert_called_once_with(saved, parent=editor)
+            editor.forms.games.records[0]["id"] = "unsaved"
+            editor.mfg_setup.click()
+            setup.assert_called_once()
+            self.assertIn("Select a saved profile", editor.message.text())
+            bridge.settings_received.emit(SettingsSnapshot(2, {}))
+            self.assertTrue(editor.mfg_setup.isHidden())
 
     def test_one_field_edit_keeps_extensions_missing_keys_and_record_order(self):
         """A known edit changes only its field, including nested extension and stable IDs."""

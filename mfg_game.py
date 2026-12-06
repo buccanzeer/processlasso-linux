@@ -18,6 +18,7 @@ import sys
 import tempfile
 from types import MappingProxyType
 from typing import Mapping
+from daemon_client import DaemonClient, DaemonProtocolError, SettingsRejected
 from game_identity import STEAM_APP_ID_KEYS, executable_alias
 from feature_flags import feature_enabled
 from mfg_auto import AutoMfgUnavailable, ephemeral_profile, prepare_automatic
@@ -161,7 +162,9 @@ def prepare_launch(game,argv,environment,*,enabled=None,config_path=None,catalog
     CLI requests (PLL-FLAGS-001).
     ``game`` selects an optional profile; ``argv`` and ``environment`` provide
     launch identity and inherited process policy. ``enabled`` is the CLI override.
-    ``catalog_override`` supplies committed shared settings for daemon launches.
+    ``catalog_override`` supplies the caller’s committed shared settings.
+    An explicit ``catalog_path`` supports offline inspection; runtime preparation
+    requires a supplied catalog and never reads the legacy config.json.
     The per-account MFG executable mapping still comes from the local MFG file.
     Returns ``None`` when activation is off, otherwise an immutable ``LaunchPlan``.
     CLI activation overrides per-game Enabled/Disabled, then the saved global
@@ -189,7 +192,9 @@ def prepare_launch(game,argv,environment,*,enabled=None,config_path=None,catalog
         config_error = exc
     known_required = isinstance(mappings,dict) and any(isinstance(value,dict) and value.get('enabled') is True for value in mappings.values())
     try:
-        catalog = catalog_override if catalog_override is not None else read_json(catalog_path or CONFIG_DIR/'config.json')
+        if catalog_override is None and catalog_path is None:
+            raise ValueError('a caller catalog is required for MFG preparation')
+        catalog = catalog_override if catalog_override is not None else read_json(catalog_path)
         game_mode = catalog.get('game_mode',{})
         if not isinstance(game_mode,dict):
             raise ValueError('game_mode must be an object')
@@ -311,7 +316,7 @@ def main(arguments=None):
     """
     parser = argparse.ArgumentParser(prog='processlasso-linux-mfg')
     parser.add_argument('--config',type=Path,default=CONFIG_DIR/'mfg.json')
-    parser.add_argument('--catalog',type=Path,default=CONFIG_DIR/'config.json')
+    parser.add_argument('--catalog',type=Path,help='explicit offline catalog; defaults to shared account settings')
     sub = parser.add_subparsers(dest='action',required=True)
     configure = sub.add_parser('configure')
     configure.add_argument('game')
@@ -325,7 +330,13 @@ def main(arguments=None):
     inspect.add_argument('--dll',type=Path)
     args = parser.parse_args(arguments)
     try:
-        catalog = read_json(args.catalog)
+        if args.catalog is not None:
+            catalog = read_json(args.catalog)
+        else:
+            client = DaemonClient()
+            shared = client.get_settings().settings
+            account = client.get_settings(scope="account").settings
+            catalog = {**account, "features": shared.get("features", {})}
         config = read_json(args.config,{'version':1,'games':{}})
         if args.action == 'list':
             for profile in catalog.get('game_mode',{}).get('games',[]):
@@ -340,10 +351,10 @@ def main(arguments=None):
             update_game_settings(profile['id'],entry,args.config)
             print(f'Configured {profile["name"]} ({profile["id"]})')
         else:
-            plan = prepare_launch(args.game,[],os.environ,enabled=True,config_path=args.config,catalog_path=args.catalog,dll_path=args.dll)
+            plan = prepare_launch(args.game,[],os.environ,enabled=True,config_path=args.config,catalog_override=catalog,dll_path=args.dll)
             print(json.dumps({'executable':str(plan.deployment.executable),'dll':str(plan.deployment.dll),'destination':str(plan.deployment.destination),'deployment_method':plan.deployment.deployment_method,'WINEDLLOVERRIDES':plan.environment['WINEDLLOVERRIDES']},indent=2))
         return 0
-    except (OSError,ValueError,TypeError,KeyError) as exc:
+    except (OSError,ValueError,TypeError,KeyError,DaemonProtocolError,SettingsRejected) as exc:
         print(f'processlasso-linux-mfg: {exc}',file=sys.stderr)
         return 1
 

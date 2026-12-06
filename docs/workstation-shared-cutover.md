@@ -8,9 +8,8 @@ and interactive sudo. Builds and staging run as the ordinary account.
 The Steam and Lutris entry points, the existing account handoff, and each
 game's caller UID stay the same. The installer validates the existing local
 launchers and prepares the account-local Process Lasso Python entry points.
-The original files stay alongside them for recovery. When shared mode is
-enabled, the entry points run the installed shared client with the same
-arguments. The shared daemon holds private game profiles and environments
+The original files stay alongside them as archives. The entry points run
+the installed shared client with the same arguments. The shared daemon holds private game profiles and environments
 for each account.
 
 The Games tab lists sessions registered when the launcher connects to the
@@ -56,15 +55,14 @@ in [Shared settings and runtime](shared-runtime.md#import-an-existing-accounts-s
 
 For an installed system, run `bash scripts/install-workstation-shared.sh --repair-bridges`
 to refresh both accounts' compatibility bridges without restarting the daemon.
-This updates older bridges that reject the shared-mode marker inside Steam's
-user namespace. Retry the game from Steam after the command succeeds.
+This updates older bridges to use the shared clients exclusively and recognize
+the installer marker inside Steam's user namespace. Retry the game from Steam after the command succeeds.
 
 Run the same install command to update. It revalidates the existing account
 launchers and preserves the settings and recovery ledgers. Use
 `bash scripts/install-workstation-shared.sh --rollback` to restore the
 previous package generation and
 `bash scripts/install-workstation-shared.sh --uninstall` to remove the
-managed package. When the operation clears shared mode, the compatibility
-entry points can load their saved originals again. If recovery state blocks
-returning to legacy mode, the marker and shared ownership stay active until
-the daemon reconciles that state.
+managed package. The marker remains after removal and the bridges require an
+installed shared client. If recovery state blocks removal, the daemon can
+reconcile that state before you retry.

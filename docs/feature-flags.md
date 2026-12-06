@@ -1,19 +1,12 @@
 # Optional hardware features
 
-processlasso-linux detects whether optional controls apply to the current hardware
-and desktop session. Supported features have an enable switch in **Settings**.
-Those switches default on for supported systems, and remain available there
-when a feature is turned off. Unsupported feature controls are hidden.
-
-Turning a switch off hides its related controls in Settings and Game Mode while
-preserving saved preferences. The feature gate also prevents new runtime
-actions. Turning it back on restores access to the saved preferences.
+Use **Shared machine settings → General → Features** to control optional runtime actions.
+Saved account preferences remain available when a machine-wide switch is off.
 
 ## NVIDIA DLSS Multi Frame Generation
 
-The MFG switch is shown for recognized NVIDIA GeForce RTX 20, 30, 40, and 50
-series GPUs. Detection is conservative; unrecognized models do not expose the
-controls. The switch controls MFG support in Game Mode. Global automatic MFG
+MFG setup and launch require a recognized NVIDIA GeForce RTX 20, 30, 40, or 50 series GPU
+and an enabled machine-wide MFG switch. Global automatic MFG
 and per-game **Enabled** settings remain opt-in choices, and existing global
 and per-game preferences are retained while the feature switch is off.
 
@@ -25,7 +18,7 @@ feature switch.
 
 ## AMD scheduler hints
 
-The scheduler switch is shown when the CPU reports X3D preferred-CCD control.
+Scheduler hints require X3D preferred-CCD control.
 When enabled, the Game Mode cache/frequency preference may apply while a game
 session is active. If the switch is turned off during a session, Game Mode
 attempts to restore the scheduler mode it previously took ownership of and
@@ -34,8 +27,8 @@ policies are unchanged by this switch.
 
 ## Launch autofocus
 
-The autofocus switch is available for KDE Wayland sessions. When enabled, the
-global and per-game focus controls appear in Game Mode. The per-game setting can
+Launch autofocus requires a KDE Wayland session. The global and per-game focus options
+are configured under **My game settings**. The per-game setting can
 inherit the global preference, enable focus, or disable it. The saved focus
 preferences remain intact while autofocus is switched off. Its default policy
 remains opt-in through the Game Mode focus settings. The `--focus-game` launch

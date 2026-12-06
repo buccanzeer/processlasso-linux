@@ -257,10 +257,7 @@ class DaemonWindowTests(unittest.TestCase):
             with (
                 self.subTest(argv=argv),
                 mock.patch.object(main.sys, "argv", argv),
-                mock.patch.object(main, "daemon_mode_configured", return_value=installed),
                 mock.patch.object(main, "_set_process_name"),
-                mock.patch.object(main, "_apply_startup_nice", side_effect=AssertionError),
-                mock.patch.object(main.config, "load", side_effect=AssertionError),
                 mock.patch.dict(main.sys.modules, {"gui.main_window": None}),
                 mock.patch.object(main, "QApplication") as app,
                 mock.patch("gui.daemon_window.DaemonWindow") as window,

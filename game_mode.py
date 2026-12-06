@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import shlex
 import socket
 import struct
 import threading
@@ -15,39 +13,11 @@ from pathlib import Path
 import cpu_tools
 from feature_flags import feature_enabled
 from game_identity import GameCatalog, effective_policy
+from launch_options import MARKER_ENV, parse_environment_assignments, parse_wrapper_commands
 import utils
 
-MARKER_ENV = "PROCESS_LASSO_GAME_SESSION"
 SOCKET_NAME = "processlasso-linux-game.sock"
 STATE_NAME = "processlasso-linux-game-sessions.json"
-ENVIRONMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
-
-def parse_environment_assignments(assignments) -> dict[str, str]:
-    """Validate ``NAME=value`` entries and return launch environment overrides."""
-    result = {}
-    for assignment in assignments or []:
-        name, separator, value = str(assignment).partition("=")
-        if not separator or not ENVIRONMENT_NAME.fullmatch(name):
-            raise ValueError(f"invalid environment assignment: {assignment}")
-        result[name] = value
-    return result
-
-
-def parse_wrapper_commands(commands) -> list[str]:
-    """Parse ordered wrapper command lines into an argv prefix without a shell."""
-    result = []
-    for command in commands or []:
-        try:
-            arguments = shlex.split(str(command), posix=True)
-        except ValueError as exc:
-            raise ValueError(f"invalid launch wrapper: {command}: {exc}") from exc
-        if not arguments:
-            raise ValueError("launch wrappers cannot be blank")
-        result.extend(arguments)
-    return result
-
-
 def runtime_dir() -> Path:
     path = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     if not path.is_dir():

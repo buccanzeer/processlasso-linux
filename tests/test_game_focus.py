@@ -10,12 +10,13 @@ from unittest import mock
 
 import game_focus
 import processlasso_linux_game
+from test_mfg_game import shared_launch
 
 
 class WrapperTests(unittest.TestCase):
     def setUp(self):
         """Isolate persisted feature policy for existing focus scenarios (PLL-FLAGS-001)."""
-        policy = mock.patch("processlasso_linux_game.feature_enabled_from_disk", return_value=True)
+        policy = mock.patch("processlasso_linux_game.feature_enabled", return_value=True)
         policy.start()
         self.addCleanup(policy.stop)
 
@@ -26,12 +27,11 @@ class WrapperTests(unittest.TestCase):
             (False, True, None, False), (True, True, "--no-focus-game", False),
             (True, False, "--focus-game", True),
             (False, True, "--no-focus-game", False),
-            (False, False, "--focus-game", True),
+            (False, False, "--focus-game", False),
         ):
             with self.subTest(ok=ok, saved=saved, flag=flag), \
-                    mock.patch.object(processlasso_linux_game, "_request", return_value={
-                        "ok": ok, "token": "test", "policy": {"focus_game": saved}}), \
-                    mock.patch.object(processlasso_linux_game, "apply_launch_policy", return_value=[]), \
+                    mock.patch.object(processlasso_linux_game, "_request_shared", return_value=shared_launch({"focus_game": saved}) if ok else None), \
+                    mock.patch("mfg_game.prepare_launch", return_value=None), \
                     mock.patch.object(processlasso_linux_game, "start_focus_helper") as helper, \
                     mock.patch.object(processlasso_linux_game.os, "execvp") as execute, \
                     mock.patch.dict(os.environ, {}, clear=True):
@@ -40,14 +40,15 @@ class WrapperTests(unittest.TestCase):
                 execute.assert_called_once_with("game", ["game", "two words"])
 
     def test_conflicting_focus_flags_are_rejected_before_launch(self):
-        with mock.patch.object(processlasso_linux_game, "_request") as request:
+        with mock.patch.object(processlasso_linux_game, "_request_shared") as request:
             with self.assertRaises(SystemExit):
                 processlasso_linux_game.main(["--focus-game", "--no-focus-game", "game"])
             request.assert_not_called()
 
     def launch(self, args, environment, spawn_error=None):
         with mock.patch.dict(os.environ, environment, clear=True), \
-                mock.patch.object(processlasso_linux_game, "_request", return_value={"ok": False}), \
+                mock.patch.object(processlasso_linux_game, "_request_shared", return_value=shared_launch()), \
+                mock.patch("mfg_game.prepare_launch", return_value=None), \
                 mock.patch.object(processlasso_linux_game.os, "execvp") as execute, \
                 mock.patch.object(game_focus.subprocess, "Popen", side_effect=spawn_error) as spawn:
             processlasso_linux_game.main(args)

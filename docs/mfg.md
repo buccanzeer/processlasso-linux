@@ -29,8 +29,7 @@ rewrite game graphics settings.
 
 ## Enable MFG in Game Mode
 
-Install processlasso-linux first. In Game Mode, enable **Automatically enable DLSS
-Multi Frame Generation when supported**, then click **Save**. The option defaults
+In **My game settings → My game defaults**, enable **Automatic MFG** and save. The option defaults
 off for new or missing settings. Existing saved global and per-game choices are
 preserved. With the global option enabled, normal
 `processlasso-linux-game %command%` launches check whether the selected Windows game is
@@ -48,8 +47,7 @@ and **Copy file**. The selected deployment method is saved for the profile in
 all three MFG modes: inherited, enabled, and disabled. Profiles without a saved
 method continue to use symbolic links.
 
-To change one game's behavior, select exactly one profile in Game Mode and choose
-**MFG Setup…**. The **MFG mode** choices are **Use global automatic setting**,
+To change one game's behavior, select a saved profile in **My game settings → My game profiles** and choose **MFG Setup…**. The **MFG mode** choices are **Use global automatic setting**,
 **Enabled**, and **Disabled**. Inherited mode follows the global checkbox;
 **Enabled** forces MFG for that profile and validates its setup when saved;
 **Disabled** suppresses MFG for that profile. Unconfigured profiles inherit the
@@ -60,8 +58,7 @@ global setting. Per-game data is stored separately by catalog UUID at
 The dialog can detect or **Browse…** for a Windows x64 rendering executable,
 accepts an optional **Proxy DLL override**, and lets you choose **Symbolic link**
 or **Copy file** under **DLL deployment**. A unique automatic candidate can be
-selected from a profile executable alias, selected session, or exact non-generic
-Steam manifest title inside its scoped install root, together with rendering
+selected from a profile executable alias or exact non-generic Steam manifest title inside its scoped install root, together with rendering
 evidence. If the dialog cannot identify exactly one automatic candidate, choose
 an executable explicitly. Known anti-cheat markers and unsupported games are
 skipped by global automatic mode; use per-game Enabled only
@@ -81,18 +78,10 @@ For scripting compatibility, `processlasso-linux-game --mfg %command%` requires 
 launch. Automatic mode falls back to one normal launch only for failures found
 before a game process is spawned; it does not retry after spawning.
 
-The user-level `processlasso-linux-mfg` configuration command remains available. From
-the source checkout, install the wrapper modules and helper with:
-
-```sh
-bash scripts/install-mfg.sh
-```
-
-The script copies files under `$XDG_DATA_HOME/processlasso-linux/` (default
-`~/.local/share/processlasso-linux/`) and places the helper in `~/.local/bin/`. The
-separate release installer can be run manually with
-`python3 scripts/download-mfg.py`. `processlasso-linux-mfg` can list mappings, configure
-an explicit profile path, and inspect a launch plan:
+The shared package includes `processlasso-linux-mfg`. It uses the current account’s saved
+profiles by default and can list mappings, configure an explicit profile path, and inspect a
+launch plan. To prepare the pinned DLL separately, run `python3 scripts/download-mfg.py` from
+the source checkout.
 
 ```sh
 processlasso-linux-mfg list

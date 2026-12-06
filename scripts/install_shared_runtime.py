@@ -495,10 +495,12 @@ class Installer:
         durable_remove(self.private / 'pending.json')
 
     def remove(self, rollback=False):
-        """Remove the package or restore its previous generation.
+        """Remove the package or restore a prior shared generation (PLL-SHARED-ONLY).
 
-        Leaving shared mode requires clear recovery ledgers. If removal is blocked, restore
-        the active shared units so the daemon can reconcile the retained state.
+        Rollback restores a prior shared generation. Initial rollback removes paths
+        managed by the first shared generation while keeping its fence, so earlier
+        account launchers cannot be republished. Removal clears recovery debt first;
+        blocked debt leaves the shared package running.
         """
         if not rollback and (self.private / 'pending.json').exists():
             raise RuntimeError('Pending transaction retained; run --rollback before uninstall')
@@ -529,7 +531,9 @@ class Installer:
                 raise RuntimeError('Invalid generation directory')
             if not previous:
                 self.disable(loaded)
-            self.apply(journal['files'], self.private / dirname / 'before')
+            # Initial journals may contain pre-cutover launcher backups; keep those archival.
+            recovery = journal['files'] if previous else dict.fromkeys(journal['files'])
+            self.apply(recovery, self.private / dirname / 'before')
             if previous:
                 self.save('current.json', previous)
                 self.activate(previous['account'])
@@ -542,7 +546,7 @@ class Installer:
             self.apply(dict.fromkeys(current['files']), self.private)
         self.host.run('/usr/bin/systemctl', 'daemon-reload')
         if not previous:
-            durable_remove(self.path(MARKER))
+            # Keep the fence for already-installed WS1 bridges and installer entrypoints.
             durable_remove(self.private / 'current.json', missing_ok=True)
         if rollback:
             durable_remove(self.private / journal_name)

@@ -34,7 +34,7 @@ class SetupTests(unittest.TestCase):
         capabilities = patch('feature_flags.get_capabilities', return_value=FeatureCapabilities(True, True, True))
         capabilities.start()
         self.addCleanup(capabilities.stop)
-        focus_policy = patch('processlasso_linux_game.feature_enabled_from_disk', return_value=True)
+        focus_policy = patch('processlasso_linux_game.feature_enabled', return_value=True)
         focus_policy.start()
         self.addCleanup(focus_policy.stop)
         self.temp = tempfile.TemporaryDirectory()
