@@ -102,7 +102,8 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertTrue(account._saving)
         self.bridge.account_settings_result.emit(SettingsConflict(SettingsSnapshot(9, {"game_mode": {}})))
         self.assertFalse(account._saving)
-        self.assertIn("PLAYER=three", account.document.toPlainText())
+        self.assertEqual(account.forms.sections["game_mode"].fields["environment"].input.toPlainText(),
+                         "PLAYER=three")
         self.assertEqual(self.editor._base.revision, 4)
         self.assertEqual(account._base.revision, 8)
         self.assertNotIn("ccd_preference", account.forms.sections["game_mode"].fields)
@@ -110,26 +111,27 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(set(self.editor.forms.sections["game_mode"].fields), {"ccd_preference"})
 
     def test_remote_save_and_conflict_preserve_original_draft(self):
-        initial = SettingsSnapshot(1, {"monitor": {"interval_ms": 1000}, "scheduler": {}})
+        initial = SettingsSnapshot(1, {"monitor": {"interval_ms": 1000, "future": 8}, "scheduler": {}})
         remote = SettingsSnapshot(2, {"monitor": {"interval_ms": 1500}, "scheduler": {}})
         self.bridge.settings_received.emit(initial)
-        draft = '{"monitor": {"interval_ms": 700}, "scheduler": {}}'
-        self.editor.document.setPlainText(draft)
+        interval = self.editor.forms.sections["monitor"].fields["interval_ms"].input
+        interval.setText("700")
         self.bridge.settings_received.emit(remote)
         self.editor.save.click()
-        self.assertEqual(self.bridge.requests, [(1, {"monitor": {"interval_ms": 700}})])
-        self.assertTrue(self.editor.document.isReadOnly())
+        self.assertEqual(self.bridge.requests, [(1, {"monitor": {"interval_ms": 700, "future": 8}})])
+        self.assertFalse(self.editor.forms.isEnabled())
         self.bridge.settings_result.emit(SettingsConflict(remote))
-        self.assertEqual(self.editor.document.toPlainText(), draft)
-        self.assertFalse(self.editor.document.isReadOnly())
+        self.assertEqual(interval.text(), "700")
+        self.assertTrue(self.editor.forms.isEnabled())
         self.assertIn("revision 2", self.editor.revision.text())
         self.editor.reload.click()
-        self.assertIn("1500", self.editor.document.toPlainText())
+        self.assertEqual(self.editor.forms.collect()["monitor"]["interval_ms"], 1500)
         self.assertFalse(self.editor.save.isEnabled())
 
     def test_late_edit_reply_cannot_replace_newer_snapshot(self):
-        self.bridge.settings_received.emit(SettingsSnapshot(1, {"scheduler": {}}))
-        self.editor.document.setPlainText('{"scheduler": {"normal_preference": "cache"}}')
+        self.bridge.settings_received.emit(SettingsSnapshot(1, {"scheduler": {"normal_preference": "frequency"}}))
+        preference = self.editor.forms.sections["scheduler"].fields["normal_preference"].choice
+        preference.setCurrentIndex(preference.findData("cache"))
         self.editor.save.click()
         self.bridge.settings_received.emit(
             SettingsSnapshot(3, {"scheduler": {"normal_preference": "frequency"}})
@@ -137,15 +139,15 @@ class DaemonWindowTests(unittest.TestCase):
         self.bridge.settings_result.emit(
             SettingsSnapshot(2, {"scheduler": {"normal_preference": "cache"}})
         )
-        self.assertIn("frequency", self.editor.document.toPlainText())
+        self.assertEqual(self.editor.forms.collect()["scheduler"]["normal_preference"], "frequency")
         self.assertEqual(self.editor.revision.text(), "Saved revision 3")
 
     def test_disconnect_preserves_draft_and_marks_readings_stale(self):
-        self.bridge.settings_received.emit(SettingsSnapshot(1, {"scheduler": {}}))
-        draft = '{"scheduler": {"normal_preference": "cache"}}'
-        self.editor.document.setPlainText(draft)
+        self.bridge.settings_received.emit(SettingsSnapshot(1, {"monitor": {"interval_ms": 1000}}))
+        interval = self.editor.forms.sections["monitor"].fields["interval_ms"].input
+        interval.setText("700")
         self.bridge.status_changed.emit("disconnected")
-        self.assertEqual(self.editor.document.toPlainText(), draft)
+        self.assertEqual(interval.text(), "700")
         self.assertFalse(self.editor.save.isEnabled())
         self.assertIn("out of date", self.window.connection_status.text())
         self.bridge.status_changed.emit("connected")

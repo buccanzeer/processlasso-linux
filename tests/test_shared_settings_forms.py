@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QTabWidget
 
 from daemon_client import SettingsConflict, SettingsSnapshot
 from gui.daemon_settings import SharedSettingsEditor
@@ -37,7 +37,7 @@ class Bridge(QObject):
 
 
 class SharedSettingsFormsTests(unittest.TestCase):
-    """Exercise preservation across structured controls, raw JSON, and remote conflicts."""
+    """Exercise structured draft preservation and remote conflicts."""
 
     @classmethod
     def setUpClass(cls):
@@ -102,36 +102,29 @@ class SharedSettingsFormsTests(unittest.TestCase):
         self.assertEqual(field.input.text(), "oops")
         self.assertTrue(editor.forms.dirty)
         self.assertEqual(bridge.requests, [])
-        editor.views.setCurrentIndex(1)
-        self.assertEqual(editor.views.currentIndex(), 0)
-        self.assertEqual(field.input.text(), "oops")
+        self.assertTrue(editor.message.text())
         field.input.setText("800")
         editor.save.click()
         self.assertEqual(bridge.requests, [(3, {"monitor": {"interval_ms": 800}})])
         bridge.settings_result.emit(SettingsConflict(remote))
-        self.assertIn('800', editor.document.toPlainText())
-        self.assertTrue(editor._has_draft())
+        self.assertEqual(field.input.text(), "800")
+        self.assertTrue(editor.forms.dirty)
         self.assertIn("revision 4", editor.revision.text())
 
-    def test_advanced_json_roundtrip_and_invalid_text_stay_in_one_draft(self):
-        """View changes validate the same draft and retain malformed JSON verbatim."""
-        bridge = Bridge()
-        editor = SharedSettingsEditor(bridge)
-        self.addCleanup(editor.close)
-        bridge.settings_received.emit(SettingsSnapshot(1, {"monitor": {"interval_ms": 1000}}))
-        editor.forms.sections["monitor"].fields["interval_ms"].input.setText("700")
-        editor.views.setCurrentIndex(1)
-        self.assertIn("700", editor.document.toPlainText())
-        editor.document.setPlainText('{"monitor": {"interval_ms": 900, "future": 2}}')
-        editor.views.setCurrentIndex(0)
-        self.assertEqual(editor.forms.collect()["monitor"], {"interval_ms": 900, "future": 2})
-        editor.views.setCurrentIndex(1)
-        editor.document.setPlainText('{broken')
-        editor.views.setCurrentIndex(0)
-        self.assertEqual(editor.views.currentIndex(), 1)
-        self.assertEqual(editor.document.toPlainText(), '{broken')
-        bridge.settings_received.emit(SettingsSnapshot(2, {}))
-        self.assertEqual(editor.document.toPlainText(), '{broken')
+    def test_only_structured_settings_are_shown_in_both_scopes(self):
+        """Both editors expose their form pages directly."""
+        for scope, tabs in (
+            ("shared", ["General", "ProBalance", "Machine game CCD", "Process rules"]),
+            ("account", ["My game defaults", "My game profiles"]),
+        ):
+            with self.subTest(scope=scope):
+                bridge = Bridge()
+                editor = SharedSettingsEditor(bridge, scope=scope)
+                self.addCleanup(editor.close)
+                signal = bridge.settings_received if scope == "shared" else bridge.account_settings_received
+                signal.emit(SettingsSnapshot(1, {}))
+                self.assertEqual(editor.findChildren(QTabWidget), [editor.forms])
+                self.assertEqual([editor.forms.tabText(i) for i in range(editor.forms.count())], tabs)
 
     def test_profile_inherit_disable_and_unknown_values_are_independent(self):
         """Profile modes preserve hidden values and stable identity until explicitly changed."""
