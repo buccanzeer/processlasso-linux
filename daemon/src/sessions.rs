@@ -287,7 +287,9 @@ impl SessionRegistry {
             .collect()
     }
 
-    /// Return private process identities for in-daemon policy decisions.
+    /// Return exact member lifetimes for policy projection and public membership status.
+    ///
+    /// Each item includes PID and kernel start ticks, so callers can match one process lifetime.
     pub fn member_identities(&self) -> impl Iterator<Item = ProcessIdentity> + '_ {
         self.state
             .sessions
@@ -416,6 +418,10 @@ mod tests {
             comm: "game".into(),
             name: None,
             planned_policy: None,
+            current_affinity: None,
+            always_affinity: None,
+            always_nice: None,
+            in_game: false,
             uids: [uid; 4],
             nice: 0,
             probalance_status: None,

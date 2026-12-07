@@ -63,3 +63,21 @@ fn cpu_id(raw: &str) -> Option<u16> {
     }
     raw.parse().ok()
 }
+
+/// Format inclusive CPU ranges as compact PLL-STATUS-001 cpulist text.
+///
+/// The caller supplies normalized ranges, which are emitted in order as comma-separated IDs or
+/// inclusive `first-last` ranges.
+pub(crate) fn format_cpu_ranges(ranges: &[(u16, u16)]) -> String {
+    ranges
+        .iter()
+        .map(|(first, last)| {
+            if first == last {
+                first.to_string()
+            } else {
+                format!("{first}-{last}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}

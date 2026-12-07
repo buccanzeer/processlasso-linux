@@ -13,8 +13,10 @@
 //! limits its effects to reads and in-memory state. The daemon controls the sampling cadence.
 
 use crate::{
-    cpu_list::parse_cpu_ranges, hardware::GpuProcessSample, probalance::ProBalanceStatus,
-    process_policy::EffectivePolicy,
+    cpu_list::{format_cpu_ranges, parse_cpu_ranges},
+    hardware::GpuProcessSample,
+    probalance::ProBalanceStatus,
+    process_policy::{EffectivePolicy, NicePolicy},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -49,6 +51,22 @@ pub struct ProcessSample {
     /// Policy proposed from shared settings for an eligible process lifetime.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned_policy: Option<EffectivePolicy>,
+    /// Canonical observed affinity for the process leader, parsed from its identity-bracketed
+    /// status record. Missing or malformed CPU lists are omitted (PLL-STATUS-001).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_affinity: Option<String>,
+    /// Explicit saved exact-name affinity, retained even while a temporary manual rule suppresses
+    /// it from `planned_policy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always_affinity: Option<String>,
+    /// Explicit saved exact-name nice policy, retained even while a temporary manual rule suppresses
+    /// it from `planned_policy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always_nice: Option<NicePolicy>,
+    /// Whether this eligible owner is a verified session member with this exact process lifetime
+    /// (PLL-STATUS-001).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_game: bool,
     pub uids: [u32; 4],
     /// Internal process state used to exclude zombies from session membership; omitted on the wire.
     #[serde(skip)]
@@ -177,7 +195,7 @@ impl LinuxProcessSampler {
 
     /// Read a live PID identity only when all four Linux UIDs match the requested owner.
     pub fn owned_live_identity(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
-        let (stat, uids) = read_process(&self.proc_root.join(pid.to_string()), pid)?;
+        let (stat, uids, _) = read_process(&self.proc_root.join(pid.to_string()), pid)?;
         (uids == [uid; 4] && !stat.is_zombie).then_some(stat.identity)
     }
 
@@ -262,7 +280,7 @@ impl LinuxProcessSampler {
                 let ionice = (self.proc_root == Path::new("/proc"))
                     .then(|| thread_ionice(tid))
                     .flatten();
-                let (after, uids) = read_process(&directory, tid)?;
+                let (after, uids, _) = read_process(&directory, tid)?;
                 if before.identity != after.identity
                     || uids != [uid; 4]
                     || after.is_zombie
@@ -314,7 +332,7 @@ impl LinuxProcessSampler {
             .join("task")
             .join(thread.pid.to_string());
         let may_live = match read_process(&directory, thread.pid) {
-            Some((stat, uids)) => stat.identity == thread && uids == [uid; 4] && !stat.is_zombie,
+            Some((stat, uids, _)) => stat.identity == thread && uids == [uid; 4] && !stat.is_zombie,
             None => {
                 !matches!(fs::metadata(directory), Err(err) if err.kind() == io::ErrorKind::NotFound)
             }
@@ -326,7 +344,9 @@ impl LinuxProcessSampler {
     pub fn may_still_be_live(&self, identity: ProcessIdentity, uid: u32) -> bool {
         let path = self.proc_root.join(identity.pid.to_string());
         match read_process(&path, identity.pid) {
-            Some((stat, uids)) => stat.identity == identity && uids == [uid; 4] && !stat.is_zombie,
+            Some((stat, uids, _)) => {
+                stat.identity == identity && uids == [uid; 4] && !stat.is_zombie
+            }
             None => {
                 !matches!(fs::metadata(path), Err(err) if err.kind() == io::ErrorKind::NotFound)
             }
@@ -356,7 +376,11 @@ impl LinuxProcessSampler {
         std::str::from_utf8(suffix).ok().map(str::to_owned)
     }
 
-    /// Use an injected monotonic instant for deterministic CPU-delta fixture checks.
+    /// Scan process leaders and capture their status alongside identity-checked metrics.
+    ///
+    /// The status record supplies the leader's optional affinity; malformed affinity leaves the
+    /// process sample available with that field omitted. `now` and `gpu` supply deterministic
+    /// accounting time and optional driver observations for fixture checks.
     fn sample_at(
         &mut self,
         now: Instant,
@@ -378,7 +402,7 @@ impl LinuxProcessSampler {
             if pid == 0 {
                 continue;
             }
-            let Some((stat, uids)) = read_process(&entry.path(), pid) else {
+            let Some((stat, uids, status)) = read_process(&entry.path(), pid) else {
                 continue;
             };
             let Some(mem_rss) = stat.rss_pages.checked_mul(self.page_size) else {
@@ -428,6 +452,10 @@ impl LinuxProcessSampler {
                 comm: stat.comm,
                 name,
                 planned_policy: None,
+                current_affinity: parse_affinity(&status).map(|ranges| format_cpu_ranges(&ranges)),
+                always_affinity: None,
+                always_nice: None,
+                in_game: false,
                 uids,
                 is_zombie: stat.is_zombie,
                 nice: stat.nice,
@@ -498,15 +526,18 @@ fn read_proc_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Bracket ownership reads with stat identities to reject exits, PID reuse, and malformed records.
-fn read_process(directory: &Path, pid: u32) -> Option<(ProcessStat, [u32; 4])> {
+/// Read one bounded status record and return it with stat data bracketed by identity checks.
+///
+/// UIDs and optional leader affinity are parsed from the same status bytes (PLL-STATUS-001).
+fn read_process(directory: &Path, pid: u32) -> Option<(ProcessStat, [u32; 4], Vec<u8>)> {
     let before = parse_stat(&read_proc_file(&directory.join("stat")).ok()?, pid)?;
-    let uids = parse_status(&read_proc_file(&directory.join("status")).ok()?, pid)?;
+    let status = read_proc_file(&directory.join("status")).ok()?;
+    let uids = parse_status(&status, pid)?;
     let after = parse_stat(&read_proc_file(&directory.join("stat")).ok()?, pid)?;
     if before.identity != after.identity || after.cpu_ticks < before.cpu_ticks {
         return None;
     }
-    Some((after, uids))
+    Some((after, uids, status))
 }
 
 /// Parse Linux stat fields after the final ')' because comm may contain spaces and parentheses.
@@ -892,6 +923,37 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Leader affinity reuses validated status and malformed optional lists preserve the process row.
+    #[test]
+    fn samples_current_leader_affinity() {
+        let (fixture, mut sampler) = Fixture::new();
+        fixture.process(42, 100, 20);
+        let status = fixture.0.join("42/status");
+        let original = fs::read_to_string(&status).unwrap();
+        for (suffix, expected) in [
+            ("Cpus_allowed_list: 7,0-2,2-3\n", Some("0-3,7")),
+            ("", None),
+            ("Cpus_allowed_list: broken\n", None),
+            ("Cpus_allowed_list: 0\nCpus_allowed_list: 1\n", None),
+        ] {
+            fs::write(&status, format!("{original}{suffix}")).unwrap();
+            let samples = sampler.sample().unwrap();
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].current_affinity.as_deref(), expected);
+            let public = serde_json::to_value(&samples[0]).unwrap();
+            assert_eq!(
+                public.get("current_affinity").and_then(|v| v.as_str()),
+                expected
+            );
+        }
+        fs::write(
+            &status,
+            "Pid: 43\nUid: 1000 1000 1000 1000\nCpus_allowed_list: 0\n",
+        )
+        .unwrap();
+        assert!(sampler.sample().unwrap().is_empty());
     }
 
     /// Validate public metrics, ownership, detached records, and multicore CPU accounting.

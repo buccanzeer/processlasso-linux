@@ -20,7 +20,7 @@ use crate::{
 use processlasso_daemon::{
     hardware::{HardwareSample, LinuxHardwareSampler},
     probalance::ProBalanceSettings,
-    process_policy::PolicySet,
+    process_policy::{AffinityKind, PolicySet},
     process_sampler::{LinuxProcessSampler, ProcessIdentity, ProcessSample},
     scheduler_helper::SchedulerHelperBackend,
     sessions::{PublicSession, Registration, SessionRegistry, MAX_SESSION_NAME_BYTES},
@@ -101,7 +101,11 @@ impl PollingSettings {
     }
 }
 
-/// Project configured policies from one committed revision onto eligible process lifetimes.
+/// Project saved policies and process-state fields onto eligible owner samples (PLL-STATUS-001).
+///
+/// Explicit saved affinity and nice values are recorded before manual controls suppress planned
+/// writes. The CPU default is planned only when game membership is verified and the exact process
+/// lifetime is not a member. Membership remains false when verification is unavailable.
 fn project_policies(
     samples: Option<&mut [ProcessSample]>,
     policies: &PolicySet,
@@ -116,10 +120,18 @@ fn project_policies(
         if row.is_zombie || uid == 0 || row.uids != [uid; 4] || !allowed.contains(&uid) {
             continue;
         }
-        let allow_default = games_verified && !games.contains(&row.identity);
-        row.planned_policy = policies
-            .resolve(row.name.as_deref().unwrap_or(&row.comm), allow_default)
-            .and_then(|policy| controls.planned(uid, row.identity, policy));
+        row.in_game = games_verified && games.contains(&row.identity);
+        let name = row.name.as_deref().unwrap_or(&row.comm);
+        let allow_default = games_verified && !row.in_game;
+        row.planned_policy = policies.resolve(name, allow_default).and_then(|policy| {
+            row.always_affinity = policy
+                .affinity
+                .as_ref()
+                .filter(|affinity| affinity.kind == AffinityKind::Always)
+                .map(|affinity| affinity.cpulist.to_string());
+            row.always_nice = policy.nice.clone();
+            controls.planned(uid, row.identity, policy)
+        });
     }
 }
 
@@ -273,7 +285,10 @@ struct Frame<'a> {
     scheduler: SchedulerStatus,
 }
 
-/// Preserve status frames when optional policy descriptions exceed the wire limit.
+/// Encode a runtime frame, dropping optional text enrichment if the JSON limit is exceeded.
+///
+/// Process identity, metrics, and compact status markers such as verified game membership remain
+/// when that reduced frame fits the JSON limit (PLL-STATUS-001).
 fn encode_previews(base: Frame<'_>, mut processes: Option<&mut [ProcessSample]>) -> Arc<Vec<u8>> {
     if let Some(encoded) = try_encode(Frame {
         processes: processes.as_deref(),
@@ -286,7 +301,14 @@ fn encode_previews(base: Frame<'_>, mut processes: Option<&mut [ProcessSample]>)
         for row in rows.iter_mut() {
             let policy = row.planned_policy.take();
             let name = row.name.take();
-            had_enrichment |= policy.is_some() || name.is_some();
+            let current_affinity = row.current_affinity.take();
+            let always_affinity = row.always_affinity.take();
+            let always_nice = row.always_nice.take();
+            had_enrichment |= policy.is_some()
+                || name.is_some()
+                || current_affinity.is_some()
+                || always_affinity.is_some()
+                || always_nice.is_some();
         }
     }
     if had_enrichment {
@@ -801,6 +823,141 @@ mod tests {
         );
     }
 
+    /// Check saved controls survive manual suppression and game membership uses verified lifetimes.
+    ///
+    /// The fixture also checks that defaults remain separate from explicit rules, unknown names
+    /// receive no saved fields, and owners outside the allowlist receive no projected state.
+    #[test]
+    fn saved_process_state_and_verified_membership() {
+        use processlasso_daemon::{
+            manual_overrides::{ManualOverrides, PolicyField},
+            process_policy::NicePolicy,
+        };
+        let row = ProcessSample {
+            identity: ProcessIdentity {
+                pid: 42,
+                start_time_ticks: 7,
+            },
+            parent_pid: 1,
+            comm: "worker".into(),
+            name: Some("Game.EXE".into()),
+            planned_policy: None,
+            current_affinity: None,
+            always_affinity: None,
+            always_nice: None,
+            in_game: false,
+            uids: [1000; 4],
+            is_zombie: false,
+            nice: 0,
+            probalance_status: None,
+            mem_rss: 0,
+            cpu_percent: 0.0,
+            gpu_percent: None,
+            gpu_memory_used: None,
+        };
+        let policies = PolicySet::from_settings(
+            serde_json::json!({
+                "cpu": {"default_affinity":"0-1"},
+                "process_policies": [{"process_name":"game.exe", "affinity":"4,2-3", "nice":5}]
+            })
+            .as_object()
+            .unwrap(),
+        );
+        let path =
+            std::env::temp_dir().join(format!("pll-runtime-state-{}.json", std::process::id()));
+        let mut overrides = ManualOverrides::open(path.clone(), "boot").unwrap();
+        overrides
+            .record(1000, row.identity, PolicyField::Affinity)
+            .unwrap();
+        overrides
+            .record(1000, row.identity, PolicyField::Nice)
+            .unwrap();
+        let controls = ProcessControls::open(Some(path.clone()), "boot");
+        let allowed = HashSet::from([1000]);
+        let members = HashSet::from([row.identity]);
+        let mut rows = [row.clone()];
+        project_policies(
+            Some(&mut rows),
+            &policies,
+            &allowed,
+            &members,
+            true,
+            &controls,
+        );
+        assert_eq!(rows[0].always_affinity.as_deref(), Some("2-4"));
+        assert_eq!(rows[0].always_nice, Some(NicePolicy::Absolute { value: 5 }));
+        assert!(rows[0].planned_policy.is_none());
+        assert!(rows[0].in_game);
+        let mut unverified = [row.clone()];
+        project_policies(
+            Some(&mut unverified),
+            &policies,
+            &allowed,
+            &members,
+            false,
+            &controls,
+        );
+        assert!(!unverified[0].in_game);
+        let mut reused = [ProcessSample {
+            identity: ProcessIdentity {
+                start_time_ticks: 8,
+                ..row.identity
+            },
+            ..row.clone()
+        }];
+        project_policies(
+            Some(&mut reused),
+            &policies,
+            &allowed,
+            &members,
+            true,
+            &controls,
+        );
+        assert!(!reused[0].in_game);
+        let mut fallback = [ProcessSample {
+            identity: ProcessIdentity {
+                start_time_ticks: 9,
+                ..row.identity
+            },
+            name: None,
+            comm: "other".into(),
+            ..row.clone()
+        }];
+        project_policies(
+            Some(&mut fallback),
+            &policies,
+            &allowed,
+            &HashSet::new(),
+            true,
+            &controls,
+        );
+        assert!(fallback[0].always_affinity.is_none());
+        assert!(fallback[0].always_nice.is_none());
+        assert_eq!(
+            fallback[0]
+                .planned_policy
+                .as_ref()
+                .unwrap()
+                .affinity
+                .as_ref()
+                .unwrap()
+                .kind,
+            AffinityKind::Default
+        );
+        let mut denied = [row];
+        project_policies(
+            Some(&mut denied),
+            &policies,
+            &HashSet::new(),
+            &members,
+            true,
+            &controls,
+        );
+        assert!(denied[0].always_affinity.is_none());
+        assert!(denied[0].always_nice.is_none());
+        fs::remove_file(path).unwrap();
+    }
+
     /// Check that failed process enumeration becomes null and oversized frames become bounded errors.
     #[test]
     fn unavailable_and_oversized_frames() {
@@ -839,6 +996,10 @@ mod tests {
             comm: "x".repeat(MAX_JSON),
             name: None,
             planned_policy: None,
+            current_affinity: None,
+            always_affinity: None,
+            always_nice: None,
+            in_game: false,
             uids: [0; 4],
             is_zombie: false,
             nice: 0,
@@ -851,6 +1012,12 @@ mod tests {
         let mut preview = [ProcessSample {
             comm: "worker".into(),
             name: Some("x".repeat(MAX_JSON)),
+            current_affinity: Some("1,".repeat(MAX_JSON)),
+            always_affinity: Some("2,".repeat(MAX_JSON)),
+            always_nice: Some(processlasso_daemon::process_policy::NicePolicy::Absolute {
+                value: 5,
+            }),
+            in_game: true,
             probalance_status: Some(processlasso_daemon::probalance::ProBalanceStatus::Throttled),
             ..sample.clone()
         }];
@@ -859,6 +1026,10 @@ mod tests {
         assert_eq!(public["processes"][0]["comm"], "worker");
         assert_eq!(public["processes"][0]["probalance_status"], "throttled");
         assert!(public["processes"][0].get("name").is_none());
+        assert!(public["processes"][0].get("current_affinity").is_none());
+        assert!(public["processes"][0].get("always_affinity").is_none());
+        assert!(public["processes"][0].get("always_nice").is_none());
+        assert_eq!(public["processes"][0]["in_game"], true);
 
         let oversized = encode(Frame {
             generation: 2,
