@@ -200,7 +200,9 @@ known zombie parent can link a surviving child. An exact root identity or a live
 carrying the marker can seed recovery. The traversal checks parent IDs and start times. Previously
 established members can remain tracked through reparenting. The marker probe reads only the inherited marker from
 `/proc/PID/environ`, with a bounded read and lifetime/UID checks before and after access. Marker data
-and unrelated environment entries remain private.
+and unrelated environment entries remain private. Verified process rows that are game members carry
+`in_game: true`. The runtime reports membership for the sampled lifetime without publishing
+marker tokens or linking processes to private profile data.
 
 ## Scheduler status and control
 
@@ -395,9 +397,9 @@ process lifetime's owned journal state, while automatic nice reconciliation rema
 there is no manual nice claim. `throttled` means the observed leader value confirms the journaled
 temporary target above its underlying saved target or original. `restoring` means the journal records
 a release toward that underlying target and the observed leader still has the temporary value. Other
-rows omit the field; the desktop displays an em dash. This is observed journal status, not a live
-indication that the process currently meets the CPU threshold, and worker-thread state is not
-projected in the process row.
+rows omit the field. The desktop shows **⏸ Throttled** while the leader still has the temporary
+value, including while restoration is pending. The badge reflects the leader's observed nice
+state. Worker-thread status is evaluated separately inside the daemon.
 [Linux target nice limit](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux/+/1bce1a664ac25d37a327c433a01bc347f0a81bd6/kernel/sched/syscalls.c)
 
 A manual nice change hands ownership back to that account for the process lifetime. The automatic
@@ -504,9 +506,12 @@ enforcement. Game placement applies once at launch.
 ## Shared desktop preview
 
 Run `python main.py` with the daemon socket already available. The Processes and Games tabs
-show daemon samples and the last observed scheduler preference. The process table includes a ProBalance column when the daemon can
-corroborate leader status from the owned nice journal. On disconnect, the desktop marks readings as
-stale and tries to reconnect. When a system tray is available, the tray menu can show or hide the
+show daemon samples and the last observed scheduler preference. The process table shows affinity
+and nice observed on the process leader, plus explicit saved affinity and nice rules. The runtime
+uses the optional `current_affinity`, `always_affinity`, and `always_nice` fields for those
+columns. Saved rules remain visible during a one-time override. The **Status** column shows
+**🔥 Game** for verified session members and **⏸ Throttled** for corroborated ProBalance state.
+On disconnect, the desktop marks readings as stale and tries to reconnect. When a system tray is available, the tray menu can show or hide the
 window or quit the desktop; closing the window hides it while keeping its daemon connections active.
 The tray tooltip reports the connection state, then the average available CPU sample while connected.
 Without a system tray, `--minimized` starts the window minimized. Monitoring continues in the daemon.

@@ -8,7 +8,7 @@ import pwd
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QStyle,
+    QAbstractItemView, QApplication, QCheckBox, QHeaderView, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QStyle,
     QSystemTrayIcon, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -56,9 +56,22 @@ class DaemonWindow(QMainWindow):
         self.cpu = CpuHistoryWidget()
         self.resources = ResourceSummaryWidget()
         self.processes = self._table(
-            "PID", "Process", "Owner", "CPU %", "RAM MiB", "Nice", "GPU %", "GPU memory MiB",
-            "ProBalance", "Planned policy",
+            "PID", "Process", "Owner", "Status", "Affinity\nCurrent", "Affinity\nAlways",
+            "Nice\nCurrent", "Nice\nAlways", "CPU %", "RAM MiB", "GPU %", "GPU memory MiB",
         )
+        self.processes.horizontalHeader().resizeSections(QHeaderView.ResizeMode.ResizeToContents)
+        self.processes.setColumnWidth(1, max(128, self.processes.columnWidth(1)))
+        self.processes.setColumnWidth(3, max(
+            self.processes.columnWidth(3),
+            self.processes.fontMetrics().horizontalAdvance("🔥 Game · ⏸ Throttled") + 20,
+        ))
+        for column, tip in {
+            4: "CPU mask observed on the process leader.",
+            5: "Saved process-specific CPU affinity rule.",
+            6: "Nice priority observed on the process leader.",
+            7: "Saved absolute nice value or offset and bounds.",
+        }.items():
+            self.processes.horizontalHeaderItem(column).setToolTip(tip)
         self.games = self._table("Game", "Owner UID", "Launcher PID")
         self.settings = SharedSettingsEditor(self._bridge)
         self.account_settings = SharedSettingsEditor(self._bridge, scope="account")
@@ -210,30 +223,34 @@ class DaemonWindow(QMainWindow):
         self._set_rows(self.processes, [
             (
                 p.pid, p.name or p.comm, _owner_name(p.uids[0]),
-                round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1), p.nice,
+                self._process_badges(p),
+                p.current_affinity or "—", p.always_affinity or "—",
+                p.nice, self._nice_policy_value(p.always_nice),
+                round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1),
                 "—" if p.gpu_percent is None else round(p.gpu_percent, 1),
                 "—" if p.gpu_memory_used is None else round(p.gpu_memory_used / 2**20, 1),
-                {None: "—", "throttled": "Throttled", "restoring": "Restoring"}[p.probalance_status],
-                self._policy_text(p.planned_policy),
             )
             for p in visible
         ])
 
     @staticmethod
-    def _policy_text(policy):
+    def _process_badges(process):
+        """Show concurrent game and observed ProBalance states on the same row."""
+        badges = []
+        if process.in_game:
+            badges.append("🔥 Game")
+        if process.probalance_status in ("throttled", "restoring"):
+            badges.append("⏸ Throttled")
+        return " · ".join(badges) or "—"
+
+    @staticmethod
+    def _nice_policy_value(policy):
+        """Display the saved absolute value or offset and its limits."""
         if policy is None:
             return "—"
-        parts = []
-        if policy.affinity_cpulist is not None:
-            parts.append(f"{policy.affinity_kind.capitalize()} CPU {policy.affinity_cpulist}")
-        if policy.nice is not None:
-            nice = policy.nice
-            label = str(nice.value) if nice.kind == "absolute" else f"{nice.value:+d} [{nice.floor}, {nice.ceiling}]"
-            parts.append(f"Nice {label}")
-        if policy.ionice is not None:
-            io_class, level = policy.ionice
-            parts.append(f"I/O {io_class}" if level is None else f"I/O {io_class}/{level}")
-        return " · ".join(parts)
+        if policy.kind == "absolute":
+            return policy.value
+        return f"{policy.value:+d} [{policy.floor}, {policy.ceiling}]"
 
     def _process_menu(self, point):
         row = self.processes.rowAt(point.y())

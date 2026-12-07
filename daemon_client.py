@@ -49,6 +49,10 @@ class DaemonProcess:
     name: str | None = None
     planned_policy: DaemonPolicy | None = None
     probalance_status: str | None = None
+    current_affinity: str | None = None
+    always_affinity: str | None = None
+    always_nice: LaunchNice | None = None
+    in_game: bool = False
 
     @classmethod
     def from_wire(cls, row):
@@ -79,11 +83,22 @@ class DaemonProcess:
         status = row.get("probalance_status")
         if status not in (None, "throttled", "restoring"):
             raise DaemonProtocolError("Invalid daemon ProBalance status")
+        current_affinity, always_affinity = (row.get(key) for key in ("current_affinity", "always_affinity"))
+        if any(value is not None and (not isinstance(value, str) or not value.strip())
+               for value in (current_affinity, always_affinity)):
+            raise DaemonProtocolError("Invalid daemon process affinity")
+        always_nice = row.get("always_nice")
+        in_game = row.get("in_game", False)
+        if type(in_game) is not bool:
+            raise DaemonProtocolError("Invalid daemon process game status")
         return cls(
             row["pid"], row["start_time_ticks"], row["parent_pid"], comm, tuple(uids),
             row["nice"], row["mem_rss"], float(cpu),
             None if gpu_percent is None else float(gpu_percent), gpu_memory_used, name,
             None if policy is None else DaemonPolicy.from_wire(policy), status,
+            current_affinity=current_affinity, always_affinity=always_affinity,
+            always_nice=None if always_nice is None else LaunchNice.from_wire(always_nice),
+            in_game=in_game,
         )
 
 

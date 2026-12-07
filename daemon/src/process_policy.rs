@@ -13,7 +13,10 @@ use std::{collections::HashMap, sync::Arc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{casefold::casefold, cpu_list::parse_cpu_ranges};
+use crate::{
+    casefold::casefold,
+    cpu_list::{format_cpu_ranges, parse_cpu_ranges},
+};
 
 /// Independently resolved policy fields serialized by the process-status wire contract.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -156,17 +159,7 @@ impl PolicySet {
 /// Parse a CPU-list string and return sorted, deduplicated, merged inclusive ranges.
 fn affinity(value: &Value, kind: AffinityKind) -> Option<AffinityPolicy> {
     let ranges = parse_cpu_ranges(value.as_str()?)?;
-    let cpulist = ranges
-        .iter()
-        .map(|(first, last)| {
-            if first == last {
-                first.to_string()
-            } else {
-                format!("{first}-{last}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",");
+    let cpulist = format_cpu_ranges(&ranges);
     Some(AffinityPolicy {
         kind,
         cpulist: cpulist.into(),

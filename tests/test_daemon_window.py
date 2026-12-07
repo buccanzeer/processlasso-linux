@@ -10,7 +10,7 @@ from PyQt6.QtCore import QObject, QPoint, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon
 
 from daemon_client import (
-    DaemonGame, DaemonHardware, DaemonProcess, DaemonScheduler, RuntimeSnapshot,
+    DaemonGame, DaemonHardware, DaemonPolicy, DaemonProcess, DaemonScheduler, LaunchNice, RuntimeSnapshot,
     SettingsConflict, SettingsSnapshot,
 )
 from gui.daemon_window import DaemonWindow, _owner_name
@@ -226,20 +226,47 @@ class DaemonWindowTests(unittest.TestCase):
         self.window.close()
         self.assertTrue(self.bridge.stopped)
 
+    def process_cells(self, row):
+        table = self.window.processes
+        return {table.horizontalHeaderItem(col).text().replace("\n", " "): table.item(row, col).data(0)
+                for col in range(table.columnCount())}
+
+    def test_process_columns_separate_defaults_and_report_restoration(self):
+        process = DaemonProcess(
+            54, 430, 2, "test", (1000,) * 4, -3, 0, 0.0,
+            planned_policy=DaemonPolicy("default", "0-3", None, None),
+            always_nice=LaunchNice("absolute", 0), probalance_status="restoring",
+        )
+        self.bridge.runtime_received.emit(RuntimeSnapshot("daemon", 1, 5, (process,)))
+        row = self.process_cells(0)
+        self.assertEqual(row["Affinity Current"], "—")
+        self.assertEqual(row["Affinity Always"], "—")
+        self.assertEqual(row["Nice Current"], -3)
+        self.assertEqual(row["Nice Always"], 0)
+        self.assertEqual(row["Status"], "⏸ Throttled")
+
     def test_renders_daemon_frames_and_resets_cpu_on_restart(self):
         process = DaemonProcess(
             54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5, 0.0,
-            probalance_status="throttled",
+            probalance_status="throttled", current_affinity="0-7", always_affinity="2-5",
+            always_nice=LaunchNice("offset", 2, -8, 15), in_game=True,
         )
         game = DaemonGame("session", 1000, 54, "Test Game")
         self.bridge.runtime_received.emit(RuntimeSnapshot(
             "first", 1, 5, (process,), DaemonHardware((1.0, None), None, None), (game,),
             True, DaemonScheduler("applied", 5, "cache"),
         ))
-        self.assertEqual(self.window.processes.item(0, 0).data(0), 54)
-        self.assertEqual(self.window.processes.item(0, 6).data(0), 0.0)
-        self.assertEqual(self.window.processes.item(0, 7).text(), "—")
-        self.assertEqual(self.window.processes.item(0, 8).text(), "Throttled")
+        row = self.process_cells(0)
+        self.assertEqual(row["PID"], 54)
+        self.assertEqual(row["GPU %"], 0.0)
+        self.assertEqual(row["GPU memory MiB"], "—")
+        self.assertEqual(row["Affinity Current"], "0-7")
+        self.assertEqual(row["Affinity Always"], "2-5")
+        self.assertEqual(row["Nice Current"], 5)
+        self.assertEqual(row["Nice Always"], "+2 [-8, 15]")
+        self.assertEqual(row["Status"], "🔥 Game · ⏸ Throttled")
+        self.assertNotIn("Planned policy", row)
+        self.assertNotIn("ProBalance", row)
         self.assertEqual(self.window.games.item(0, 0).text(), "Test Game")
         self.assertIn("cache", self.window.games_page.scheduler_status.text())
         self.assertEqual(self.window.cpu._history, [1.0])
