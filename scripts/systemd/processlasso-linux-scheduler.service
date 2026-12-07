@@ -12,9 +12,11 @@ Sockets=processlasso-linux-scheduler.socket
 ExecStart=/usr/local/libexec/processlasso-linux/processlasso-privileged --daemon-user processlasso-linux
 UMask=0077
 NoNewPrivileges=yes
-# Only needed to drop child credentials before signaling as the enrolled account.
+# The helper only needs these capabilities to drop child credentials to an enrolled account.
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID
-AmbientCapabilities=
+# Preserve SETUID through systemd's NoNewPrivileges setup (systemd issue #44778).
+# Workers clear all capabilities before performing any account operation.
+AmbientCapabilities=CAP_SETUID
 ProtectSystem=strict
 # Canonical AMD driver attributes live beneath /sys/devices and must remain writable.
 ReadOnlyPaths=/proc/sys /sys

@@ -64,6 +64,8 @@ class SharedRuntimePackageTests(unittest.TestCase):
         self.assertIn("PrivateDevices=yes\n", helper)
         self.assertIn("--daemon-user processlasso-linux\n", helper)
         self.assertIn("CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n", helper)
+        self.assertIn("AmbientCapabilities=CAP_SETUID\n", helper)
+        self.assertIn("NoNewPrivileges=yes\n", helper)
         self.assertIn("\nu processlasso-linux ", accounts)
         self.assertIn("--enrollment-group processlasso-users ", daemon)
         self.assertIn("\ng processlasso-users ", accounts)
