@@ -1,8 +1,10 @@
 """Verify live DRM resident-memory sampling and account boundaries on a render node.
 
+The daemon accesses DRM cards directly (no separate helper) for GPU monitoring.
+
 Run with a readable AMD or Intel render node from the repository root:
     PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
-        python tests/daemon_drm_smoke.py DAEMON HELPER /dev/dri/renderD129
+        python tests/daemon_drm_smoke.py DAEMON /dev/dri/renderD129
 """
 
 from contextlib import contextmanager
@@ -11,7 +13,6 @@ from pathlib import Path
 import select
 import shutil
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -45,31 +46,6 @@ time.sleep(45)
             child.wait(timeout=5)
 
 
-def helper_reply(uid, identities):
-    """Use the production typed frame and return its header and exact payload."""
-    request = b"PLD1" + struct.pack("<II", uid, len(identities))
-    request += b"".join(struct.pack("<IQ", pid, ticks) for pid, ticks in identities)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
-        stream.settimeout(4)
-        stream.connect(str(activation.HELPER_SOCKET))
-        stream.sendall(request)
-        stream.shutdown(socket.SHUT_WR)
-        with stream.makefile("rb") as reply:
-            magic, status, count = struct.unpack("<4sII", reply.read(12))
-            payload = reply.read(count + 1)
-        assert magic == b"PLD1" and len(payload) == count
-        return [status, payload.hex()]
-
-
-def direct_helper_denied(uid, identity):
-    """An enrolled desktop peer cannot use the privileged sampling endpoint."""
-    try:
-        helper_reply(uid, [identity])
-    except (ConnectionError, struct.error):
-        return True
-    return False
-
-
 def lifetime(pid):
     """Read the exact boot-local start tick from the private process table."""
     raw = Path(f"/proc/{pid}/stat").read_bytes()
@@ -96,7 +72,7 @@ def assert_runtime(client, first, second, hidden, outsider):
     raise AssertionError(f"Missing live GPU observations for {set((first, second)) - seen}")
 
 
-def check(binary, helper, render_node):
+def check(binary, render_node):
     activation.require_private_pid_namespace()
     service, alice, bob, outsider = activation.fixture_ids("/proc/self/uid_map", 4)
     service_gid, users_gid = activation.fixture_ids("/proc/self/gid_map", 2)
@@ -104,10 +80,8 @@ def check(binary, helper, render_node):
         directory = Path(root)
         directory.chmod(0o755)
         daemon = directory / "daemon"
-        privileged = directory / "privileged"
-        for source, target in ((binary, daemon), (helper, privileged)):
-            shutil.copyfile(source, target)
-            target.chmod(0o755)
+        shutil.copyfile(binary, daemon)
+        daemon.chmod(0o755)
         with activation.synthetic_accounts(
             directory, service, alice, bob, outsider, service_gid, users_gid,
         ):
@@ -118,7 +92,6 @@ def check(binary, helper, render_node):
                 state.mkdir(mode=0o700)
                 os.chown(state, service, service_gid)
             with (
-                activation.helper_on_socket(privileged, service, service_gid),
                 opened_gpu(alice, service_gid, render_node) as first,
                 opened_gpu(bob, users_gid, render_node) as second,
                 opened_gpu(alice, service_gid, render_node, dumpable=False) as hidden,
@@ -128,19 +101,7 @@ def check(binary, helper, render_node):
                 listener.bind(str(activation.SOCKET))
                 activation.SOCKET.chmod(0o666)
                 listener.listen(8)
-                first_id = lifetime(first)
-                assert activation.perform_as(
-                    alice, service_gid, lambda _: direct_helper_denied(alice, first_id),
-                ) is True
-                missing = [0, "0100"]  # One row with an unavailable observation.
-                for wrong in (lifetime(second), lifetime(hidden), (first, first_id[1] + 1)):
-                    assert activation.perform_as(
-                        service, service_gid, lambda _: helper_reply(alice, [wrong]),
-                    ) == missing
-                assert activation.perform_as(
-                    service, service_gid, lambda _: helper_reply(outsider, [lifetime(foreign)]),
-                ) == [1, ""]
-                with activation.daemon_on_socket(
+                with activation.daemon_with_caps(
                     daemon, listener, service, service_gid, durable / "settings.json", runtime,
                 ):
                     for uid, gid in ((alice, service_gid), (bob, users_gid)):

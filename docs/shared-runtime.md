@@ -600,17 +600,15 @@ bash scripts/stage-shared-runtime.sh "$package_root" daemon/target/release
 The activation smoke check uses subordinate UID/GID mappings and private user, mount, and PID
 namespaces. The private process table keeps tests from applying policies to each other's fixtures. Run it as a regular user from the repository root. It checks root-owned socket activation,
 operation under the dedicated non-root service UID, daemon enrollment and socket group permissions,
-and state preservation across a daemon restart. When given the helper binary, it also checks
-signals to disposable same-account processes and rejects stale, foreign, and unenrolled actions.
+and state preservation across a daemon restart.
 
 ```sh
 PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
-    python tests/daemon_activation_smoke.py daemon/target/release/processlasso-daemon \
-    daemon/target/release/processlasso-privileged
+    python tests/daemon_activation_smoke.py daemon/target/release/processlasso-daemon
 ```
 
 Use the same namespace flags to run the automatic policy fixtures in `tests/daemon_auto_affinity_smoke.py`,
-`tests/daemon_auto_io_smoke.py`, and `tests/daemon_auto_nice_smoke.py` with the daemon and helper binaries.
+`tests/daemon_auto_io_smoke.py`, and `tests/daemon_auto_nice_smoke.py` with the daemon binary.
 The niceness fixture needs an inherited hard `RLIMIT_NICE` of at least 20. Its ProBalance scenario
 checks two enrolled accounts, excludes an unenrolled account, applies and edits saved nice rules under
 temporary demand, and verifies game and manual ownership. It also checks cooldown restoration across a
@@ -629,8 +627,7 @@ owner, and lifetime combinations. Replace the final argument with the render nod
 
 ```sh
 PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
-    python tests/daemon_drm_smoke.py daemon/target/release/processlasso-daemon \
-    daemon/target/release/processlasso-privileged /dev/dri/renderD129
+    python tests/daemon_drm_smoke.py daemon/target/release/processlasso-daemon /dev/dri/renderD129
 ```
 
 ## Developer checks

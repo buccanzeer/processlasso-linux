@@ -2,7 +2,7 @@
 
 Run from the repository root as a regular user with subordinate UID/GID mappings:
     PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
-        python tests/daemon_auto_nice_smoke.py DAEMON HELPER
+        python tests/daemon_auto_nice_smoke.py DAEMON
 """
 
 from contextlib import contextmanager
@@ -12,6 +12,7 @@ import resource
 from pathlib import Path
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -132,16 +133,32 @@ def patch_policy(client, revision, policies):
 
 
 @contextmanager
-def helper_with_zero_nice_limit(binary, service_uid, service_gid):
-    """Start the helper with a constrained caller limit, then restore this harness."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NICE)
-    resource.setrlimit(resource.RLIMIT_NICE, (0, hard))
+def daemon_with_caps(binary, listener, service_uid, service_gid, state, runtime_dir):
+    """Launch the daemon with the capability bounding set it needs for cross-user ops."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.dup2(listener.fileno(), 3, inheritable=True)
+            os.set_inheritable(3, True)
+            os.setgid(service_gid)
+            os.setuid(service_uid)
+            environment = dict(os.environ, LISTEN_PID=str(os.getpid()), LISTEN_FDS="1")
+            arguments = [str(binary), "--systemd-socket", "--enrollment-group", "processlasso-users",
+                         "--state", str(state), "--runtime-state-dir", str(runtime_dir)]
+            os.execvpe("setpriv", [
+                "setpriv", "--bounding-set=-all,+sys_nice,+sys_admin,+kill",
+                "--no-new-privs",
+            ] + arguments, environment)
+        except OSError as err:
+            print(f"Activation fixture could not execute daemon: {err}", file=sys.stderr)
+        finally:
+            os._exit(125)
     try:
-        with activation.helper_on_socket(binary, service_uid, service_gid) as helper_pid:
-            resource.setrlimit(resource.RLIMIT_NICE, (soft, hard))
-            yield helper_pid
+        yield pid
     finally:
-        resource.setrlimit(resource.RLIMIT_NICE, (soft, hard))
+        if os.waitpid(pid, os.WNOHANG)[0] == 0:
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
 
 
 def command_target(target, command):
@@ -182,7 +199,7 @@ def check_probalance(daemon, listener, service, service_gid, users_gid, settings
         nice_target(outsider, service_gid, name, initial, 20, controllable_load=True)
         as (foreign, foreign_tids),
     ):
-        with activation.daemon_on_socket(
+        with daemon_with_caps(
             daemon, listener, service, service_gid, settings, runtime_dir,
         ):
             revision = patch(alice, service_gid, 5, {
@@ -224,7 +241,7 @@ def check_probalance(daemon, listener, service, service_gid, users_gid, settings
             assert nice_values(tids) == [11, 11]
 
         # The pending rollback survives while the original tasks and settings stay live.
-        with activation.daemon_on_socket(
+        with daemon_with_caps(
             daemon, listener, service, service_gid, settings, runtime_dir,
         ):
             wait_for_plan(alice, service_gid, first.pid, LaunchNice("absolute", 6), revision)
@@ -247,7 +264,7 @@ def check_probalance(daemon, listener, service, service_gid, users_gid, settings
             assert nice_values(foreign_tids) == initial
 
 
-def check(binary, helper):
+def check(binary):
     activation.require_private_pid_namespace()
     _, hard = resource.getrlimit(resource.RLIMIT_NICE)
     if hard != resource.RLIM_INFINITY and hard < 20:
@@ -258,11 +275,8 @@ def check(binary, helper):
         directory = Path(root)
         directory.chmod(0o755)
         daemon = directory / "processlasso-daemon"
-        helper_binary = directory / "processlasso-privileged"
         shutil.copyfile(binary, daemon)
         daemon.chmod(0o755)
-        shutil.copyfile(helper, helper_binary)
-        helper_binary.chmod(0o755)
         with activation.synthetic_accounts(directory, service, alice, bob, outsider, service_gid, users_gid):
             activation.SOCKET.parent.mkdir(mode=0o755)
             durable = directory / "durable"
@@ -273,7 +287,6 @@ def check(binary, helper):
                 os.chown(private, service, service_gid)
             settings = durable / "settings.json"
             with (
-                helper_with_zero_nice_limit(helper_binary, service, service_gid) as helper_pid,
                 nice_target(alice, service_gid, "pll-auto-nice", [0, 2], 20) as (target, tids),
                 nice_target(bob, users_gid, "pll-auto-nice", [0, 2], 20) as (_, bob_tids),
                 nice_target(alice, service_gid, "pll-auto-nice", [2, 3], 0) as (_, denied_tids),
@@ -283,10 +296,9 @@ def check(binary, helper):
                 os.chown(activation.SOCKET, 0, users_gid)
                 activation.SOCKET.chmod(0o666)
                 listener.listen(8)
-                assert resource.prlimit(helper_pid, resource.RLIMIT_NICE)[0] == 0
                 initial = [0, 2]
                 denied_initial = [2, 3]
-                with activation.daemon_on_socket(
+                with daemon_with_caps(
                     daemon, listener, service, service_gid, settings, runtime_dir,
                 ):
                     revision = activation.perform_as(alice, service_gid, lambda client: client.patch_settings(
@@ -305,7 +317,7 @@ def check(binary, helper):
                         "automatic nice wrote a target whose baseline cannot be restored"
                     )
                 # Reconciliation after restart must keep the same offset, not add it again.
-                with activation.daemon_on_socket(
+                with daemon_with_caps(
                     daemon, listener, service, service_gid, settings, runtime_dir,
                 ):
                     wait_for_plan(alice, service_gid, target.pid, LaunchNice("offset", 4), revision)
@@ -360,4 +372,4 @@ def check(binary, helper):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True))
+    check(Path(sys.argv[1]).resolve(strict=True))

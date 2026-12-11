@@ -2,7 +2,7 @@
 
 Run from the repository root as a regular user with subordinate UID/GID mappings:
     PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
-        python tests/daemon_auto_affinity_smoke.py DAEMON HELPER
+        python tests/daemon_auto_affinity_smoke.py DAEMON
 """
 
 from contextlib import contextmanager
@@ -108,7 +108,7 @@ for command in sys.stdin:
         target.wait(timeout=4)
 
 
-def check(binary, helper):
+def check(binary):
     activation.require_private_pid_namespace()
     allowed = os.sched_getaffinity(0)
     if len(allowed) < 3:
@@ -126,11 +126,8 @@ def check(binary, helper):
         directory = Path(root)
         directory.chmod(0o755)
         daemon = directory / "processlasso-daemon"
-        helper_binary = directory / "processlasso-privileged"
         shutil.copyfile(binary, daemon)
         daemon.chmod(0o755)
-        shutil.copyfile(helper, helper_binary)
-        helper_binary.chmod(0o755)
         with activation.synthetic_accounts(directory, service, alice, bob, outsider, service_gid, users_gid):
             activation.SOCKET.parent.mkdir(mode=0o755)
             durable = directory / "durable"
@@ -141,7 +138,6 @@ def check(binary, helper):
                 os.chown(private, service, service_gid)
             settings = durable / "settings.json"
             with (
-                activation.helper_on_socket(helper_binary, service, service_gid),
                 affinity_target(alice, service_gid, "pll-affinity", initial) as (target, tids),
                 affinity_target(bob, users_gid, "pll-aff-game", initial) as (game_target, game_tids),
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
@@ -150,7 +146,7 @@ def check(binary, helper):
                 os.chown(activation.SOCKET, 0, users_gid)
                 activation.SOCKET.chmod(0o666)
                 listener.listen(8)
-                with activation.daemon_on_socket(
+                with activation.daemon_with_caps(
                     daemon, listener, service, service_gid, settings, runtime_dir,
                 ):
                     revision = activation.perform_as(alice, service_gid, lambda client: client.patch_settings(
@@ -165,7 +161,7 @@ def check(binary, helper):
                     assert ledger.is_file(), "automatic affinity ownership ledger was not written"
 
                 # The active policy and target remain while a fresh daemon reconciles its ledger.
-                with activation.daemon_on_socket(
+                with activation.daemon_with_caps(
                     daemon, listener, service, service_gid, settings, runtime_dir,
                 ):
                     wait_for_plan(alice, service_gid, target.pid, "always", revision)
@@ -251,4 +247,4 @@ def check(binary, helper):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True))
+    check(Path(sys.argv[1]).resolve(strict=True))

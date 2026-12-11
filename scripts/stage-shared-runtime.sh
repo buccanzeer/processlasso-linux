@@ -9,7 +9,7 @@ fi
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 binary_dir=$(realpath -e -- "$2")
-for binary in processlasso-daemon processlasso-privileged; do
+for binary in processlasso-daemon; do
     if [[ ! -f "$binary_dir/$binary" || ! -x "$binary_dir/$binary" ]]; then
         printf 'Missing built executable: %s/%s\n' "$binary_dir" "$binary" >&2
         exit 1
@@ -30,7 +30,7 @@ units_dir="$package_root/usr/local/lib/systemd/system"
 sysusers_dir="$package_root/usr/local/lib/sysusers.d"
 desktop_dir="$package_root/usr/local/share/applications"
 install -d -m 0755 -- "$libexec" "$client_dir/gui" "$bin_dir" "$units_dir" "$sysusers_dir" "$desktop_dir"
-install -m 0755 -t "$libexec" -- "$binary_dir/processlasso-daemon" "$binary_dir/processlasso-privileged"
+install -m 0755 -t "$libexec" -- "$binary_dir/processlasso-daemon"
 # Stage only the desktop, launcher, migration tools and their shared dependencies.
 client_modules=(
     app_identity.py config.py cpu_tools.py daemon_client.py daemon_launch.py feature_flags.py
@@ -44,12 +44,8 @@ for module in "${client_modules[@]}"; do
     install -m 0644 -- "$source_dir/$module" "$client_dir/$module"
 done
 
-for kind in daemon scheduler; do
-    for type in service socket; do
-        unit="processlasso-linux-$kind.$type"
-        install -m 0644 -- "$source_dir/scripts/systemd/$unit" "$units_dir/$unit"
-    done
-done
+install -m 0644 -- "$source_dir/scripts/systemd/processlasso-linux-daemon.service" "$units_dir/processlasso-linux-daemon.service"
+install -m 0644 -- "$source_dir/scripts/systemd/processlasso-linux-daemon.socket" "$units_dir/processlasso-linux-daemon.socket"
 install -m 0644 -- "$source_dir/scripts/systemd/processlasso-linux.conf" "$sysusers_dir/processlasso-linux.conf"
 
 cat > "$bin_dir/processlasso-linux" <<'EOF'
