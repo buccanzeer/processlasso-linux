@@ -135,6 +135,14 @@ class Host:
         finally:
             os.close(directory)
 
+    def legacy_launcher(self, home, alias):
+        """Read an account launcher; adapters may recognize additional verified routes."""
+        return self.legacy_entry(home, '.local/bin/' + alias)
+
+    def legacy_command(self, home, value):
+        """Accept only global desktop entrypoints; adapters retain explicit route ownership."""
+        return re.fullmatch(r'/usr/local/bin/(processlasso-linux|processlasso|process-lasso)( --minimized)?', value) is not None
+
     def legacy(self):
         """Reject known live legacy backends and configured entrypoints that bypass global launchers."""
         for process in Path('/proc').iterdir():
@@ -159,7 +167,7 @@ class Host:
         for home in homes:
             for alias in COMMANDS:
                 path = home / '.local/bin' / alias
-                text = self.legacy_entry(home, '.local/bin/' + alias)
+                text = self.legacy_launcher(home, alias)
                 if text is None:
                     continue
                 if not re.fullmatch(r'#!/(?:bin/bash|usr/bin/env bash)\nexec [\"]?/usr/local/bin/' + re.escape(alias) + r'[\"]? \"\$@\"\n?', text):
@@ -172,7 +180,7 @@ class Host:
                     if text is None:
                         continue
                     commands = [line[len(key):].strip() for line in text.splitlines() if line.startswith(key)]
-                    if not commands or any(not re.fullmatch(r'/usr/local/bin/(processlasso-linux|processlasso|process-lasso)( --minimized)?', value) for value in commands):
+                    if not commands or any(not self.legacy_command(home, value) for value in commands):
                         raise RuntimeError(f'Direct/unknown legacy entrypoint bypasses shared launchers: {path}')
 
     def validate_identity(self):

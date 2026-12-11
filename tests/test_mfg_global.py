@@ -88,10 +88,10 @@ class GlobalMfgTests(unittest.TestCase):
         with self.eligible() as download:
             self.assertTrue(prepare_launch('uuid',[str(self.exe)],{},**self.kwargs).automatic)
 
-    def test_automatic_cuda_explicit_only_and_inherited_policy(self):
+    def test_automatic_cuda_default_and_inherited_policy(self):
         """Check automatic plans copy inherited launch variables (PLL-MAIN-001).
 
-        CUDA bridge flags require explicit input; inherited values, the input
+        CUDA defaults on for MFG; explicit values, the input
         mapping, and the process environment retain their original values.
         The returned plan snapshots the mapping and exposes it read-only.
         """
@@ -105,7 +105,9 @@ class GlobalMfgTests(unittest.TestCase):
                 process_environment = dict(os.environ)
                 plan = prepare_launch('uuid',[str(self.exe)],environment,**self.kwargs)
                 self.assertTrue(plan.automatic)
-                self.assertEqual(dict(plan.environment),dict(original,WINEDLLOVERRIDES='foo=b;dxgi=n,b'))
+                expected = dict(original,WINEDLLOVERRIDES='foo=b;dxgi=n,b')
+                expected['PROTON_NVIDIA_NVCUDA'] = '1' if value is None else value
+                self.assertEqual(dict(plan.environment),expected)
                 self.assertEqual(environment,original)
                 self.assertEqual(dict(os.environ),process_environment)
                 environment['UNCHANGED'] = 'later'
@@ -144,7 +146,7 @@ class GlobalMfgTests(unittest.TestCase):
         response = shared_launch({'wrappers':['mangohud']}, token='token')
         with self.eligible(ready=True):
             plan = prepare_launch('uuid',[str(self.exe)],{},**self.kwargs)
-        self.assertNotIn('PROTON_NVIDIA_NVCUDA',plan.environment)
+        self.assertEqual(plan.environment['PROTON_NVIDIA_NVCUDA'],'1')
         for mode in ('disabled','ineligible','fallback'):
             def prepare(*args,**kwargs):
                 """Return the prepared plan only for a simulated safe acquisition fallback."""

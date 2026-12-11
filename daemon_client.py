@@ -5,8 +5,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import socket
+import stat
 import struct
 
 
@@ -14,6 +16,32 @@ SOCKET_PATH = Path("/run/processlasso-linux/daemon.sock")
 PROTOCOL_VERSION = 1
 MAX_MESSAGE_BYTES = 1024 * 1024
 _PEER_CREDENTIALS = struct.Struct("3i")
+
+
+def _is_namespaced_system_listener(path, peer_pid, peer_uid):
+    """Recognize the packaged systemd socket when host root has no mapped UID."""
+    # The streaming Steam view keeps the host PID namespace, so systemd is PID 1.
+    # An arbitrary unmapped peer has the same overflow UID but a different PID.
+    if path != SOCKET_PATH or peer_pid != 1:
+        return False
+    try:
+        overflow_uid = int(Path("/proc/sys/kernel/overflowuid").read_text(encoding="ascii"))
+        if peer_uid != overflow_uid or peer_uid == os.geteuid():
+            return False
+        uid_map = Path("/proc/self/uid_map").read_text(encoding="ascii")
+        ranges = [tuple(map(int, line.split())) for line in uid_map.splitlines()]
+        if not ranges or any(inside <= 0 or outside <= 0 or count <= 0
+                             for inside, outside, count in ranges):
+            return False
+        for directory in reversed(path.parents):
+            node = directory.lstat()
+            if not stat.S_ISDIR(node.st_mode) or node.st_uid != overflow_uid or node.st_mode & 0o022:
+                return False
+        endpoint = path.lstat()
+    except (OSError, ValueError):
+        return False
+    return (stat.S_ISSOCK(endpoint.st_mode) and endpoint.st_uid == overflow_uid
+            and stat.S_IMODE(endpoint.st_mode) == 0o660)
 
 
 def _nonnegative_number(value):
@@ -358,8 +386,11 @@ class DaemonClient:
             connection.connect(str(self._path))
             credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
                                                 _PEER_CREDENTIALS.size)
-            _, uid, _ = _PEER_CREDENTIALS.unpack(credentials)
-            if uid != self._server_uid:
+            pid, uid, _ = _PEER_CREDENTIALS.unpack(credentials)
+            if uid != self._server_uid and not (
+                self._server_uid == 0
+                and _is_namespaced_system_listener(Path(self._path), pid, uid)
+            ):
                 raise PermissionError("Unexpected Process Lasso daemon UID")
             connection.sendall(request + b"\n")
             with connection.makefile("rb") as reader:

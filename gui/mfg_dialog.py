@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from mfg_deployment import plan_deployment, select_dll_name
+from mfg_deployment import plan_deployment, select_dll_name, validate_deployment_method
 from mfg_discovery import discover_executables
 from mfg_game import get_game_settings, update_game_settings
 from mfg_pe import SUPPORTED_NAMES
@@ -54,12 +54,13 @@ class MfgSetupDialog(QDialog):
 
     Explicit Enabled validates its executable and runtime in a worker. Inherited
     and Disabled modes can be saved without a runtime; optional inherited hints
-    validate their executable without installation. Cancellation invalidates
-    pending worker results.
+    validate their executable without installation. Each mode saves the selected
+    deployment method, which defaults to Symbolic link for existing profiles
+    (PLL-MFG-010). Cancellation invalidates pending worker results.
     """
 
     def __init__(self, profile: dict, session_argvs=(), parent=None, config_path=None):
-        """Snapshot the profile, load UUID settings, and start background discovery."""
+        """Load profile settings, including the selected deployment method, and discovery state."""
         super().__init__(parent)
         self._profile = deepcopy(profile)
         self._session_argvs = tuple(tuple(argv) for argv in session_argvs)
@@ -114,6 +115,11 @@ class MfgSetupDialog(QDialog):
             self.proxy.addItem(name, name)
         form.addWidget(QLabel("Proxy DLL override"), 2, 0)
         form.addWidget(self.proxy, 2, 1)
+        self.deployment_method = QComboBox()
+        self.deployment_method.addItem("Symbolic link", "symlink")
+        self.deployment_method.addItem("Copy file", "copy")
+        form.addWidget(QLabel("DLL deployment"), 3, 0)
+        form.addWidget(self.deployment_method, 3, 1)
         layout.addWidget(form_panel)
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -128,6 +134,8 @@ class MfgSetupDialog(QDialog):
         self._load_error = None
         try:
             saved = get_game_settings(self._profile['id'], config_path=config_path)
+            method = validate_deployment_method(saved.get('deployment_method','symlink'))
+            self.deployment_method.setCurrentIndex(self.deployment_method.findData(method))
             state = saved.get('enabled')
             self.mode.setCurrentIndex(1 if state is True else 2 if state is False else 0)
             if saved.get('executable'):
@@ -173,7 +181,7 @@ class MfgSetupDialog(QDialog):
     def _set_busy(self, busy):
         """Disable draft controls during work while leaving Cancel available."""
         self._busy = busy
-        for widget in (self.mode, self.executable, self.proxy,
+        for widget in (self.mode, self.executable, self.proxy, self.deployment_method,
                        self.detect_button, self.browse_button):
             widget.setEnabled(not busy)
         self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(
@@ -215,25 +223,27 @@ class MfgSetupDialog(QDialog):
         self._proxy_edited = True
 
     def _selection(self):
-        """Return the selected three-state mode, executable, and optional DLL override."""
+        """Return mode, executable, proxy override, and deployment method (PLL-MFG-010)."""
         return {'enabled': self.mode.currentData(),
                 'executable': self.executable.currentData(),
-                'dll_name': self.proxy.currentData()}
+                'dll_name': self.proxy.currentData(),
+                'deployment_method': self.deployment_method.currentData()}
 
     def _save(self):
         """Save inherited/disabled overrides or validate explicit enabled settings.
 
         Inherited mode optionally validates an explicitly selected executable,
         while explicit Enabled also installs or verifies the runtime (MFG global).
+        Every mode persists the selected deployment method (PLL-MFG-010).
         """
         if self._busy or self._closed or self._load_error is not None:
             return
         settings = self._selection()
         if settings['enabled'] is False:
-            self._persist({'enabled': False})
+            self._persist({'enabled': False, 'deployment_method': settings['deployment_method']})
             return
         if settings['enabled'] is None:
-            inherited = {'enabled': None}
+            inherited = {'enabled': None, 'deployment_method': settings['deployment_method']}
             if self._proxy_edited:
                 inherited['dll_name'] = settings['dll_name']
             if not self._path_edited or not settings['executable']:
@@ -253,7 +263,7 @@ class MfgSetupDialog(QDialog):
         def prepare():
             """Install/verify the runtime and return the validated captured selection."""
             dll = ensure_runtime()
-            plan = plan_deployment(settings['executable'], dll, settings['dll_name'])
+            plan = plan_deployment(settings['executable'], dll, settings['dll_name'], settings['deployment_method'])
             return settings, dict(settings, executable=str(plan.executable))
         self._start('save', prepare)
 

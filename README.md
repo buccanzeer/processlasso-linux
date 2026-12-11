@@ -27,6 +27,8 @@ for verification and recovery details.
 When upgrading from the old per-user backend, let managed games finish, quit the old desktops,
 and stop their user services before installing. Import saved settings explicitly through
 [the settings migration command](docs/shared-runtime.md#import-an-existing-accounts-settings).
+The [workstation guide](docs/workstation-shared-cutover.md) covers the separate two-account
+Steam handoff.
 
 ## Desktop
 

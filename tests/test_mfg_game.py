@@ -139,10 +139,10 @@ class MfgTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_profile(catalog,'Game',[],{})
 
-    def test_required_cuda_explicit_only_and_inherited_policy(self):
+    def test_required_cuda_default_and_inherited_policy(self):
         """Check required plans copy inherited launch variables (PLL-MAIN-001).
 
-        CUDA bridge flags require explicit input; inherited values, the input
+        CUDA defaults on for MFG; explicit values, the input
         mapping, and the process environment retain their original values.
         The prepared plan snapshots the mapping and exposes it read-only.
         """
@@ -157,7 +157,9 @@ class MfgTests(unittest.TestCase):
             with self.subTest(value=value),patch.dict(os.environ,{'PROTON_NVIDIA_NVCUDA':'parent-policy'}):
                 process_environment = dict(os.environ)
                 plan = prepare_launch('uuid',[],environment,config_path=config,catalog_path=catalog,dll_path=self.dll)
-                self.assertEqual(dict(plan.environment),dict(original,WINEDLLOVERRIDES='foo=b;version=n,b'))
+                expected = dict(original,WINEDLLOVERRIDES='foo=b;version=n,b')
+                expected['PROTON_NVIDIA_NVCUDA'] = '1' if value is None else value
+                self.assertEqual(dict(plan.environment),expected)
                 self.assertEqual(environment,original)
                 self.assertEqual(dict(os.environ),process_environment)
                 environment['UNCHANGED'] = 'later'
