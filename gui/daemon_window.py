@@ -157,7 +157,19 @@ class DaemonWindow(QMainWindow):
         return panel
 
     @staticmethod
-    def _set_rows(table, rows):
+    def _set_rows(table, rows, selected_pids=None):
+        """Refresh table rows while preserving selection and scroll position."""
+        # Capture current selection and scroll before any mutation.
+        sel = selected_pids
+        if sel is None:
+            sel = sorted(
+                item.data(Qt.ItemDataRole.DisplayRole)
+                for item in table.selectedItems()
+                if item.column() == 0
+            )
+        scroll = table.verticalScrollBar().value()
+
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         table.setSortingEnabled(False)
         table.setRowCount(len(rows))
         for row, values in enumerate(rows):
@@ -168,6 +180,19 @@ class DaemonWindow(QMainWindow):
                     table.setItem(row, col, existing)
                 existing.setData(Qt.ItemDataRole.DisplayRole, value)
         table.setSortingEnabled(True)
+
+        # Restore scroll position.
+        table.verticalScrollBar().setValue(scroll)
+
+        # Restore selection by matching PID back to row.
+        if sel:
+            table.setSortingEnabled(False)
+            pids = list(sel)
+            for pid in pids:
+                it = table.findItems(pid, Qt.MatchFlag.MatchExactly, column=0)
+                if it:
+                    table.selectRow(it[0].row())
+            table.setSortingEnabled(True)
 
     def _connection_changed(self, status):
         self._connected = status == "connected"
