@@ -2,7 +2,7 @@
 
 Run from the repository root as a regular user with subordinate UID/GID mappings:
     PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
-        python tests/daemon_auto_io_smoke.py DAEMON
+        python tests/daemon_auto_io_smoke.py DAEMON HELPER
 """
 
 from contextlib import contextmanager
@@ -99,7 +99,7 @@ def wait_for_plan(uid, gid, pid, expected, revision=0):
     assert activation.perform_as(uid, gid, query) is True
 
 
-def check(binary):
+def check(binary, helper):
     activation.require_private_pid_namespace()
     service, alice, bob, outsider = activation.fixture_ids("/proc/self/uid_map", 4)
     service_gid, users_gid = activation.fixture_ids("/proc/self/gid_map", 2)
@@ -107,8 +107,11 @@ def check(binary):
         directory = Path(root)
         directory.chmod(0o755)
         daemon = directory / "processlasso-daemon"
+        helper_binary = directory / "processlasso-privileged"
         shutil.copyfile(binary, daemon)
         daemon.chmod(0o755)
+        shutil.copyfile(helper, helper_binary)
+        helper_binary.chmod(0o755)
         with activation.synthetic_accounts(directory, service, alice, bob, outsider, service_gid, users_gid):
             activation.SOCKET.parent.mkdir(mode=0o755)
             durable = directory / "durable"
@@ -119,6 +122,7 @@ def check(binary):
                 os.chown(private, service, service_gid)
             settings = durable / "settings.json"
             with (
+                activation.helper_on_socket(helper_binary, service, service_gid),
                 thread_target(alice, service_gid, "pll-auto-io", 2) as (target, tids),
                 thread_target(bob, users_gid, "pll-auto-io", 7) as (_, other_tids),
                 thread_target(outsider, service_gid, "pll-auto-io", 6) as (_, foreign_tids),
@@ -131,7 +135,7 @@ def check(binary):
                 initial = [(psutil.IOPRIO_CLASS_NONE, 0), (psutil.IOPRIO_CLASS_BE, 2)]
                 other_initial = [(psutil.IOPRIO_CLASS_NONE, 0), (psutil.IOPRIO_CLASS_BE, 7)]
                 foreign_initial = [(psutil.IOPRIO_CLASS_NONE, 0), (psutil.IOPRIO_CLASS_BE, 6)]
-                with activation.daemon_with_caps(
+                with activation.daemon_on_socket(
                     daemon, listener, service, service_gid, settings, runtime_dir,
                 ):
                     revision = activation.perform_as(alice, service_gid, lambda client: client.patch_settings(
@@ -169,7 +173,7 @@ def check(binary):
                     assert io_values(foreign_tids) == foreign_initial
 
                     # Keep the active idle target across restart, then remove it in the new daemon.
-                with activation.daemon_with_caps(
+                with activation.daemon_on_socket(
                     daemon, listener, service, service_gid, settings, runtime_dir,
                 ):
                     wait_for_plan(alice, service_gid, target.pid, (3, None))
@@ -228,4 +232,4 @@ def check(binary):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]).resolve(strict=True))
+    check(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True))

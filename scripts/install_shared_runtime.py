@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 
 PREFIX = 'processlasso-linux'
-UNITS = [f'{PREFIX}-daemon.{suffix}' for suffix in ('socket', 'service')]
+UNITS = [f'{PREFIX}-{kind}.{suffix}' for suffix in ('socket', 'service') for kind in ('daemon', 'scheduler')]
 SOCKETS = UNITS[:2]
 SERVICES = UNITS[2:]
 ALIASES = ('processlasso-linux', 'processlasso', 'process-lasso')
@@ -43,7 +43,7 @@ def allowed(path):
         return False
     parent, name = str(p.parent), p.name
     return ((parent == '/usr/local/bin' and name in COMMANDS)
-            or (parent == '/usr/local/libexec/processlasso-linux' and name == 'processlasso-daemon')
+            or (parent == '/usr/local/libexec/processlasso-linux' and name in ('processlasso-daemon', 'processlasso-privileged'))
             or (parent in ('/usr/local/lib/processlasso-linux', '/usr/local/lib/processlasso-linux/gui') and re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*\.py', name) is not None)
             or (parent == '/usr/local/lib/systemd/system' and name in UNITS)
             or path == '/usr/local/lib/sysusers.d/processlasso-linux.conf'
@@ -206,9 +206,10 @@ class Host:
     def verify(self, account):
         """Check managed socket ownership and authenticate a read-only request as an enrolled account."""
         self.validate_identity()
-        row = Path(f'/run/processlasso-linux/daemon.sock').lstat()
-        if not stat.S_ISSOCK(row.st_mode) or row.st_uid != 0 or row.st_gid != grp.getgrnam('processlasso-users').gr_gid or stat.S_IMODE(row.st_mode) != 0o660:
-            raise RuntimeError(f'Shared daemon socket ownership/mode mismatch')
+        for name, group in (('daemon', 'processlasso-users'), ('scheduler', 'processlasso-linux')):
+            row = Path(f'/run/processlasso-linux/{name}.sock').lstat()
+            if not stat.S_ISSOCK(row.st_mode) or row.st_uid != 0 or row.st_gid != grp.getgrnam(group).gr_gid or stat.S_IMODE(row.st_mode) != 0o660:
+                raise RuntimeError(f'Shared {name} socket ownership/mode mismatch')
         probe = "import socket,struct,json;s=socket.socket(socket.AF_UNIX);s.settimeout(5);s.connect('/run/processlasso-linux/daemon.sock');assert struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1]==0;s.sendall(b'{\"version\":1,\"type\":\"get\"}\\n');r=s.makefile('rb').readline(1048577);j=json.loads(r);assert isinstance(j,dict) and set(j)=={'version','type','revision','settings'} and type(j['version']) is int and j['version']==1 and j['type']=='snapshot' and type(j['revision']) is int and j['revision']>=0 and isinstance(j['settings'],dict),j"
         self.run('/usr/bin/runuser', '-u', account, '--', '/usr/bin/python3', '-c', probe)
 
@@ -431,7 +432,7 @@ class Installer:
         finally:
             os.close(fd)
         required = {'/usr/local/bin/' + name for name in COMMANDS} | {'/usr/local/lib/systemd/system/' + name for name in UNITS}
-        required |= {'/usr/local/libexec/processlasso-linux/processlasso-daemon', '/usr/local/lib/sysusers.d/processlasso-linux.conf'}
+        required |= {'/usr/local/libexec/processlasso-linux/processlasso-daemon', '/usr/local/libexec/processlasso-linux/processlasso-privileged', '/usr/local/lib/sysusers.d/processlasso-linux.conf'}
         if not required <= result.keys():
             raise RuntimeError('Incomplete shared runtime bundle')
         return result

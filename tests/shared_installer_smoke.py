@@ -84,6 +84,7 @@ class InstallerLifecycle(unittest.TestCase):
         names = {'/usr/local/bin/' + name for name in installer.COMMANDS}
         names |= {'/usr/local/lib/systemd/system/' + name for name in installer.UNITS}
         names |= {'/usr/local/libexec/processlasso-linux/processlasso-daemon',
+                  '/usr/local/libexec/processlasso-linux/processlasso-privileged',
                   '/usr/local/lib/sysusers.d/processlasso-linux.conf'}
         for name in names:
             path = self.stage / name.lstrip('/')

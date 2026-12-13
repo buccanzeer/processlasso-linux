@@ -391,6 +391,13 @@ unchanged. Restoration is conditional on the live value still matching the daemo
 and a later permissions or resource-limit change can defer restoration. The helper checks ownership
 and lifetimes before the numeric write and verifies the result afterward.
 
+When a saved nice value appears but the current value stays unchanged, inspect
+`grep '^Max nice priority' /proc/PID/limits` and the daemon journal. The minimum soft limit
+for the assignment and restoration is `20 - min(original, target)`. For example, changing
+`-4` to `15` requires a soft limit of at least `24`. An administrator managing the account's
+login or service limits can grant that value to the affected workload. Existing processes retain
+their inherited limits, so verify the soft limit on a newly launched process.
+
 Each process row may also include `probalance_status`: `throttled` or `restoring`. The daemon projects
 these values only for an enrolled process leader whose current nice observation matches the same
 process lifetime's owned journal state, while automatic nice reconciliation remains available and
@@ -600,15 +607,17 @@ bash scripts/stage-shared-runtime.sh "$package_root" daemon/target/release
 The activation smoke check uses subordinate UID/GID mappings and private user, mount, and PID
 namespaces. The private process table keeps tests from applying policies to each other's fixtures. Run it as a regular user from the repository root. It checks root-owned socket activation,
 operation under the dedicated non-root service UID, daemon enrollment and socket group permissions,
-and state preservation across a daemon restart.
+and state preservation across a daemon restart. When given the helper binary, it also checks
+signals to disposable same-account processes and rejects stale, foreign, and unenrolled actions.
 
 ```sh
 PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
-    python tests/daemon_activation_smoke.py daemon/target/release/processlasso-daemon
+    python tests/daemon_activation_smoke.py daemon/target/release/processlasso-daemon \
+    daemon/target/release/processlasso-privileged
 ```
 
 Use the same namespace flags to run the automatic policy fixtures in `tests/daemon_auto_affinity_smoke.py`,
-`tests/daemon_auto_io_smoke.py`, and `tests/daemon_auto_nice_smoke.py` with the daemon binary.
+`tests/daemon_auto_io_smoke.py`, and `tests/daemon_auto_nice_smoke.py` with the daemon and helper binaries.
 The niceness fixture needs an inherited hard `RLIMIT_NICE` of at least 20. Its ProBalance scenario
 checks two enrolled accounts, excludes an unenrolled account, applies and edits saved nice rules under
 temporary demand, and verifies game and manual ownership. It also checks cooldown restoration across a
@@ -627,7 +636,8 @@ owner, and lifetime combinations. Replace the final argument with the render nod
 
 ```sh
 PYTHONPATH=. unshare --map-root-user --map-subids --mount --propagation private --pid --fork --mount-proc \
-    python tests/daemon_drm_smoke.py daemon/target/release/processlasso-daemon /dev/dri/renderD129
+    python tests/daemon_drm_smoke.py daemon/target/release/processlasso-daemon \
+    daemon/target/release/processlasso-privileged /dev/dri/renderD129
 ```
 
 ## Developer checks
