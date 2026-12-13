@@ -98,15 +98,18 @@ exec(compile(_data, __file__, 'exec'), globals())
     return hashlib.sha256(historical).hexdigest()
 
 
-def shim(name, digest):
+def shim(name, digest, *, legacy_argv0=False):
     """Build a WS1 bridge that requires the marker and forwards only shared code.
 
     ``name`` and ``digest`` identify the supported module and its archival original.
     The returned bytes validate the shared marker and load the fixed shared package
-    for either direct execution or import (PLL-SHARED-ONLY).
+    for either direct execution or import (PLL-SHARED-ONLY). The desktop advertises
+    its full process name in argv[0] for exact-name rules. ``legacy_argv0`` reproduces
+    earlier bridge bytes for upgrades.
     """
     if name not in MODULES or not re.fullmatch('[0-9a-f]{64}', digest):
         raise ValueError('Invalid compatibility shim identity')
+    argv0 = 'processlasso-linux' if name == 'main.py' and not legacy_argv0 else '/usr/bin/python3'
     # Preserve the audited namespace marker contract for Steam account namespaces.
     validation = """#!/usr/bin/env python3
 \"\"\"Workstation shared-mode compatibility bridge (WS1).\"\"\"
@@ -133,7 +136,7 @@ finally:
     _os.close(_fd)
 _source = '/usr/local/lib/processlasso-linux/{name}'
 if __name__ == '__main__':
-    _os.execv('/usr/bin/python3', ['/usr/bin/python3', _source, *_sys.argv[1:]])
+    _os.execv('/usr/bin/python3', [{argv0!r}, _source, *_sys.argv[1:]])
 __file__ = _source
 _sys.path.insert(0, '/usr/local/lib/processlasso-linux')
 _fd = _os.open(_source, _os.O_RDONLY | _os.O_NOFOLLOW | _os.O_NONBLOCK)
@@ -220,7 +223,8 @@ try:
         digest = hashlib.sha256(saved).hexdigest()
         expected = shim(name, digest)
         historical = {previous_bridge_digest(name, digest, namespace_marker=value) for value in (False, True)}
-        recognized = data == expected or hashlib.sha256(data).hexdigest() in historical
+        recognized = (data in (expected, shim(name, digest, legacy_argv0=True))
+                      or hashlib.sha256(data).hexdigest() in historical)
         if has_backup and data != saved and not recognized:
             raise RuntimeError('Compatibility source changed: ' + name)
         if (operation == 'verify' and data != expected

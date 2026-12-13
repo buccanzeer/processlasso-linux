@@ -35,6 +35,13 @@ session to receive the supplementary socket-group membership. Verify managed pac
 socket ownership, and an authenticated read-only request as the installed account with
 `bash install-shared.sh --verify`. Re-run `bash install-shared.sh` to build and install an update.
 
+On the managed two-account workstation, use `bash scripts/install-workstation-shared.sh` to
+install or update the shared package and the account bridges. When the shared daemon and scheduler
+helper are already installed, `bash scripts/install-workstation-shared.sh --repair-bridges`
+refreshes only the workstation launch routes. Restart each desktop from its own session so the
+daemon can match the full `processlasso-linux` name, then run the workstation script with
+`--verify`. Its `--rollback` option restores the prior managed package generation.
+
 Use `bash install-shared.sh --rollback` to restore the saved prior package generation, or to undo
 an incomplete first installation. Use `bash install-shared.sh --uninstall` to remove the managed
 package. Uninstall preserves account settings, runtime ledgers, and the service identity that

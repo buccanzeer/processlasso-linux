@@ -57,6 +57,18 @@ class BridgeTests(unittest.TestCase):
             self.assertNotEqual((self.runtime / name).read_bytes(), original)
             self.assertEqual((self.runtime / ('.pll-original-' + name)).read_bytes(), original)
 
+    def test_upgrade_shared_only_desktop_bridge(self):
+        """Accept the old desktop bridge and install the canonical process name."""
+        self.worker('install')
+        path = self.runtime / 'main.py'
+        current = path.read_bytes()
+        old = current.replace(b"['processlasso-linux', _source", b"['/usr/bin/python3', _source")
+        self.assertNotEqual(old, current)
+        path.write_bytes(old)
+        self.worker('verify-compatible')
+        self.worker('install')
+        self.assertEqual(path.read_bytes(), current)
+
     def test_upgrade_previous_bridges_with_marker_present(self):
         self.worker('install')
         for name, original in self.original.items():
@@ -149,7 +161,7 @@ class BridgeTests(unittest.TestCase):
         with mock.patch('os.fstat', side_effect=root_marker), mock.patch('os.execv', side_effect=SystemExit) as execute, mock.patch.object(sys, 'argv', ['legacy.py', '--', 'game', 'arg space']):
             with self.assertRaises(SystemExit):
                 exec(code, {'__name__': '__main__', '__file__': str(self.runtime / 'main.py')})
-        execute.assert_called_once_with('/usr/bin/python3', ['/usr/bin/python3', '/usr/local/lib/processlasso-linux/main.py', '--', 'game', 'arg space'])
+        execute.assert_called_once_with('/usr/bin/python3', ['processlasso-linux', '/usr/local/lib/processlasso-linux/main.py', '--', 'game', 'arg space'])
 
     def test_shared_import_uses_only_fixed_package(self):
         """Preserve imports and argv while executing only shared source (PLL-SHARED-ONLY)."""
