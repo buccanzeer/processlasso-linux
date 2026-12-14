@@ -245,6 +245,15 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(row["Nice Always"], 0)
         self.assertEqual(row["Status"], "⏸ Throttled")
 
+    def test_process_column_order_puts_status_last_and_metrics_after_owner(self):
+        table = self.window.processes
+        self.assertEqual(
+            [table.horizontalHeaderItem(col).text().replace("\n", " ")
+             for col in range(table.columnCount())],
+            ["PID", "Process", "Owner", "CPU %", "RAM MiB", "GPU %", "GPU memory MiB",
+             "Affinity Current", "Affinity Always", "Nice Current", "Nice Always", "Status"],
+        )
+
     def test_renders_daemon_frames_and_resets_cpu_on_restart(self):
         process = DaemonProcess(
             54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5, 0.0,

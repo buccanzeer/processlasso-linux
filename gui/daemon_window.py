@@ -56,20 +56,21 @@ class DaemonWindow(QMainWindow):
         self.cpu = CpuHistoryWidget()
         self.resources = ResourceSummaryWidget()
         self.processes = self._table(
-            "PID", "Process", "Owner", "Status", "Affinity\nCurrent", "Affinity\nAlways",
-            "Nice\nCurrent", "Nice\nAlways", "CPU %", "RAM MiB", "GPU %", "GPU memory MiB",
+            "PID", "Process", "Owner", "CPU %", "RAM MiB", "GPU %", "GPU memory MiB",
+            "Affinity\nCurrent", "Affinity\nAlways",
+            "Nice\nCurrent", "Nice\nAlways", "Status",
         )
         self.processes.horizontalHeader().resizeSections(QHeaderView.ResizeMode.ResizeToContents)
         self.processes.setColumnWidth(1, max(128, self.processes.columnWidth(1)))
-        self.processes.setColumnWidth(3, max(
-            self.processes.columnWidth(3),
+        self.processes.setColumnWidth(11, max(
+            self.processes.columnWidth(11),
             self.processes.fontMetrics().horizontalAdvance("🔥 Game · ⏸ Throttled") + 20,
         ))
         for column, tip in {
-            4: "CPU mask observed on the process leader.",
-            5: "Saved process-specific CPU affinity rule.",
-            6: "Nice priority observed on the process leader.",
-            7: "Saved absolute nice value or offset and bounds.",
+            7: "CPU mask observed on the process leader.",
+            8: "Saved process-specific CPU affinity rule.",
+            9: "Nice priority observed on the process leader.",
+            10: "Saved absolute nice value or offset and bounds.",
         }.items():
             self.processes.horizontalHeaderItem(column).setToolTip(tip)
         self.games = self._table("Game", "Owner UID", "Launcher PID")
@@ -246,12 +247,12 @@ class DaemonWindow(QMainWindow):
         self._set_rows(self.processes, [
             (
                 p.pid, p.name or p.comm, _owner_name(p.uids[0]),
-                self._process_badges(p),
-                p.current_affinity or "—", p.always_affinity or "—",
-                p.nice, self._nice_policy_value(p.always_nice),
                 round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1),
                 "—" if p.gpu_percent is None else round(p.gpu_percent, 1),
                 "—" if p.gpu_memory_used is None else round(p.gpu_memory_used / 2**20, 1),
+                p.current_affinity or "—", p.always_affinity or "—",
+                p.nice, self._nice_policy_value(p.always_nice),
+                self._process_badges(p),
             )
             for p in visible
         ])
