@@ -2,7 +2,10 @@
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import unittest
-from PyQt6.QtWidgets import QApplication
+from unittest.mock import patch
+from PyQt6.QtCore import QEvent
+from PyQt6.QtGui import QHelpEvent
+from PyQt6.QtWidgets import QApplication, QToolTip
 from gui.cpu_bars import CpuHistoryWidget, _LOAD
 from gui.resource_summary import ResourceSummaryWidget
 
@@ -30,15 +33,39 @@ class ResourceWidgetTests(unittest.TestCase):
         widget.update_cpu((0, None, 50, 120))
         self.app.processEvents()
         image = widget.viewport().grab().toImage()
-        # Measure the green fill in each quarter, independent of font and scale.
-        width = image.width() // 4
-        fills = [sum(image.pixelColor(x, y) == _LOAD
-                     for x in range(i * width, (i + 1) * width)
-                     for y in range(image.height())) for i in range(4)]
-        self.assertEqual(fills[:2], [0, 0])
-        self.assertGreater(fills[3], 0)
-        self.assertAlmostEqual(fills[2] / fills[3], 0.5, delta=0.02)
+        # Both bars rise from the same baseline, even across a gap in CPU IDs.
+        def filled_rows(column):
+            x = round(widget._cell(column).center().x() * image.devicePixelRatio())
+            return [y for y in range(image.height()) if image.pixelColor(x, y) == _LOAD]
+
+        self.assertFalse(filled_rows(0))
+        self.assertFalse(filled_rows(1))
+        half, full = filled_rows(2), filled_rows(3)
+        self.assertEqual(half[-1], full[-1])
+        self.assertAlmostEqual(len(half) / len(full), 0.5, delta=0.03)
         self.assertEqual(widget._history[-1], (0, None, 50, 100))
+
+    def test_32_cpus_fit_one_compact_row_with_details_on_hover(self):
+        widget = CpuHistoryWidget()
+        widget.show()
+        self.addCleanup(widget.close)
+        widget.update_cpu((None,) * 31 + (75,))
+        widget.update_cpu((None,) * 31 + (25,))
+        for width in (800, 360):
+            widget.resize(width, widget.height())
+            self.app.processEvents()
+            self.assertEqual(widget.horizontalScrollBar().maximum(), 0)
+            self.assertEqual(widget._visible, 32)
+            self.assertLessEqual(widget.height(), widget.fontMetrics().height() + 36)
+            pos = widget._cell(31).center()
+            event = QHelpEvent(QEvent.Type.ToolTip, pos, widget.viewport().mapToGlobal(pos))
+            with patch.object(QToolTip, "showText") as show:
+                QApplication.sendEvent(widget.viewport(), event)
+                text = show.call_args.args[1]
+            self.assertIn("CPU 31", text)
+            self.assertIn("25.0%", text)
+            self.assertIn("Average 50.0%", text)
+            self.assertIn("Peak 75.0%", text)
 
     def test_many_cpus_scroll_and_reflow_when_the_count_changes(self):
         widget = CpuHistoryWidget()
@@ -47,7 +74,7 @@ class ResourceWidgetTests(unittest.TestCase):
         self.addCleanup(widget.close)
         widget.update_cpu((None,) * 127 + (100,))
         self.app.processEvents()
-        bar = widget.verticalScrollBar()
+        bar = widget.horizontalScrollBar()
         self.assertGreater(bar.maximum(), 0)
         bar.setValue(bar.maximum())
         image = widget.viewport().grab().toImage()
