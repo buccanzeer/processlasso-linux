@@ -267,6 +267,13 @@ enum Request {
     },
     #[serde(rename = "get_runtime")]
     GetRuntime { version: u32 },
+    #[serde(rename = "get_threads")]
+    GetThreads {
+        version: u32,
+        instance: String,
+        pid: u32,
+        start_time_ticks: u64,
+    },
     #[serde(rename = "subscribe_runtime")]
     SubscribeRuntime { version: u32 },
     #[serde(rename = "register_game")]
@@ -359,6 +366,7 @@ fn connection(
             | Request::Subscribe { version, .. }
             | Request::Patch { version, .. }
             | Request::GetRuntime { version }
+            | Request::GetThreads { version, .. }
             | Request::SubscribeRuntime { version }
             | Request::RegisterGame { version, .. }
             | Request::SignalProcess { version, .. }
@@ -368,6 +376,20 @@ fn connection(
         };
         if version != 1 {
             stream.write_all(&error("unsupported_version", "protocol version must be 1"))?;
+            continue;
+        }
+        if let Request::GetThreads {
+            instance,
+            pid,
+            start_time_ticks,
+            ..
+        } = request
+        {
+            let identity = ProcessIdentity {
+                pid,
+                start_time_ticks,
+            };
+            stream.write_all(&runtime.thread_frame(&instance, identity))?;
             continue;
         }
         if let Request::RegisterGame {
@@ -602,6 +624,7 @@ fn connection(
                 return Ok(());
             }
             Request::GetRuntime { .. }
+            | Request::GetThreads { .. }
             | Request::SubscribeRuntime { .. }
             | Request::RegisterGame { .. }
             | Request::SignalProcess { .. }

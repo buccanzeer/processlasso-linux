@@ -229,6 +229,22 @@ class DaemonClientTests(unittest.TestCase):
             **identity, "type": "set_process_ionice", "class": 2, "level": 4,
         })
 
+    def test_thread_request_selects_lifetime_and_validates_task_metrics(self):
+        row = dict(tid=56, start_time_ticks=23, comm="render", cpu_seconds=1.25,
+                   nice=-5, affinity="0-2", ionice=[2, 4])
+        received = self.serve(response("threads", complete=False, threads=[row]))
+        result = self.client.get_threads("daemon", 42, 20)
+        self.assertEqual(received.get(timeout=2), dict(version=1, type="get_threads",
+                         instance="daemon", pid=42, start_time_ticks=20))
+        self.assertFalse(result.complete)
+        self.assertEqual(result.threads[0].ionice, (2, 4))
+        self.assertEqual(result.threads[0].cpu_seconds, 1.25)
+        for bad in ([row, row], [dict(row, tid=True)], [dict(row, cpu_seconds=-1)],
+                    [dict(row, ionice=[1, 8])], [dict(row, affinity=[])], [None]):
+            self.serve(response("threads", complete=True, threads=bad))
+            with self.assertRaises(DaemonProtocolError):
+                self.client.get_threads("daemon", 42, 20)
+
     def test_runtime_get_parses_process_identity_and_metrics(self):
         row = {"pid": 17, "parent_pid": 1, "start_time_ticks": 237, "comm": "demo",
                "uids": [1000, 1000, 1000, 1000], "nice": -1, "mem_rss": 4096,

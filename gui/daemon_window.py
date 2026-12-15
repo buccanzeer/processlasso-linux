@@ -1,9 +1,7 @@
 """Qt desktop for daemon-owned process, hardware, game and settings state."""
 
 from dataclasses import asdict
-from functools import lru_cache
 import os
-import pwd
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QIcon
@@ -18,16 +16,8 @@ from gui.daemon_settings import SharedSettingsEditor
 from gui.dialogs import IoNiceDialog
 from gui.games_page import GamesPage
 from gui.process_rule_actions import ProcessRuleActions
+from gui.process_tree import ProcessTree
 from gui.resource_summary import ResourceSummaryWidget
-
-
-@lru_cache(maxsize=256)
-def _owner_name(uid: int) -> str:
-    """Resolve a real UID for display, with a numeric fallback for unknown accounts."""
-    try:
-        return pwd.getpwuid(uid).pw_name
-    except (KeyError, OSError):
-        return str(uid)
 
 
 class DaemonWindow(QMainWindow):
@@ -42,7 +32,6 @@ class DaemonWindow(QMainWindow):
         self._runtime = None
         self._process_sample = None
         self._own_uid = os.getuid()
-        self._selected_processes = {}
         self._connected = False
         self._quitting = False
         self._tray = self._build_tray()
@@ -55,28 +44,12 @@ class DaemonWindow(QMainWindow):
         self.process_rules.status.connect(self._show_action_status)
         self.cpu = CpuHistoryWidget()
         self.resources = ResourceSummaryWidget()
-        self.processes = self._table(
-            "PID", "Process", "Owner", "CPU %", "RAM MiB", "GPU %", "GPU memory MiB",
-            "Affinity\nCurrent", "Affinity\nAlways",
-            "Nice\nCurrent", "Nice\nAlways", "Status",
-        )
-        self.processes.horizontalHeader().resizeSections(QHeaderView.ResizeMode.ResizeToContents)
-        self.processes.setColumnWidth(1, max(128, self.processes.columnWidth(1)))
-        self.processes.setColumnWidth(11, max(
-            self.processes.columnWidth(11),
-            self.processes.fontMetrics().horizontalAdvance("🔥 Game · ⏸ Throttled") + 20,
-        ))
-        for column, tip in {
-            7: "CPU mask observed on the process leader.",
-            8: "Saved process-specific CPU affinity rule.",
-            9: "Nice priority observed on the process leader.",
-            10: "Saved absolute nice value or offset and bounds.",
-        }.items():
-            self.processes.horizontalHeaderItem(column).setToolTip(tip)
+        self.processes = ProcessTree(self._bridge)
         self.games = self._table("Game", "Owner UID", "Launcher PID")
         self.settings = SharedSettingsEditor(self._bridge)
         self.account_settings = SharedSettingsEditor(self._bridge, scope="account")
-        self.processes.setToolTip("Right-click a process owned by your account for actions.")
+        self.processes.setToolTip("Double-click a process to show threads. "
+                                  "Right-click your own processes for actions.")
         self.processes.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.processes.customContextMenuRequested.connect(self._process_menu)
         self.hide_root = QCheckBox("Hide root processes")
@@ -213,9 +186,6 @@ class DaemonWindow(QMainWindow):
             self.cpu.clear_history()
         self._runtime = frame.instance
         self._process_sample = frame.processes
-        self._selected_processes = {
-            p.pid: p for p in frame.processes or () if self._own_uid != 0 and p.uids == (self._own_uid,) * 4
-        }
         self._show_processes()
         hardware = frame.hardware
         readings = hardware.cpu_percent if hardware else None
@@ -236,7 +206,7 @@ class DaemonWindow(QMainWindow):
         sample = self._process_sample
         if sample is None:
             self.process_status.setText("Process sample unavailable")
-            self._set_rows(self.processes, [])
+            self.processes.set_processes(self._runtime, [])
             return
 
         visible = [p for p in sample if p.uids[0] != 0] if self.hide_root.isChecked() else sample
@@ -244,43 +214,12 @@ class DaemonWindow(QMainWindow):
         if len(visible) != len(sample):
             count += f" of {len(sample)}"
         self.process_status.setText(f"{count} processes")
-        self._set_rows(self.processes, [
-            (
-                p.pid, p.name or p.comm, _owner_name(p.uids[0]),
-                round(p.cpu_percent, 1), round(p.mem_rss / 2**20, 1),
-                "—" if p.gpu_percent is None else round(p.gpu_percent, 1),
-                "—" if p.gpu_memory_used is None else round(p.gpu_memory_used / 2**20, 1),
-                p.current_affinity or "—", p.always_affinity or "—",
-                p.nice, self._nice_policy_value(p.always_nice),
-                self._process_badges(p),
-            )
-            for p in visible
-        ])
-
-    @staticmethod
-    def _process_badges(process):
-        """Show concurrent game and observed ProBalance states on the same row."""
-        badges = []
-        if process.in_game:
-            badges.append("🔥 Game")
-        if process.probalance_status in ("throttled", "restoring"):
-            badges.append("⏸ Throttled")
-        return " · ".join(badges) or "—"
-
-    @staticmethod
-    def _nice_policy_value(policy):
-        """Display the saved absolute value or offset and its limits."""
-        if policy is None:
-            return "—"
-        if policy.kind == "absolute":
-            return policy.value
-        return f"{policy.value:+d} [{policy.floor}, {policy.ceiling}]"
+        self.processes.set_processes(self._runtime, visible)
 
     def _process_menu(self, point):
-        row = self.processes.rowAt(point.y())
-        item = self.processes.item(row, 0) if row >= 0 else None
-        process = self._selected_processes.get(item.data(Qt.ItemDataRole.DisplayRole)) if item else None
-        if process is None or not self._connected:
+        process = self.processes.process_at(point)
+        if (not self._connected or process is None or self._own_uid == 0
+                or process.uids != (self._own_uid,) * 4):
             return
         # Capture the identity before opening modal menus; the table can refresh while they are open.
         instance = self._runtime

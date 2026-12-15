@@ -6,14 +6,16 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QObject, QPoint, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, Qt, pyqtSignal
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon
 
 from daemon_client import (
     DaemonGame, DaemonHardware, DaemonPolicy, DaemonProcess, DaemonScheduler, LaunchNice, RuntimeSnapshot,
-    SettingsConflict, SettingsSnapshot,
+    DaemonThread, SettingsConflict, SettingsSnapshot, ThreadSnapshot,
 )
-from gui.daemon_window import DaemonWindow, _owner_name
+from gui.daemon_window import DaemonWindow
+from gui.process_tree import _owner_name
 from gui.dialogs import IoNiceDialog
 import main
 
@@ -24,6 +26,7 @@ class FakeBridge(QObject):
     account_status_changed = pyqtSignal(str)
     settings_received = pyqtSignal(object)
     runtime_received = pyqtSignal(object)
+    threads_received = pyqtSignal(object, object)
     status_changed = pyqtSignal(str)
     settings_result = pyqtSignal(object)
     process_rules_result = pyqtSignal(object)
@@ -35,10 +38,14 @@ class FakeBridge(QObject):
         super().__init__()
         self.stopped = False
         self.requests = []
+        self.thread_targets = {}
         self.account_requests = []
         self.process_requests = []
         self.nice_requests = []
         self.control_requests = []
+
+    def refresh_threads(self, targets):
+        self.thread_targets = targets
 
     def start(self):
         self.status_changed.emit("connected")
@@ -228,7 +235,7 @@ class DaemonWindowTests(unittest.TestCase):
 
     def process_cells(self, row):
         table = self.window.processes
-        return {table.horizontalHeaderItem(col).text().replace("\n", " "): table.item(row, col).data(0)
+        return {table.headerItem().text(col).replace("\n", " "): table.topLevelItem(row).data(col, 0)
                 for col in range(table.columnCount())}
 
     def test_process_columns_separate_defaults_and_report_restoration(self):
@@ -248,7 +255,7 @@ class DaemonWindowTests(unittest.TestCase):
     def test_process_column_order_puts_status_last_and_metrics_after_owner(self):
         table = self.window.processes
         self.assertEqual(
-            [table.horizontalHeaderItem(col).text().replace("\n", " ")
+            [table.headerItem().text(col).replace("\n", " ")
              for col in range(table.columnCount())],
             ["PID", "Process", "Owner", "CPU %", "RAM MiB", "GPU %", "GPU memory MiB",
              "Affinity Current", "Affinity Always", "Nice Current", "Nice Always", "Status"],
@@ -282,7 +289,7 @@ class DaemonWindowTests(unittest.TestCase):
         self.bridge.runtime_received.emit(RuntimeSnapshot(
             "second", 1, 5, None, DaemonHardware((4.0,), None, None),
         ))
-        self.assertEqual(self.window.processes.rowCount(), 0)
+        self.assertEqual(self.window.processes.topLevelItemCount(), 0)
         self.assertIn("unavailable", self.window.process_status.text())
         self.assertEqual(self.window.cpu._history, [(4.0,)])
 
@@ -299,17 +306,17 @@ class DaemonWindowTests(unittest.TestCase):
 
         def owners_by_pid():
             table = self.window.processes
-            return {int(table.item(row, 0).text()): table.item(row, 2).text()
-                    for row in range(table.rowCount())}
+            return {int(table.topLevelItem(row).text(0)): table.topLevelItem(row).text(2)
+                    for row in range(table.topLevelItemCount())}
 
         _owner_name.cache_clear()
         self.addCleanup(_owner_name.cache_clear)
-        with mock.patch("gui.daemon_window.pwd.getpwuid", side_effect=get_user):
+        with mock.patch("gui.process_tree.pwd.getpwuid", side_effect=get_user):
             self.assertTrue(self.window.hide_root.isChecked())
             self.bridge.runtime_received.emit(RuntimeSnapshot(
                 "daemon", 1, 5, (root, player, unknown), DaemonHardware((4.0,), None, None),
             ))
-            self.assertEqual(self.window.processes.horizontalHeaderItem(2).text(), "Owner")
+            self.assertEqual(self.window.processes.headerItem().text(2), "Owner")
             self.assertEqual(owners_by_pid(), {15: "player", 33: "42002"})
             self.assertEqual(self.window.process_status.text(), "2 of 3 processes")
 
@@ -322,6 +329,96 @@ class DaemonWindowTests(unittest.TestCase):
             self.window.hide_root.setChecked(True)
             self.assertEqual(owners_by_pid(), {})
             self.assertEqual(self.window.process_status.text(), "0 of 1 processes")
+
+    def test_expand_threads_and_preserve_group_selection_and_sorting(self):
+        tree = self.window.processes
+        p = DaemonProcess(54, 430, 2, "worker", (1000,) * 4, 5, 64, 25.0)
+        other = DaemonProcess(70, 430, 2, "game", (1000,) * 4, 0, 64, 1.0)
+        self.bridge.runtime_received.emit(RuntimeSnapshot("d", 1, 1, (p, other)))
+        self.assertFalse(self.bridge.thread_targets)
+        parent = tree.topLevelItem(0)
+        pos = QPoint(130, tree.visualItemRect(parent).center().y())
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+        QTest.mouseDClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+        self.assertTrue(parent.isExpanded())
+        token, = self.bridge.thread_targets
+        self.assertEqual(self.bridge.thread_targets[token], ("d", 54, 430))
+        tree.hide()
+        self.assertFalse(self.bridge.thread_targets)
+        tree.show()
+        self.assertIn(token, self.bridge.thread_targets)
+
+        def sample(at, start, cpu):
+            self.bridge.threads_received.emit(token, ThreadSnapshot(at, (
+                DaemonThread(54, 430, "main", 0, 5, "0-7", None),
+                DaemonThread(67, start, "render", cpu, -3, "4-7", (2, 4)),
+            ), True))
+
+        sample(10, 500, 0.5)
+        self.assertEqual(parent.childCount(), 2)
+        child = parent.child(1)
+        self.assertEqual(child.text(1), "render")
+        self.assertEqual(child.text(3), "—")
+        self.assertEqual(child.text(7), "4-7")
+        self.assertEqual(child.data(9, 0), -3)
+        self.assertIn("2/4", child.text(11))
+        tree.setCurrentItem(child)
+        tree.sortItems(1, Qt.SortOrder.AscendingOrder)
+        self.bridge.runtime_received.emit(RuntimeSnapshot("d", 2, 1, (other, p)))
+        sample(12, 500, 1.0)
+        self.assertIs(tree.topLevelItem(1), parent)
+        self.assertTrue(parent.isExpanded())
+        self.assertIs(tree.currentItem(), child)
+        self.assertEqual(child.data(3, 0), 25.0)
+        self.assertEqual(self.window.process_status.text(), "2 processes")
+        sample(13, 501, 1.5)
+        self.assertEqual(parent.child(1).text(3), "—")
+        self.bridge.threads_received.emit(token, ThreadSnapshot(14, (
+            DaemonThread(54, 430, "main", 0, 5, "0-7", None),
+        ), True))
+        self.assertEqual(parent.childCount(), 1)
+        # Even the main thread, whose TID equals its parent's PID, has no process menu.
+        with mock.patch.object(self.window, "_own_uid", 1000), mock.patch.object(QMenu, "exec") as menu:
+            point = tree.visualItemRect(parent.child(0)).center()
+            self.assertIs(tree.itemAt(point), parent.child(0))
+            self.window._process_menu(point)
+            menu.assert_not_called()
+
+    def test_thread_replies_expire_on_collapse_reuse_restart_and_filter(self):
+        tree = self.window.processes
+        self.window.hide_root.setChecked(False)
+
+        def refresh(instance, start):
+            p = DaemonProcess(10, start, 1, "group", (0,) * 4, 1, 100, 5.0)
+            self.bridge.runtime_received.emit(RuntimeSnapshot(instance, 1, 1, (p,)))
+            return tree.topLevelItem(0)
+
+        parent = refresh("first", 30)
+        parent.setExpanded(True)
+        old, = self.bridge.thread_targets
+        parent.setExpanded(False)
+        self.assertFalse(self.bridge.thread_targets)
+        self.assertEqual(parent.childCount(), 0)
+        parent.setExpanded(True)
+        self.bridge.threads_received.emit(old, ConnectionError())
+        self.assertIn("Loading", parent.child(0).text(1))
+        token, = self.bridge.thread_targets
+        self.bridge.threads_received.emit(token, ConnectionError())
+        self.assertIn("unavailable", parent.child(0).text(1))
+        self.bridge.threads_received.emit(token, ThreadSnapshot(1, (
+            DaemonThread(10, 30, "main", 0, 5, None, None),
+        ), False))
+        self.assertEqual(parent.childCount(), 2)
+        replacement = refresh("first", 31)
+        self.assertFalse(replacement.isExpanded())
+        self.assertFalse(self.bridge.thread_targets)
+        replacement.setExpanded(True)
+        restarted = refresh("second", 31)
+        self.assertFalse(restarted.isExpanded())
+        restarted.setExpanded(True)
+        self.window.hide_root.setChecked(True)
+        self.assertFalse(self.bridge.thread_targets)
+        self.assertEqual(tree.topLevelItemCount(), 0)
 
     def test_context_menu_has_current_and_always_actions_for_owned_processes(self):
         with mock.patch.object(self.window, "_own_uid", 1000):

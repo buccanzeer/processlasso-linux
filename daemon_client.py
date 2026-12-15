@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import stat
 import struct
+import time
 
 
 SOCKET_PATH = Path("/run/processlasso-linux/daemon.sock")
@@ -58,6 +59,47 @@ class SettingsSnapshot:
 
     revision: int
     settings: dict
+
+
+@dataclass(frozen=True)
+class DaemonThread:
+    """One task in a selected thread group, including its own CPU counter."""
+
+    tid: int
+    start_time_ticks: int
+    comm: str
+    cpu_seconds: float
+    nice: int
+    affinity: str | None
+    ionice: tuple[int, int] | None
+
+    @classmethod
+    def from_wire(cls, row):
+        if not isinstance(row, dict):
+            raise DaemonProtocolError("Invalid thread record")
+        tid, start = row.get("tid"), row.get("start_time_ticks")
+        name, seconds, nice = row.get("comm"), row.get("cpu_seconds"), row.get("nice")
+        affinity, io = row.get("affinity"), row.get("ionice")
+        if (type(tid) is not int or not 0 < tid < 2**32 or not _byte_count(start)
+                or not isinstance(name, str) or not _nonnegative_number(seconds)
+                or type(nice) is not int or not -20 <= nice <= 19
+                or (affinity is not None and (not isinstance(affinity, str) or not affinity.strip()))):
+            raise DaemonProtocolError("Invalid thread metrics")
+        if io is not None and (
+            not isinstance(io, list) or len(io) != 2 or any(type(x) is not int for x in io)
+            or not 0 <= io[0] <= 3 or not 0 <= io[1] <= (7 if io[0] in (1, 2) else 0)
+        ):
+            raise DaemonProtocolError("Invalid thread I/O priority")
+        return cls(tid, start, name, float(seconds), nice, affinity, None if io is None else tuple(io))
+
+
+@dataclass(frozen=True)
+class ThreadSnapshot:
+    """Monotonic receipt time and read-only details for one expanded process."""
+
+    at: float
+    threads: tuple[DaemonThread, ...]
+    complete: bool
 
 
 @dataclass(frozen=True)
@@ -548,6 +590,19 @@ class DaemonClient:
         """Read the most recent polling attempt from the single runtime owner."""
         with self._connect("get_runtime") as (_, reader):
             return self._receive_runtime(reader)
+
+    def get_threads(self, instance, pid, start_time_ticks):
+        """Read the selected process lifetime without subscribing or changing any process."""
+        with self._connect("get_threads", instance=instance, pid=pid,
+                           start_time_ticks=start_time_ticks) as (_, reader):
+            message = self._receive(reader, ("threads",))
+        records, complete = message.get("threads"), message.get("complete")
+        if not isinstance(records, list) or type(complete) is not bool:
+            raise DaemonProtocolError("Invalid thread snapshot")
+        threads = tuple(DaemonThread.from_wire(row) for row in records)
+        if len({row.tid for row in threads}) != len(threads):
+            raise DaemonProtocolError("Duplicate thread ID")
+        return ThreadSnapshot(time.monotonic(), threads, complete)
 
     def register_game(self, name, *, settings_revision=None, profile_id=None):
         """Register this process and optionally request a placement from a committed revision."""

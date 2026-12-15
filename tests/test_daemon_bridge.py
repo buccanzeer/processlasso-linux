@@ -129,6 +129,38 @@ class DaemonBridgeTests(unittest.TestCase):
         self.assertEqual(received, [threading.get_ident()])
         self.assertTrue(all(identity != threading.get_ident() for identity in self.client.thread_ids))
 
+    def test_thread_queries_coalesce_and_do_not_occupy_the_edit_slot(self):
+        self.connected()
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        received = []
+        callers = []
+
+        def read(instance, pid, start):
+            callers.append((threading.get_ident(), pid))
+            entered.set()
+            release.wait(2)
+            if pid == 55:
+                raise OSError("gone")
+            return pid
+
+        self.client.get_threads = read
+        self.bridge.threads_received.connect(lambda key, details: received.append((key, details)))
+        self.bridge.refresh_threads({1: ("test", 54, 120)})
+        self.assertTrue(entered.wait(1))
+        self.bridge.refresh_threads({2: ("test", 57, 300)})
+        for _ in range(3):
+            self.bridge.refresh_threads({3: ("test", 55, 200)})
+        self.assertTrue(self.bridge.submit_settings(1, {"monitor": {}}))
+        self.assertTrue(self.client.patch_entered.wait(1))
+        release.set()
+        self.wait_for(lambda: len(received) == 2)
+        self.assertEqual([pid for _, pid in callers], [54, 55])
+        self.assertTrue(all(tid != threading.get_ident() for tid, _ in callers))
+        self.assertEqual(received[0], (1, 54))
+        self.assertIsInstance(received[1][1], OSError)
+
     def test_account_stream_and_patch_have_separate_channels(self):
         """Account revisions and replies remain distinct from shared settings (PLL-ACCOUNT)."""
         account, shared, replies, shared_replies = [], [], [], []

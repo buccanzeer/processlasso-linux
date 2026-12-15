@@ -396,3 +396,35 @@ fn account_settings_are_separate_from_shared_policy() {
         .unwrap()
         .contains("ACCOUNT_MARKER=one"));
 }
+
+#[test]
+fn thread_query_is_read_only_and_bound_to_the_selected_lifetime() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let frame = request(&mut client, json!({"version":1,"type":"get_runtime"}));
+    let pid = std::process::id();
+    let process = frame["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["pid"] == pid)
+        .unwrap();
+    let mut query = json!({"version":1,"type":"get_threads","instance":frame["instance"],
+        "pid":pid,"start_time_ticks":process["start_time_ticks"]});
+    let response = request(&mut client, query.clone());
+    assert_eq!(response["type"], "threads");
+    let rows = response["threads"].as_array().unwrap();
+    let tid = unsafe { libc::gettid() } as u32;
+    assert!(rows.iter().any(|r| r["tid"] == pid));
+    assert!(rows
+        .iter()
+        .any(|r| r["tid"] == tid && r["cpu_seconds"].is_number()));
+    query["instance"] = json!("previous");
+    assert_eq!(
+        request(&mut client, query.clone())["code"],
+        "threads_unavailable"
+    );
+    query["instance"] = frame["instance"].clone();
+    query["start_time_ticks"] = json!(process["start_time_ticks"].as_u64().unwrap() + 1);
+    assert_eq!(request(&mut client, query)["code"], "threads_unavailable");
+}

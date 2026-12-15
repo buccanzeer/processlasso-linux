@@ -1,7 +1,8 @@
 """PLL-STATUS-001: deliver daemon settings and runtime to a Qt client.
 
 Three interruptible workers consume daemon streams and coalesce unread snapshots;
-a request worker handles one settings edit or process action at a time. A Qt timer emits
+a separate worker reads expanded thread groups on demand. A request worker
+handles one settings edit or process action at a time. A Qt timer emits
 the latest stream values and completed request results on the object's thread.
 
 Boundaries:
@@ -30,6 +31,7 @@ class DaemonBridge(QObject):
     account_status_changed = pyqtSignal(str)
     settings_received = pyqtSignal(object)
     runtime_received = pyqtSignal(object)
+    threads_received = pyqtSignal(object, object)
     status_changed = pyqtSignal(str)
     settings_result = pyqtSignal(object)
     process_rules_result = pyqtSignal(object)
@@ -48,6 +50,7 @@ class DaemonBridge(QObject):
         self._interrupts = {}
         self._connected = set()
         self._latest = {}
+        self._thread_reads = {}
         self._request = None
         self._result = None
         self._busy = False
@@ -71,6 +74,7 @@ class DaemonBridge(QObject):
             for kind in ("settings", "runtime", "account_settings")
         ]
         self._threads.append(threading.Thread(target=self._perform_request, daemon=True))
+        self._threads.append(threading.Thread(target=self._read_threads, daemon=True))
         for thread in self._threads:
             thread.start()
         self._timer.start()
@@ -82,6 +86,7 @@ class DaemonBridge(QObject):
         self._timer.stop()
         with self._condition:
             self._stop.set()
+            self._thread_reads.clear()
             interrupts = tuple(self._interrupts.values())
             self._request = None
             self._condition.notify_all()
@@ -100,6 +105,33 @@ class DaemonBridge(QObject):
             self._desired_account_status = "stopped"
         self._set_status("stopped")
         self._set_account_status("stopped")
+
+    def refresh_threads(self, targets):
+        """Keep at most one pending read per expansion and drop collapsed groups."""
+        with self._condition:
+            if self._stop.is_set():
+                return
+            for token in self._thread_reads.keys() - targets.keys():
+                del self._thread_reads[token]
+            self._thread_reads.update(targets)
+            if targets:
+                self._condition.notify_all()
+
+    def _read_threads(self):
+        """Use an independent worker so thread inspection cannot occupy the edit slot."""
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._stop.is_set() or self._thread_reads)
+                if self._stop.is_set():
+                    return
+                token = next(iter(self._thread_reads))
+                selection = self._thread_reads.pop(token)
+            try:
+                result = self._client.get_threads(*selection)
+            except Exception as exc:
+                result = exc
+            with self._condition:
+                self._latest.setdefault("threads", {})[token] = result
 
     def submit_settings(self, base_revision, changes):
         """Copy one revisioned edit into the slot; return False when unavailable."""
@@ -250,6 +282,9 @@ class DaemonBridge(QObject):
             self.account_settings_received.emit(latest["account_settings"])
         if not self._stop.is_set() and "runtime" in latest:
             self.runtime_received.emit(latest["runtime"])
+        for token, details in latest.get("threads", {}).items():
+            if not self._stop.is_set():
+                self.threads_received.emit(token, details)
         if not self._stop.is_set() and result is not None:
             kind, value = result
             output = {

@@ -35,9 +35,10 @@ Steam handoff.
 - **Processes** shows process CPU, RAM, GPU, current and saved affinity and nice, plus
   game and ProBalance status. The vertical bars show usage by Linux CPU ID. Hover over
   a bar for its current percentage, average and peak over the last 120 samples. A dash marks a
-  missing reading. Right-click a process owned by your account for affinity,
-  nice, I/O priority, and signal actions. Use the **Always** actions to save shared rules for
-  the process name.
+  missing reading. Click the arrow beside a process name or double-click the row to see its
+  threads. Thread CPU usage appears on the second reading. Right-click a process owned by
+  your account for affinity, nice, I/O priority, and signal actions. Use the **Always** actions
+  to save shared rules for the process name.
 - **Games** shows active sessions and scheduler status below your game defaults and profiles.
   A green flash marks newly detected sessions. Use the account settings to configure affinity,
   nice priority, wrappers, environment, launch autofocus, and MFG.

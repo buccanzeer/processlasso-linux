@@ -332,7 +332,7 @@ fn encode(frame: Frame<'_>) -> Arc<Vec<u8>> {
     try_encode(frame).unwrap_or_else(oversized_runtime)
 }
 
-fn try_encode(frame: Frame<'_>) -> Option<Arc<Vec<u8>>> {
+fn try_encode(frame: impl Serialize) -> Option<Arc<Vec<u8>>> {
     let mut output = Bounded(Vec::new());
     serde_json::to_writer(&mut output, &frame).ok()?;
     output.0.push(b'\n');
@@ -706,6 +706,46 @@ impl Runtime {
                     "process action result unavailable",
                 ))
             })
+    }
+
+    /// Public process details are read on demand by the connection worker. Release the
+    /// publication lock before walking tasks so large groups cannot stall the main poller.
+    pub(crate) fn thread_frame(&self, instance: &str, identity: ProcessIdentity) -> Arc<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Threads {
+            version: u32,
+            #[serde(rename = "type")]
+            kind: &'static str,
+            complete: bool,
+            threads: Vec<processlasso_daemon::process_sampler::ThreadSample>,
+        }
+        let unavailable = || {
+            error(
+                "threads_unavailable",
+                "process changed or threads unavailable",
+            )
+        };
+        if instance != &*self.instance {
+            return unavailable();
+        }
+        let Some(uid) = self.latest.lock().unwrap().owners.get(&identity).copied() else {
+            return unavailable();
+        };
+        let mut frame = Threads {
+            version: 1,
+            kind: "threads",
+            complete: false,
+            threads: Vec::new(),
+        };
+        let budget = MAX_JSON - serde_json::to_vec(&frame).unwrap().len();
+        let Ok((threads, complete)) = LinuxProcessSampler::system()
+            .and_then(|reader| reader.thread_samples(identity, uid, budget))
+        else {
+            return unavailable();
+        };
+        frame.threads = threads;
+        frame.complete = complete;
+        try_encode(frame).unwrap_or_else(unavailable)
     }
 
     /// Return the current shared frame, waiting up to one second when `after` is still current.

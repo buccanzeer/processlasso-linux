@@ -86,6 +86,18 @@ pub struct ProcessSample {
     pub gpu_memory_used: Option<u64>,
 }
 
+/// Public task metrics for an expanded process. CPU time is cumulative per TID lifetime.
+#[derive(Debug, Serialize)]
+pub struct ThreadSample {
+    pub tid: u32,
+    pub start_time_ticks: u64,
+    pub comm: String,
+    pub cpu_seconds: f64,
+    pub nice: i32,
+    pub affinity: Option<String>,
+    pub ionice: Option<(u8, u8)>,
+}
+
 /// One same-owner thread's boot-local identity, nice value, and optional observed controls.
 ///
 /// `identity.pid` is the thread ID. Affinity is a sorted, merged list of inclusive CPU ranges;
@@ -197,6 +209,71 @@ impl LinuxProcessSampler {
     pub fn owned_live_identity(&self, pid: u32, uid: u32) -> Option<ProcessIdentity> {
         let (stat, uids, _) = read_process(&self.proc_root.join(pid.to_string()), pid)?;
         (uids == [uid; 4] && !stat.is_zombie).then_some(stat.identity)
+    }
+
+    /// Read only the requested task directory, without changing policy cursors or CPU baselines.
+    /// Reject a changed leader, and mark churn or a full reply as a partial snapshot.
+    pub fn thread_samples(
+        &self,
+        identity: ProcessIdentity,
+        uid: u32,
+        mut bytes: usize,
+    ) -> io::Result<(Vec<ThreadSample>, bool)> {
+        let verify = || {
+            if self.owned_live_identity(identity.pid, uid) != Some(identity) {
+                return Err(io::Error::other("thread group changed"));
+            }
+            Ok(())
+        };
+        verify()?;
+        let tasks = self.proc_root.join(identity.pid.to_string()).join("task");
+        let mut rows = Vec::new();
+        let mut complete = true;
+        // Even unreadable entries consume work. Bound the walk by the reply capacity.
+        let max_entries = bytes / std::mem::size_of::<ThreadSample>();
+        for (index, entry) in fs::read_dir(tasks)?.enumerate() {
+            if index >= max_entries {
+                complete = false;
+                break;
+            }
+            let row = entry.ok().and_then(|entry| {
+                let tid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                let (stat, uids, status) = read_process(&entry.path(), tid)?;
+                if stat.is_zombie || uids != [uid; 4] {
+                    return None;
+                }
+                let ionice = (self.proc_root == Path::new("/proc"))
+                    .then(|| thread_ionice(tid))
+                    .flatten();
+                let after = parse_stat(&read_proc_file(&entry.path().join("stat")).ok()?, tid)?;
+                if after.identity != stat.identity || after.is_zombie {
+                    return None;
+                }
+                Some(ThreadSample {
+                    tid,
+                    start_time_ticks: stat.identity.start_time_ticks,
+                    comm: stat.comm,
+                    cpu_seconds: stat.cpu_ticks as f64 / self.ticks_per_second as f64,
+                    nice: stat.nice,
+                    affinity: parse_affinity(&status).map(|ranges| format_cpu_ranges(&ranges)),
+                    ionice,
+                })
+            });
+            let Some(row) = row else {
+                complete = false;
+                continue;
+            };
+            let size = serde_json::to_vec(&row)?.len() + 1;
+            let Some(remaining) = bytes.checked_sub(size) else {
+                complete = false;
+                break;
+            };
+            bytes = remaining;
+            rows.push(row);
+        }
+        verify()?;
+        rows.sort_unstable_by_key(|row| row.tid);
+        Ok((rows, complete))
     }
 
     /// Read targeted control observations for one same-owner leader lifetime (PLL-STATUS-001).
@@ -652,6 +729,44 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn thread_details_check_lifetimes_ownership_and_response_size() {
+        let (fixture, sampler) = Fixture::new();
+        fixture.process(31, 131, 15);
+        let leader = ProcessIdentity {
+            pid: 31,
+            start_time_ticks: 131,
+        };
+        fs::write(
+            fixture.0.join("31/status"),
+            "Pid: 31\nUid: 1000 1000 1000 1000\n",
+        )
+        .unwrap();
+        thread_fixture(&fixture, 32, [1000; 4]);
+        let (rows, complete) = sampler.thread_samples(leader, 1000, 1024).unwrap();
+        assert!(complete);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!((row.tid, row.start_time_ticks), (32, 132));
+        assert_eq!(row.comm, "game (worker)");
+        assert_eq!(row.cpu_seconds, 0.25);
+        assert_eq!(row.affinity.as_deref(), Some("0-3,7-8"));
+        assert_eq!(row.nice, -5);
+        assert!(!sampler.thread_samples(leader, 1000, 1).unwrap().1);
+        thread_fixture(&fixture, 33, [1001; 4]);
+        let (rows, complete) = sampler.thread_samples(leader, 1000, 1024).unwrap();
+        assert!(!complete);
+        assert_eq!(rows.len(), 1);
+        assert!(sampler.thread_samples(leader, 1001, 1024).is_err());
+        fixture.process(31, 999, 15);
+        fs::write(
+            fixture.0.join("31/status"),
+            "Pid: 31\nUid: 1000 1000 1000 1000\n",
+        )
+        .unwrap();
+        assert!(sampler.thread_samples(leader, 1000, 1024).is_err());
     }
 
     /// Verify bounded owned records and optional controls without issuing fixture host syscalls.

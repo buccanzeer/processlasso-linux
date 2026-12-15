@@ -126,6 +126,16 @@ per-process records and uses PID plus kernel start-time ticks as process identit
 parent PID, `comm`, the four Linux UID values, nice value, RSS bytes, and CPU percentage. A new
 identity starts with zero CPU. Successful samples replace the CPU baseline map.
 
+Use `get_threads` with the runtime `instance`, `pid` and `start_time_ticks` for read-only details
+of a process in the latest shared sample. The daemon verifies the live leader identity and owner
+before and after reading its task directory. This request uses a separate bounded reply and leaves
+the runtime subscription and policy sampling unchanged. A stale or unreadable group returns
+`threads_unavailable`. The `threads` reply contains a `threads` array and `complete`, which is false
+if an entry was skipped or the list reached the 1 MiB frame budget. Each row carries `tid`,
+`start_time_ticks`, `comm`, cumulative `cpu_seconds`, `nice`, and nullable `affinity` and `ionice`
+(class and level). Thread names and metrics have the same shared visibility as process metrics.
+No account settings or process control requests are involved.
+
 The `hardware` object reports per-CPU percentages, system RAM, and device-level DRM GPU metrics.
 These sources are independent: unavailable CPU, RAM, or GPU data is `null` while available siblings
 remain present. CPU percentages use Linux CPU IDs as vector indices, with null entries for CPUs that
@@ -529,6 +539,12 @@ On disconnect, the desktop marks readings as stale and tries to reconnect. When 
 window or quit the desktop; closing the window hides it while keeping its daemon connections active.
 The tray tooltip reports the connection state, then the average available CPU sample while connected.
 Without a system tray, `--minimized` starts the window minimized. Monitoring continues in the daemon.
+
+Click the arrow beside a process name or double-click its row to expand the thread group.
+The desktop requests details for expanded processes while the tree is visible. The PID column
+then shows the thread ID on each child, including the main thread whose ID matches the PID.
+CPU usage needs two observations of the same thread lifetime. Collapsing clears its history.
+Thread rows are read-only. Use the parent for process actions and saved rules.
 
 The **ProBalance** tab contains its machine-wide controls. **Settings** groups monitor, CPU,
 feature, scheduler, and game CCD preferences. These two tabs share a draft and a save action.
