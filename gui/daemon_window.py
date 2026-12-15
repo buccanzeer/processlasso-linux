@@ -217,12 +217,10 @@ class DaemonWindow(QMainWindow):
         }
         self._show_processes()
         hardware = frame.hardware
-        cpu = [value for value in (hardware.cpu_percent or ()) if value is not None] if hardware else []
-        if cpu:
-            self.cpu.update_cpu(cpu)
-        else:
-            self.cpu.clear_history()
+        readings = hardware.cpu_percent if hardware else None
+        self.cpu.update_cpu(readings)
         if self._tray is not None and self._connected:
+            cpu = [value for value in (readings or ()) if value is not None]
             summary = f"CPU avg {sum(cpu) / len(cpu):.0f}%" if cpu else "CPU sample unavailable"
             self._tray.setToolTip(f"Process Lasso Linux — {summary}")
         self.resources.update_snapshot({

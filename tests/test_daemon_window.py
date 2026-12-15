@@ -269,13 +269,13 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertNotIn("ProBalance", row)
         self.assertEqual(self.window.games.item(0, 0).text(), "Test Game")
         self.assertIn("cache", self.window.games_page.scheduler_status.text())
-        self.assertEqual(self.window.cpu._history, [1.0])
+        self.assertEqual(self.window.cpu._history, [(1.0, None)])
         self.bridge.runtime_received.emit(RuntimeSnapshot(
             "second", 1, 5, None, DaemonHardware((4.0,), None, None),
         ))
         self.assertEqual(self.window.processes.rowCount(), 0)
         self.assertIn("unavailable", self.window.process_status.text())
-        self.assertEqual(self.window.cpu._history, [4.0])
+        self.assertEqual(self.window.cpu._history, [(4.0,)])
 
     def test_process_owners_and_root_filter_use_the_latest_sample(self):
         root = DaemonProcess(1, 10, 0, "systemd", (0,) * 4, 0, 0, 0.0)
@@ -306,7 +306,7 @@ class DaemonWindowTests(unittest.TestCase):
 
             self.window.hide_root.setChecked(False)
             self.assertEqual(owners_by_pid(), {1: "root", 15: "player", 33: "42002"})
-            self.assertEqual(self.window.cpu._history, [4.0])
+            self.assertEqual(self.window.cpu._history, [(4.0,)])
             self.bridge.runtime_received.emit(RuntimeSnapshot("daemon", 2, 5, (root,)))
             self.assertEqual(owners_by_pid(), {1: "root"})
 
@@ -397,7 +397,11 @@ class DaemonWindowTests(unittest.TestCase):
             bridge.runtime_received.emit(RuntimeSnapshot(
                 "runtime", 1, 0, (), DaemonHardware((20.0, None, 50.0), None, None),
             ))
+            self.assertEqual(window.cpu._history, [(20.0, None, 50.0)])
             self.assertIn("CPU avg 35%", window._tray.toolTip())
+            bridge.runtime_received.emit(RuntimeSnapshot("runtime", 2, 0, ()))
+            self.assertEqual(window.cpu._history, [])
+            self.assertIn("CPU sample unavailable", window._tray.toolTip())
             bridge.status_changed.emit("disconnected")
             self.assertIn("disconnected", window._tray.toolTip())
             with mock.patch.object(QApplication, "quit") as quit_app:

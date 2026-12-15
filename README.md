@@ -33,9 +33,11 @@ Steam handoff.
 ## Desktop
 
 - **Processes** shows process CPU, RAM, GPU, current and saved affinity and nice, plus
-  game and ProBalance status. It also shows system CPU history and resource use. Right-click a
-  process owned by your account for affinity, nice, I/O priority, and signal actions. Use the
-  **Always** actions to save shared rules for the process name.
+  game and ProBalance status. Each logical CPU has a live meter and a trace of its last 120
+  samples. CPU numbers match Linux affinity IDs. A dash means the reading is unavailable.
+  Scroll the meters to see extra rows. Right-click a process owned by your account for affinity,
+  nice, I/O priority, and signal actions. Use the **Always** actions to save shared rules for
+  the process name.
 - **Games** shows active sessions and scheduler status below your game defaults and profiles.
   A green flash marks newly detected sessions. Use the account settings to configure affinity,
   nice priority, wrappers, environment, launch autofocus, and MFG.
