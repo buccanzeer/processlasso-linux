@@ -314,19 +314,29 @@ class DaemonClientTests(unittest.TestCase):
         self.assertIsNone(old.affinity_variants)
         self.assertIsNone(old.always_affinity)
         self.assertIsNone(old.always_nice)
+        self.assertIsNone(old.current_ionice)
+        self.assertIsNone(old.always_ionice)
         self.assertFalse(old.in_game)
         enriched = {**row, "current_affinity": "0-7", "affinity_variants": 3,
                     "always_affinity": "2-5",
-                    "always_nice": {"type": "absolute", "value": -2}, "in_game": True}
+                    "always_nice": {"type": "absolute", "value": -2},
+                    "current_ionice": [2, 4], "always_ionice": {"class": 3, "level": None},
+                    "in_game": True}
         self.serve(runtime_response(2, [enriched]))
         process, = self.client.get_runtime().processes
         self.assertEqual(process.current_affinity, "0-7")
         self.assertEqual(process.affinity_variants, 3)
         self.assertEqual(process.always_affinity, "2-5")
         self.assertEqual(process.always_nice, LaunchNice("absolute", -2))
+        self.assertEqual(process.current_ionice, (2, 4))
+        self.assertEqual(process.always_ionice, (3, None))
         self.assertTrue(process.in_game)
         for key, invalid in (("current_affinity", []), ("always_affinity", ""), ("always_nice", 7),
-                             ("in_game", 1), ("affinity_variants", "3"), ("affinity_variants", 1)):
+                             ("in_game", 1), ("affinity_variants", "3"), ("affinity_variants", 1),
+                             ("current_ionice", "2/4"), ("current_ionice", [4, 0]),
+                             ("current_ionice", [2, 8]), ("always_ionice", 2),
+                             ("always_ionice", {"class": 4}),
+                             ("always_ionice", {"class": 2, "level": 8})):
             with self.subTest(key=key), self.assertRaises(DaemonProtocolError):
                 DaemonProcess.from_wire({**enriched, key: invalid})
 

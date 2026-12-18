@@ -532,11 +532,13 @@ enforcement. Game placement applies once at launch.
 Run `python main.py` with the daemon socket already available. The Processes and Games tabs
 show daemon samples and the last observed scheduler preference. The process table shows the CPU
 set covering the process and every thread in its thread group, the nice value observed on the
-process leader, plus explicit saved affinity and nice rules. The runtime uses the optional
-`current_affinity`, `affinity_variants`, `always_affinity`, and `always_nice` fields for those
-columns. `affinity_variants` counts the distinct CPU sets in the group and appears only when its
-threads differ; the column tooltip names the count and points at the expanded rows. Saved rules
-remain visible during a one-time override. The **Status** column shows
+process leader, plus explicit saved affinity, nice and I/O priority rules. The runtime uses the
+optional `current_affinity`, `affinity_variants`, `always_affinity`, `always_nice`,
+`current_ionice` and `always_ionice` fields for those columns. `current_ionice` reports the I/O
+class and level observed on the process leader, and `0/0` means no explicit I/O priority has ever
+been set, so Linux applies its default. `affinity_variants` counts the distinct CPU sets in the
+group and appears only when its threads differ; the column tooltip names the count and points at
+the expanded rows. Saved rules remain visible during a one-time override. The **Status** column shows
 **🔥 Game** for verified session members and **⏸ Throttled** for corroborated ProBalance state.
 On disconnect, the desktop marks readings as stale and tries to reconnect. When a system tray is available, the tray menu can show or hide the
 window or quit the desktop; closing the window hides it while keeping its daemon connections active.

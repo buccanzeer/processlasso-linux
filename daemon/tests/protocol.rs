@@ -444,6 +444,20 @@ fn thread_query_is_read_only_and_bound_to_the_selected_lifetime() {
     if let Some(variants) = process.get("affinity_variants") {
         assert!(variants.as_u64().expect("variant count") >= 2);
     }
+
+    // The live leader read reports this process's own I/O priority in canonical class/level form.
+    let ionice = process["current_ionice"]
+        .as_array()
+        .expect("own process I/O priority");
+    let class = ionice[0].as_u64().expect("I/O class");
+    let level = ionice[1].as_u64().expect("I/O level");
+    assert!(
+        class <= 3 && level <= 7,
+        "unreported I/O priority: {ionice:?}"
+    );
+    if class == 0 || class == 3 {
+        assert_eq!(level, 0, "default and idle classes carry no level");
+    }
     query["instance"] = json!("previous");
     assert_eq!(
         request(&mut client, query.clone())["code"],

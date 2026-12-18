@@ -130,6 +130,7 @@ fn project_policies(
                 .filter(|affinity| affinity.kind == AffinityKind::Always)
                 .map(|affinity| affinity.cpulist.to_string());
             row.always_nice = policy.nice.clone();
+            row.always_ionice = policy.ionice.clone();
             controls.planned(uid, row.identity, policy)
         });
     }
@@ -303,14 +304,18 @@ fn encode_previews(base: Frame<'_>, mut processes: Option<&mut [ProcessSample]>)
             let name = row.name.take();
             let current_affinity = row.current_affinity.take();
             let affinity_variants = row.affinity_variants.take();
+            let current_ionice = row.current_ionice.take();
             let always_affinity = row.always_affinity.take();
             let always_nice = row.always_nice.take();
+            let always_ionice = row.always_ionice.take();
             had_enrichment |= policy.is_some()
                 || name.is_some()
                 || current_affinity.is_some()
                 || affinity_variants.is_some()
+                || current_ionice.is_some()
                 || always_affinity.is_some()
-                || always_nice.is_some();
+                || always_nice.is_some()
+                || always_ionice.is_some();
         }
     }
     if had_enrichment {
@@ -873,7 +878,7 @@ mod tests {
     fn saved_process_state_and_verified_membership() {
         use processlasso_daemon::{
             manual_overrides::{ManualOverrides, PolicyField},
-            process_policy::NicePolicy,
+            process_policy::{IoPriority, NicePolicy},
         };
         let row = ProcessSample {
             identity: ProcessIdentity {
@@ -886,8 +891,10 @@ mod tests {
             planned_policy: None,
             current_affinity: None,
             affinity_variants: None,
+            current_ionice: None,
             always_affinity: None,
             always_nice: None,
+            always_ionice: None,
             in_game: false,
             uids: [1000; 4],
             is_zombie: false,
@@ -901,7 +908,10 @@ mod tests {
         let policies = PolicySet::from_settings(
             serde_json::json!({
                 "cpu": {"default_affinity":"0-1"},
-                "process_policies": [{"process_name":"game.exe", "affinity":"4,2-3", "nice":5}]
+                "process_policies": [
+                    {"process_name":"game.exe", "affinity":"4,2-3", "nice":5,
+                     "ionice_class":2, "ionice_level":4}
+                ]
             })
             .as_object()
             .unwrap(),
@@ -914,6 +924,9 @@ mod tests {
             .unwrap();
         overrides
             .record(1000, row.identity, PolicyField::Nice)
+            .unwrap();
+        overrides
+            .record(1000, row.identity, PolicyField::IoPriority)
             .unwrap();
         let controls = ProcessControls::open(Some(path.clone()), "boot");
         let allowed = HashSet::from([1000]);
@@ -929,6 +942,13 @@ mod tests {
         );
         assert_eq!(rows[0].always_affinity.as_deref(), Some("2-4"));
         assert_eq!(rows[0].always_nice, Some(NicePolicy::Absolute { value: 5 }));
+        assert_eq!(
+            rows[0].always_ionice,
+            Some(IoPriority {
+                class: 2,
+                level: Some(4),
+            })
+        );
         assert!(rows[0].planned_policy.is_none());
         assert!(rows[0].in_game);
         let mut unverified = [row.clone()];
@@ -976,6 +996,7 @@ mod tests {
         );
         assert!(fallback[0].always_affinity.is_none());
         assert!(fallback[0].always_nice.is_none());
+        assert!(fallback[0].always_ionice.is_none());
         assert_eq!(
             fallback[0]
                 .planned_policy
@@ -1041,8 +1062,10 @@ mod tests {
             planned_policy: None,
             current_affinity: None,
             affinity_variants: None,
+            current_ionice: None,
             always_affinity: None,
             always_nice: None,
+            always_ionice: None,
             in_game: false,
             uids: [0; 4],
             is_zombie: false,
@@ -1062,6 +1085,11 @@ mod tests {
             always_nice: Some(processlasso_daemon::process_policy::NicePolicy::Absolute {
                 value: 5,
             }),
+            current_ionice: Some((2, 4)),
+            always_ionice: Some(processlasso_daemon::process_policy::IoPriority {
+                class: 2,
+                level: Some(4),
+            }),
             in_game: true,
             probalance_status: Some(processlasso_daemon::probalance::ProBalanceStatus::Throttled),
             ..sample.clone()
@@ -1074,6 +1102,8 @@ mod tests {
         assert!(public["processes"][0].get("current_affinity").is_none());
         assert!(public["processes"][0].get("affinity_variants").is_none());
         assert!(public["processes"][0].get("always_affinity").is_none());
+        assert!(public["processes"][0].get("current_ionice").is_none());
+        assert!(public["processes"][0].get("always_ionice").is_none());
         assert!(public["processes"][0].get("always_nice").is_none());
         assert_eq!(public["processes"][0]["in_game"], true);
 

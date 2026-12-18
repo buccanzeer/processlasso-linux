@@ -243,6 +243,7 @@ class DaemonWindowTests(unittest.TestCase):
             54, 430, 2, "test", (1000,) * 4, -3, 0, 0.0,
             planned_policy=DaemonPolicy("default", "0-3", None, None),
             always_nice=LaunchNice("absolute", 0), probalance_status="restoring",
+            current_ionice=(2, 4), always_ionice=(3, None),
         )
         self.bridge.runtime_received.emit(RuntimeSnapshot("daemon", 1, 5, (process,)))
         row = self.process_cells(0)
@@ -250,6 +251,8 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(row["Affinity Always"], "—")
         self.assertEqual(row["Nice Current"], -3)
         self.assertEqual(row["Nice Always"], 0)
+        self.assertEqual(row["I/O Priority Current"], "2/4")
+        self.assertEqual(row["I/O Priority Always"], "3/0")
         self.assertEqual(row["Status"], "⏸ Throttled")
 
     def test_process_column_order_puts_status_last_and_metrics_after_owner(self):
@@ -258,7 +261,8 @@ class DaemonWindowTests(unittest.TestCase):
             [table.headerItem().text(col).replace("\n", " ")
              for col in range(table.columnCount())],
             ["PID", "Process", "Owner", "CPU %", "RAM MiB", "GPU %", "GPU memory MiB",
-             "Affinity Current", "Affinity Always", "Nice Current", "Nice Always", "Status"],
+             "Affinity Current", "Affinity Always", "Nice Current", "Nice Always",
+             "I/O Priority Current", "I/O Priority Always", "Status"],
         )
 
     def test_affinity_column_reports_the_group_and_flags_thread_variation(self):
@@ -358,6 +362,7 @@ class DaemonWindowTests(unittest.TestCase):
         self.bridge.runtime_received.emit(RuntimeSnapshot("d", 1, 1, (p, other)))
         self.assertFalse(self.bridge.thread_targets)
         parent = tree.topLevelItem(0)
+        assert parent is not None
         pos = QPoint(130, tree.visualItemRect(parent).center().y())
         QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=pos)
         QTest.mouseDClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=pos)
@@ -382,7 +387,13 @@ class DaemonWindowTests(unittest.TestCase):
         self.assertEqual(child.text(3), "—")
         self.assertEqual(child.text(7), "4-7")
         self.assertEqual(child.data(9, 0), -3)
-        self.assertIn("2/4", child.text(11))
+        self.assertEqual(child.data(11, 0), "2/4")
+        self.assertEqual(child.data(12, 0), "")
+        self.assertEqual(child.text(13), "Thread")
+        # A thread whose I/O priority could not be read shows the dash, not a fake class.
+        main_row = parent.child(0)
+        assert main_row is not None
+        self.assertEqual(main_row.data(11, 0), "—")
         tree.setCurrentItem(child)
         tree.sortItems(1, Qt.SortOrder.AscendingOrder)
         self.bridge.runtime_received.emit(RuntimeSnapshot("d", 2, 1, (other, p)))

@@ -123,6 +123,8 @@ class DaemonProcess:
     affinity_variants: int | None = None
     always_affinity: str | None = None
     always_nice: LaunchNice | None = None
+    current_ionice: tuple[int, int] | None = None
+    always_ionice: tuple[int, int | None] | None = None
     in_game: bool = False
 
     @classmethod
@@ -162,6 +164,24 @@ class DaemonProcess:
         if variants is not None and (type(variants) is not int or not 2 <= variants <= 65_535):
             raise DaemonProtocolError("Invalid daemon process affinity variants")
         always_nice = row.get("always_nice")
+        io_current = row.get("current_ionice")
+        if io_current is not None and (
+            not isinstance(io_current, list) or len(io_current) != 2
+            or any(type(value) is not int for value in io_current)
+            or not 0 <= io_current[0] <= 3
+            or not 0 <= io_current[1] <= (7 if io_current[0] in (1, 2) else 0)
+        ):
+            raise DaemonProtocolError("Invalid daemon process I/O priority")
+        io_always = row.get("always_ionice")
+        if io_always is not None:
+            if not isinstance(io_always, dict):
+                raise DaemonProtocolError("Invalid daemon process I/O priority rule")
+            io_class, io_level = io_always.get("class"), io_always.get("level")
+            if (type(io_class) is not int or not 0 <= io_class <= 3
+                    or (io_level is not None and (
+                        type(io_level) is not int or not 0 <= io_level <= 7))):
+                raise DaemonProtocolError("Invalid daemon process I/O priority rule")
+            io_always = (io_class, io_level)
         in_game = row.get("in_game", False)
         if type(in_game) is not bool:
             raise DaemonProtocolError("Invalid daemon process game status")
@@ -173,6 +193,8 @@ class DaemonProcess:
             current_affinity=current_affinity, affinity_variants=variants,
             always_affinity=always_affinity,
             always_nice=None if always_nice is None else LaunchNice.from_wire(always_nice),
+            current_ionice=None if io_current is None else tuple(io_current),
+            always_ionice=io_always,
             in_game=in_game,
         )
 

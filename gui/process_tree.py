@@ -46,6 +46,30 @@ def _affinity_hint(process):
     return hint
 
 
+def _io_reading(value):
+    """Show an observed I/O priority as class/level, or a dash when it could not be read."""
+    return "—" if value is None else f"{value[0]}/{value[1]}"
+
+
+def _io_rule_value(rule):
+    """Show a saved I/O priority rule with the level Linux applies when one is omitted."""
+    if rule is None:
+        return "—"
+    cls, level = rule
+    return f"{cls}/{level if level is not None else (4 if cls == 2 else 0)}"
+
+
+def _io_hint(process):
+    """Explain whose I/O priority the row reports and what an unset value means."""
+    if process.current_ionice is None:
+        return "No I/O priority could be read for this process."
+    hint = f"I/O priority of the process leader: {process.current_ionice[0]}/" \
+           f"{process.current_ionice[1]}."
+    if process.current_ionice[0] == 0:
+        hint += " 0/0 means no explicit I/O priority was ever set, so Linux applies its default."
+    return hint + " Each thread reports its own priority in its expanded row."
+
+
 def _set_cells(item, values):
     for column, value in enumerate(values):
         item.setData(column, Qt.ItemDataRole.DisplayRole, value)
@@ -80,9 +104,12 @@ class _ProcessItem(QTreeWidgetItem):
             "—" if process.gpu_percent is None else round(process.gpu_percent, 1),
             "—" if process.gpu_memory_used is None else round(process.gpu_memory_used / 2**20, 1),
             process.current_affinity or "—", process.always_affinity or "—",
-            process.nice, _nice_policy_value(process.always_nice), _process_badges(process),
+            process.nice, _nice_policy_value(process.always_nice),
+            _io_reading(process.current_ionice), _io_rule_value(process.always_ionice),
+            _process_badges(process),
         ))
         self.setToolTip(7, _affinity_hint(process))
+        self.setToolTip(11, _io_hint(process))
 
     def reset_threads(self, message=None):
         self.previous = None
@@ -113,10 +140,11 @@ class _ProcessItem(QTreeWidgetItem):
             if child is None:
                 child = self.children[key] = QTreeWidgetItem(self)
             cpu = _cpu_percent(t, old.get(t.tid), elapsed)
-            status = "Thread" if t.ionice is None else f"Thread · I/O {t.ionice[0]}/{t.ionice[1]}"
             _set_cells(child, (t.tid, t.comm or str(t.tid), self.text(2), cpu,
-                               "", "", "", t.affinity or "—", "", t.nice, "", status))
-            child.setToolTip(1, f"Thread {t.tid} of PID {self.identity[1]} · {status}")
+                               "", "", "", t.affinity or "—", "", t.nice, "",
+                               _io_reading(t.ionice), "", "Thread"))
+            child.setToolTip(1, f"Thread {t.tid} of PID {self.identity[1]}. "
+                                "Thread details are read-only.")
         if not snapshot.complete:
             self.children[None] = QTreeWidgetItem(self, ["", "Partial thread list"])
 
@@ -131,7 +159,8 @@ class ProcessTree(QTreeWidget):
         self._expanded = {}
         self.setHeaderLabels([
             "PID", "Process", "Owner", "CPU %", "RAM MiB", "GPU %", "GPU memory MiB",
-            "Affinity\nCurrent", "Affinity\nAlways", "Nice\nCurrent", "Nice\nAlways", "Status",
+            "Affinity\nCurrent", "Affinity\nAlways", "Nice\nCurrent", "Nice\nAlways",
+            "I/O Priority\nCurrent", "I/O Priority\nAlways", "Status",
         ])
         self.setTreePosition(1)
         self.setUniformRowHeights(True)
@@ -143,7 +172,7 @@ class ProcessTree(QTreeWidget):
         self.header().resizeSections(QHeaderView.ResizeMode.ResizeToContents)
         self.setColumnWidth(0, max(80, self.columnWidth(0)))
         self.setColumnWidth(1, max(200, self.columnWidth(1)))
-        self.setColumnWidth(11, max(self.columnWidth(11),
+        self.setColumnWidth(13, max(self.columnWidth(13),
                                     self.fontMetrics().horizontalAdvance("🔥 Game · ⏸ Throttled") + 20))
         for column, tip in {
             0: "Process ID, or thread ID on a child row.",
@@ -153,6 +182,11 @@ class ProcessTree(QTreeWidget):
             8: "Saved process-specific CPU affinity rule.",
             9: "Nice value observed on the process leader or thread.",
             10: "Saved absolute nice value or offset and bounds.",
+            11: "I/O priority observed on the process leader or thread, as class/level. "
+                "0/0 means no explicit I/O priority was ever set.",
+            12: "Saved process-specific I/O priority rule. Rules apply to every thread; "
+                "child rows leave it blank because the rule belongs to the process.",
+            13: "Game and ProBalance state, or read-only thread details.",
         }.items():
             self.headerItem().setToolTip(column, tip)
         self.itemExpanded.connect(self._expand)

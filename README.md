@@ -33,10 +33,12 @@ Steam handoff.
 ## Desktop
 
 - **Processes** shows process CPU, RAM, GPU, the CPU set covering the process and all its
-  threads, current and saved nice, plus game and ProBalance status. The vertical bars show usage
+  threads, current and saved nice, current and saved I/O priority, plus game and ProBalance
+  status. The vertical bars show usage
   by Linux CPU ID; hover over a bar for its current percentage, average and peak over the last
   120 samples, and a dash marks a missing reading. Click the arrow beside a process name or
-  double-click the row to see its threads, each with its own CPU set; thread CPU usage appears on
+  double-click the row to see its threads, each with its own CPU set and I/O priority; thread CPU
+  usage appears on
   the second reading. Right-click a process owned by your account for affinity, nice, I/O
   priority, and signal actions. Use the **Always** actions to save shared rules for the process
   name.

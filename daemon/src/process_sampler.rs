@@ -16,7 +16,7 @@ use crate::{
     cpu_list::{format_cpu_ranges, normalize_cpu_ranges, parse_cpu_ranges},
     hardware::GpuProcessSample,
     probalance::ProBalanceStatus,
-    process_policy::{EffectivePolicy, NicePolicy},
+    process_policy::{EffectivePolicy, IoPriority, NicePolicy},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -62,6 +62,10 @@ pub struct ProcessSample {
     /// Uniform, single-threaded, and unreadable groups omit the field (PLL-STATUS-001).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub affinity_variants: Option<u16>,
+    /// Linux I/O class and level observed on the process leader, absent when the read fails or a
+    /// test proc root stands in for `/proc`. Class 0 means no explicit I/O priority (PLL-STATUS-001).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_ionice: Option<(u8, u8)>,
     /// Explicit saved exact-name affinity, retained even while a temporary manual rule suppresses
     /// it from `planned_policy`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -70,6 +74,10 @@ pub struct ProcessSample {
     /// it from `planned_policy`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub always_nice: Option<NicePolicy>,
+    /// Explicit saved exact-name I/O priority rule, retained even while a temporary manual rule
+    /// suppresses it from `planned_policy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always_ionice: Option<IoPriority>,
     /// Whether this eligible owner is a verified session member with this exact process lifetime
     /// (PLL-STATUS-001).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -249,9 +257,7 @@ impl LinuxProcessSampler {
                 if stat.is_zombie || uids != [uid; 4] {
                     return None;
                 }
-                let ionice = (self.proc_root == Path::new("/proc"))
-                    .then(|| thread_ionice(tid))
-                    .flatten();
+                let ionice = observe_ionice(&self.proc_root, tid);
                 let after = parse_stat(&read_proc_file(&entry.path().join("stat")).ok()?, tid)?;
                 if after.identity != stat.identity || after.is_zombie {
                     return None;
@@ -360,10 +366,7 @@ impl LinuxProcessSampler {
                     return None;
                 }
                 let affinity = parse_affinity(&status);
-                // Fixtures never query real host PIDs, even when their numeric IDs coincide.
-                let ionice = (self.proc_root == Path::new("/proc"))
-                    .then(|| thread_ionice(tid))
-                    .flatten();
+                let ionice = observe_ionice(&self.proc_root, tid);
                 let (after, uids, _) = read_process(&directory, tid)?;
                 if before.identity != after.identity
                     || uids != [uid; 4]
@@ -542,8 +545,10 @@ impl LinuxProcessSampler {
                 planned_policy: None,
                 current_affinity,
                 affinity_variants,
+                current_ionice: observe_ionice(&self.proc_root, pid),
                 always_affinity: None,
                 always_nice: None,
+                always_ionice: None,
                 in_game: false,
                 uids,
                 is_zombie: stat.is_zombie,
@@ -748,6 +753,14 @@ fn thread_ionice(tid: u32) -> Option<(u8, u8)> {
     // IOPRIO_WHO_PROCESS=1 targets precisely this TID and ioprio_get has no write side effects.
     let value = unsafe { libc::syscall(libc::SYS_ioprio_get, 1i32, tid) };
     canonical_ionice(value)
+}
+
+/// Observe one task's I/O priority, but only against the real `/proc`. Fixtures borrow process
+/// numbers that live tasks may also hold, so a probe there would report someone else's priority.
+fn observe_ionice(proc_root: &Path, tid: u32) -> Option<(u8, u8)> {
+    (proc_root == Path::new("/proc"))
+        .then(|| thread_ionice(tid))
+        .flatten()
 }
 
 /// Decode Linux I/O priority: default and idle require level zero; RT and best-effort allow
@@ -1200,6 +1213,10 @@ mod tests {
         let public = serde_json::to_value(&rows[0]).unwrap();
         assert_eq!(public["current_affinity"], "0-1,8-15,24-31");
         assert_eq!(public["affinity_variants"], 3);
+        // Fixtures stand in for /proc, so no task's I/O priority is probed for a borrowed pid.
+        assert!(rows[0].current_ionice.is_none());
+        assert!(public.get("current_ionice").is_none());
+        assert!(public.get("always_ionice").is_none());
 
         // Tasks that share the leader's set leave the variant count absent.
         task_affinity(&fixture, 31, 32, "0-3");
