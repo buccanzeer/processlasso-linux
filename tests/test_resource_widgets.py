@@ -4,9 +4,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import unittest
 from unittest.mock import patch
 from PyQt6.QtCore import QEvent
-from PyQt6.QtGui import QHelpEvent
+from PyQt6.QtGui import QColor, QHelpEvent
 from PyQt6.QtWidgets import QApplication, QToolTip
-from gui.cpu_bars import CpuHistoryWidget, _LOAD
+from gui.cpu_bars import CpuHistoryWidget, _BG_FALLBACK, _LOAD
 from gui.resource_summary import ResourceSummaryWidget
 
 
@@ -86,6 +86,26 @@ class ResourceWidgetTests(unittest.TestCase):
         self.assertEqual(widget._history[-1], (None, None))
         widget.update_cpu(())
         self.assertFalse(widget._history)
+
+    def test_background_follows_the_theme_instead_of_a_hardcoded_box(self):
+        widget = CpuHistoryWidget()
+        widget.resize(600, widget.height())
+        widget.show()
+        self.addCleanup(widget.close)
+        # A colour no constant in the widget could invent, so an exact match can
+        # only come from the palette the active stylesheet resolves.
+        self.app.setStyleSheet("QWidget { background-color: #4a5566; }")
+        self.addCleanup(self.app.setStyleSheet, "")
+        widget.update_cpu((30, 40, 50))
+        self.app.processEvents()
+        image = widget.viewport().grab().toImage()
+        expected = QColor("#4a5566")
+        self.assertTrue(any(image.pixelColor(x, y) == expected
+                            for x in range(image.width()) for y in range(image.height())),
+                        "the strip background must be the surrounding theme colour")
+        self.assertFalse(any(image.pixelColor(x, y) == _BG_FALLBACK
+                             for x in range(image.width()) for y in range(image.height())),
+                         "the retired hardcoded backdrop must not survive on screen")
 
     def test_missing_gpu_readings_remain_explicit(self):
         widget = ResourceSummaryWidget()

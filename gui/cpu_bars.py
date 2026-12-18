@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QEvent, QRect, Qt
-from PyQt6.QtGui import QColor, QPainter
+from PyQt6.QtGui import QColor, QPainter, QPalette
 from PyQt6.QtWidgets import QAbstractScrollArea, QFrame, QSizePolicy, QToolTip
 
 
-_BG = QColor("#1b1e20")
+_BG_FALLBACK = QColor("#1b1e20")
 _LABEL = QColor("#b5c1cb")
 _TRACK = QColor("#39444c")
 _LOAD = QColor("#4bdc9b")
@@ -103,7 +103,13 @@ class CpuHistoryWidget(QAbstractScrollArea):
 
     def paintEvent(self, event):
         p = QPainter(self.viewport())
-        p.fillRect(self.viewport().rect(), _BG)
+        # Paint the background the viewport itself resolves from the active theme,
+        # so the strip carries its surroundings' colour instead of drawing a hard
+        # dark box that only happens to suit one dark palette.
+        background = self.viewport().palette().color(QPalette.ColorRole.Base)
+        if background.alpha() == 0:
+            background = _BG_FALLBACK
+        p.fillRect(self.viewport().rect(), background)
         p.setPen(_LABEL)
         center = Qt.AlignmentFlag.AlignCenter
         if not self._history:
