@@ -189,7 +189,7 @@ class DaemonWindow(QMainWindow):
         self._show_processes()
         hardware = frame.hardware
         readings = hardware.cpu_percent if hardware else None
-        self.cpu.update_cpu(readings)
+        self.cpu.update_cpu(readings, hardware.cpu_mhz if hardware else None)
         if self._tray is not None and self._connected:
             cpu = [value for value in (readings or ()) if value is not None]
             summary = f"CPU avg {sum(cpu) / len(cpu):.0f}%" if cpu else "CPU sample unavailable"

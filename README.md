@@ -36,7 +36,9 @@ Steam handoff.
   threads, current and saved nice, current and saved I/O priority, plus game and ProBalance
   status. The vertical bars show usage
   by Linux CPU ID; hover over a bar for its current percentage, average and peak over the last
-  120 samples, and a dash marks a missing reading. Click the arrow beside a process name or
+  120 samples, and a dash marks a missing reading. When the daemon reports CPU frequencies, the
+  row beneath the bars shows each core's current GHz, and hover adds the exact MHz. Click the
+  arrow beside a process name or
   double-click the row to see its threads, each with its own CPU set and I/O priority; thread CPU
   usage appears on
   the second reading. Right-click a process owned by your account for affinity, nice, I/O

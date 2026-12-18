@@ -186,6 +186,14 @@ fn runtime_is_shared_and_survives_client_lifetimes() {
         assert_eq!(frame["instance"], instance);
         assert_eq!(frame["settings_revision"], 1);
         assert!(frame["processes"].is_array());
+        if let Some(speed) = frame["hardware"]["cpu_mhz"].as_array() {
+            assert!(speed.iter().all(|value| {
+                value.is_null()
+                    || value
+                        .as_f64()
+                        .is_some_and(|mhz| (0.0..=10_000.0).contains(&mhz))
+            }));
+        }
     }
     let generation = frames[0]["generation"].as_u64().unwrap();
     drop(clients);

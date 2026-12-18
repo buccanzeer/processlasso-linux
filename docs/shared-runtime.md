@@ -136,10 +136,13 @@ if an entry was skipped or the list reached the 1 MiB frame budget. Each row car
 (class and level). Thread names and metrics have the same shared visibility as process metrics.
 No account settings or process control requests are involved.
 
-The `hardware` object reports per-CPU percentages, system RAM, and device-level DRM GPU metrics.
+The `hardware` object reports per-CPU percentages, per-CPU current frequencies in MHz,
+system RAM, and device-level DRM GPU metrics.
 These sources are independent: unavailable CPU, RAM, or GPU data is `null` while available siblings
 remain present. CPU percentages use Linux CPU IDs as vector indices, with null entries for CPUs that
-lack a delta baseline. RAM usage is `MemTotal - MemAvailable`, in bytes. GPU entries identify DRM
+lack a delta baseline. `cpu_mhz` uses the same indices for each CPU's frequency read from its
+cpufreq `scaling_cur_freq` attribute, with null when that attribute is missing, unreadable, or
+above 10 GHz; null is not zero. RAM usage is `MemTotal - MemAvailable`, in bytes. GPU entries identify DRM
 devices and may have null utilization or memory counters when a driver attribute is unavailable.
 GPU readings use DRM sysfs and the optional NVIDIA Management Library (`libnvidia-ml.so.1`). The
 daemon loads NVML once. It uses the PCI address to merge the two sources, prefers available NVIDIA

@@ -6,7 +6,7 @@ from unittest.mock import patch
 from PyQt6.QtCore import QEvent
 from PyQt6.QtGui import QColor, QHelpEvent
 from PyQt6.QtWidgets import QApplication, QToolTip
-from gui.cpu_bars import CpuHistoryWidget, _BG_FALLBACK, _LOAD
+from gui.cpu_bars import CpuHistoryWidget, _BG_FALLBACK, _LOAD, _SPEED
 from gui.resource_summary import ResourceSummaryWidget
 
 
@@ -66,6 +66,52 @@ class ResourceWidgetTests(unittest.TestCase):
             self.assertIn("25.0%", text)
             self.assertIn("Average 50.0%", text)
             self.assertIn("Peak 75.0%", text)
+
+    def test_cpu_speed_adds_a_ghz_row_and_hover_mhz(self):
+        widget = CpuHistoryWidget()
+        widget.resize(1400, widget.height())
+        widget.show()
+        self.addCleanup(widget.close)
+        font_height = widget.fontMetrics().height()
+
+        def speed_pixels(image):
+            ratio = image.devicePixelRatio()
+            top = round((widget._BAR_HEIGHT + 4 + font_height) * ratio)
+            bottom = round((widget._BAR_HEIGHT + 4 + 2 * font_height) * ratio)
+            hits = 0
+            for x in range(round(widget._gutter * ratio), image.width()):
+                for y in range(top, bottom):
+                    c = image.pixelColor(x, y)
+                    if (abs(c.red() - _SPEED.red()) <= 24
+                            and abs(c.green() - _SPEED.green()) <= 24
+                            and abs(c.blue() - _SPEED.blue()) <= 24):
+                        hits += 1
+            return hits
+
+        compact = widget.height()
+        widget.update_cpu((10,) * 32, speed=(3812.0,) * 31 + (1200.0,))
+        self.app.processEvents()
+        self.assertEqual(widget.height(), compact + font_height)
+        self.assertGreater(speed_pixels(widget.viewport().grab().toImage()), 50)
+        pos = widget._cell(31).center()
+        event = QHelpEvent(QEvent.Type.ToolTip, pos, widget.viewport().mapToGlobal(pos))
+        with patch.object(QToolTip, "showText") as show:
+            QApplication.sendEvent(widget.viewport(), event)
+            self.assertIn("Speed 1200 MHz", show.call_args.args[1])
+        widget.resize(300, widget.height())
+        self.app.processEvents()
+        self.assertLess(widget._pitch, widget._speed_width)
+        self.assertEqual(speed_pixels(widget.viewport().grab().toImage()), 0)
+        pos = widget._cell(0).center()
+        event = QHelpEvent(QEvent.Type.ToolTip, pos, widget.viewport().mapToGlobal(pos))
+        with patch.object(QToolTip, "showText") as show:
+            QApplication.sendEvent(widget.viewport(), event)
+            self.assertIn("Speed 3812 MHz", show.call_args.args[1])
+        widget.update_cpu((10,) * 32)
+        widget.resize(1400, widget.height())
+        self.app.processEvents()
+        self.assertIsNone(widget._speed)
+        self.assertEqual(widget.height(), compact)
 
     def test_many_cpus_scroll_and_reflow_when_the_count_changes(self):
         widget = CpuHistoryWidget()

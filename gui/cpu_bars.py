@@ -1,4 +1,4 @@
-"""Compact vertical usage meters indexed by Linux CPU ID."""
+"""Compact vertical usage meters and a GHz readout indexed by Linux CPU ID."""
 from __future__ import annotations
 
 from PyQt6.QtCore import QEvent, QRect, Qt
@@ -10,10 +10,11 @@ _BG_FALLBACK = QColor("#1b1e20")
 _LABEL = QColor("#b5c1cb")
 _TRACK = QColor("#39444c")
 _LOAD = QColor("#4bdc9b")
+_SPEED = QColor("#8fa3ad")
 
 
 class CpuHistoryWidget(QAbstractScrollArea):
-    """One row of meters with per-CPU details available on hover."""
+    """One row of meters, an optional speed row, and per-CPU details on hover."""
 
     _HISTORY_LEN = 120
     _MIN_PITCH = 8
@@ -22,12 +23,14 @@ class CpuHistoryWidget(QAbstractScrollArea):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._history: list[tuple[float | None, ...]] = []
+        self._speed: tuple[float | None, ...] | None = None
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._layout_meters()
 
-    def update_cpu(self, percpu: tuple[float | None, ...] | None):
+    def update_cpu(self, percpu: tuple[float | None, ...] | None,
+                   speed: tuple[float | None, ...] | None = None):
         if not percpu:
             self.clear_history()
             return
@@ -36,14 +39,19 @@ class CpuHistoryWidget(QAbstractScrollArea):
             None if value is None else max(0.0, min(value, 100.0)) for value in percpu
         ))
         del self._history[:-self._HISTORY_LEN]
-        if count_changed:
+        had_speed = self._speed is not None
+        self._speed = None if not speed else tuple(
+            None if value is None else max(0.0, value) for value in speed
+        )
+        if count_changed or (self._speed is not None) != had_speed:
             self._layout_meters()
         self.viewport().update()
 
     def clear_history(self):
-        """Drop samples when a shared stream restarts or has no CPU reading."""
-        if self._history:
+        """Drop samples and speed readings when a shared stream restarts or lacks readings."""
+        if self._history or self._speed is not None:
             self._history.clear()
+            self._speed = None
             self._layout_meters()
             self.viewport().update()
 
@@ -59,10 +67,12 @@ class CpuHistoryWidget(QAbstractScrollArea):
         self._label_step = 1
         while self._label_step * self._pitch < self._label_width:
             self._label_step *= 2
+        self._speed_width = metrics.horizontalAdvance("0.00") + 4
         bar = self.horizontalScrollBar()
         bar.setPageStep(self._visible)
         bar.setRange(0, max(0, count - self._visible))
-        height = self._BAR_HEIGHT + metrics.height() + 6
+        rows = 2 if self._speed is not None else 1
+        height = self._BAR_HEIGHT + metrics.height() * rows + 6
         self.setFixedHeight(height + (bar.sizeHint().height() if bar.maximum() else 0))
 
     def resizeEvent(self, event):
@@ -84,11 +94,17 @@ class CpuHistoryWidget(QAbstractScrollArea):
         return QRect(left, 0, right - left, self.viewport().height())
 
     def _tooltip(self, cpu):
+        speed = (self._speed[cpu] if self._speed is not None and cpu < len(self._speed)
+                 else None)
+        speed_line = ""
+        if self._speed is not None:
+            speed_line = (f"\nSpeed {speed:.0f} MHz" if speed is not None
+                          else "\nSpeed unavailable")
         value = self._history[-1][cpu]
         if value is None:
-            return f"CPU {cpu}  ·  Reading unavailable"
+            return f"CPU {cpu}  ·  Reading unavailable{speed_line}"
         values = [row[cpu] for row in self._history if cpu < len(row) and row[cpu] is not None]
-        return (f"CPU {cpu}  ·  {value:.1f}%\n"
+        return (f"CPU {cpu}  ·  {value:.1f}%{speed_line}\n"
                 f"Average {sum(values) / len(values):.1f}%  ·  Peak {max(values):.1f}%")
 
     def viewportEvent(self, event):
@@ -119,7 +135,11 @@ class CpuHistoryWidget(QAbstractScrollArea):
         current = self._history[-1]
         values = [v for v in current if v is not None]
         average = f"{sum(values) / len(values):.0f}%" if values else "—"
-        p.drawText(QRect(0, 0, self._gutter, self.viewport().height()), center, f"CPU\n{average}")
+        # The optional third gutter line labels the per-core GHz row beneath the CPU IDs;
+        # pitches too narrow to hold the digits leave the exact MHz to the hover detail.
+        speed_row = self._speed is not None and self._pitch >= self._speed_width
+        heading = f"CPU\n{average}\nGHz" if speed_row else f"CPU\n{average}"
+        p.drawText(QRect(0, 0, self._gutter, self.viewport().height()), center, heading)
         first = self.horizontalScrollBar().value()
         for column in range(self._visible):
             cpu = first + column
@@ -139,3 +159,14 @@ class CpuHistoryWidget(QAbstractScrollArea):
                         self.viewport().width() - self._label_width)
                 label = QRect(x, self._BAR_HEIGHT + 4, self._label_width, self.fontMetrics().height())
                 p.drawText(label, center, str(cpu))
+        speeds = self._speed
+        if speed_row and speeds is not None:
+            row_top = self._BAR_HEIGHT + 4 + self.fontMetrics().height()
+            p.setPen(_SPEED)
+            for column in range(self._visible):
+                cpu = first + column
+                value = speeds[cpu] if cpu < len(speeds) else None
+                cell = self._cell(column)
+                label = QRect(cell.x() + (cell.width() - self._speed_width) // 2,
+                              row_top, self._speed_width, self.fontMetrics().height())
+                p.drawText(label, center, "—" if value is None else f"{value / 1000:.2f}")

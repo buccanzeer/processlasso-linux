@@ -349,13 +349,24 @@ class DaemonClientTests(unittest.TestCase):
         self.serve(response("runtime", instance="daemon-instance", generation=2,
                             settings_revision=2, processes=[], hardware={
                                 "cpu_percent": [32, None, 0.0],
+                                "cpu_mhz": [3812.5, None, 0],
                                 "ram": {"used": 64, "total": 256, "percent": 25},
                                 "gpus": [{"id": "pci:001", "name": "GPU", "utilization": None,
                                           "memory_used": None, "memory_total": 1024}],
                             }))
         expected = DaemonHardware((32.0, None, 0.0), DaemonRam(64, 256, 25.0),
-                                  (DaemonGpu("pci:001", "GPU", None, None, 1024),))
+                                  (DaemonGpu("pci:001", "GPU", None, None, 1024),),
+                                  (3812.5, None, 0.0))
         self.assertEqual(self.client.get_runtime().hardware, expected)
+
+    def test_runtime_rejects_malformed_cpu_speeds(self):
+        for speed in ([], ["fast"], [None, -1], [None, 10001.0], {"a": 1}, [True]):
+            with self.subTest(speed=speed):
+                self.serve(response("runtime", instance="daemon-instance", generation=1,
+                                    settings_revision=1, processes=[],
+                                    hardware={"cpu_percent": None, "cpu_mhz": speed}))
+                with self.assertRaises(DaemonProtocolError):
+                    self.client.get_runtime()
 
     def test_game_registration_sends_only_the_name_and_parses_private_reply(self):
         received = self.serve(response("game_registered", id="game-id", token="marker"))

@@ -1,13 +1,15 @@
 //! Provides read-only CPU, RAM, and GPU device summaries for PLL-STATUS-001.
 //!
-//! CPU percentages come from Linux procfs counters, RAM usage comes from `MemAvailable`, and GPU
-//! device readings come from DRM sysfs attributes and optional NVIDIA NVML. Each source and
-//! device metric is optional so one unavailable reading does not erase other hardware results.
+//! CPU percentages come from Linux procfs counters, current CPU frequencies come from per-CPU
+//! cpufreq `scaling_cur_freq` attributes, RAM usage comes from `MemAvailable`, and GPU device
+//! readings come from DRM sysfs attributes and optional NVIDIA NVML. Each source and device
+//! metric is optional so one unavailable reading does not erase other hardware results.
 //!
 //! # Boundaries
 //!
-//! The sampler reads `/proc/stat`, `/proc/meminfo`, and `/sys/class/drm` and keeps CPU counters in
-//! memory between calls. The sampler owns the optional NVML client. Callers choose the cadence.
+//! The sampler reads `/proc/stat`, `/proc/meminfo`, `/sys/devices/system/cpu`, and
+//! `/sys/class/drm` and keeps CPU counters in memory between calls. The sampler owns the optional
+//! NVML client. Callers choose the cadence.
 
 use crate::nvml::{Nvml, FALLBACK_NAME};
 use serde::Serialize;
@@ -19,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 // Bounds cover large Linux hosts while limiting allocations from corrupt pseudo-files.
 const MAX_CPU_ID: usize = 1_048_575;
+const MAX_CPU_KHZ: u64 = 10_000_000;
 const MAX_STAT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEMINFO_BYTES: usize = 1024 * 1024;
 const MAX_ATTRIBUTE_BYTES: usize = 4096;
@@ -28,6 +31,8 @@ const MAX_DRM_ENTRIES: usize = 16384;
 #[derive(Debug, Serialize)]
 pub struct HardwareSample {
     pub cpu_percent: Option<Vec<Option<f64>>>,
+    /// Observed current CPU frequencies in MHz; null is unreadable, never a zero frequency.
+    pub cpu_mhz: Option<Vec<Option<f64>>>,
     pub ram: Option<RamSample>,
     pub gpus: Option<Vec<GpuSample>>,
 }
@@ -61,6 +66,7 @@ pub struct GpuProcessSample {
 pub struct LinuxHardwareSampler {
     stat: PathBuf,
     meminfo: PathBuf,
+    cpufreq: PathBuf,
     drm: PathBuf,
     previous: BTreeMap<usize, [u64; 8]>,
     nvml: OnceCell<Option<Nvml>>,
@@ -72,6 +78,7 @@ impl LinuxHardwareSampler {
         Self {
             stat: "/proc/stat".into(),
             meminfo: "/proc/meminfo".into(),
+            cpufreq: "/sys/devices/system/cpu".into(),
             drm: "/sys/class/drm".into(),
             previous: BTreeMap::new(),
             nvml: OnceCell::new(),
@@ -104,6 +111,7 @@ impl LinuxHardwareSampler {
         };
         let hardware = HardwareSample {
             cpu_percent,
+            cpu_mhz: sample_cpu_mhz(&self.cpufreq),
             ram: read_text(&self.meminfo, MAX_MEMINFO_BYTES).and_then(|text| parse_ram(&text)),
             gpus: merge_gpus(sample_drm(&self.drm), nvml),
         };
@@ -129,6 +137,44 @@ impl LinuxHardwareSampler {
         self.previous = current;
         Some(percentages)
     }
+}
+
+/// Read observed CPU frequencies in MHz from per-CPU `scaling_cur_freq` attributes (kHz).
+///
+/// Directory entries that are not CPU IDs are ignored; a missing, invalid, or oversized
+/// attribute becomes a null for that CPU ID because absence is not zero (PLL-STATUS-001).
+/// An unreadable root makes the whole source unavailable.
+fn sample_cpu_mhz(root: &Path) -> Option<Vec<Option<f64>>> {
+    let mut readings: BTreeMap<usize, Option<f64>> = BTreeMap::new();
+    for (index, entry) in fs::read_dir(root).ok()?.enumerate() {
+        if index > MAX_CPU_ID {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(id_text) = name.to_str().and_then(|text| text.strip_prefix("cpu")) else {
+            continue;
+        };
+        if id_text.is_empty() || !id_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let id = id_text.parse::<usize>().ok()?;
+        if id > MAX_CPU_ID {
+            return None;
+        }
+        readings.insert(
+            id,
+            read_number(&entry.path().join("cpufreq").join("scaling_cur_freq"))
+                .filter(|khz| *khz <= MAX_CPU_KHZ)
+                .map(|khz| khz as f64 / 1000.0),
+        );
+    }
+    let highest = *readings.last_key_value()?.0;
+    Some(
+        (0..=highest)
+            .map(|id| readings.get(&id).copied().flatten())
+            .collect(),
+    )
 }
 
 /// Prefer available NVIDIA readings on overlapping PCI devices, retaining DRM fallback fields.
@@ -388,6 +434,50 @@ mod tests {
         assert!(cpu_delta(&[0; 8], &[u64::MAX; 8]).is_none());
     }
 
+    /// Frequencies keep CPU ID indices; missing, invalid and oversized attributes stay null.
+    #[test]
+    fn cpu_speed_indices_and_bounds() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("cpufreq");
+        fs::create_dir(&root).unwrap();
+        for directory in ["cpufreq", "sched_cap"] {
+            fs::create_dir(root.join(directory)).unwrap();
+        }
+        for (id, contents) in [
+            ("cpu0", Some("3812000")),
+            ("cpu1", None),
+            ("cpu2", Some("bad")),
+            ("cpu3", Some("10000001")),
+            ("cpu4", Some("10000000")),
+        ] {
+            fs::create_dir(root.join(id)).unwrap();
+            fs::create_dir(root.join(id).join("cpufreq")).unwrap();
+            if let Some(contents) = contents {
+                fs::write(
+                    root.join(id).join("cpufreq").join("scaling_cur_freq"),
+                    contents,
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            sample_cpu_mhz(&root),
+            Some(vec![Some(3812.0), None, None, None, Some(10000.0)])
+        );
+        assert!(sample_cpu_mhz(&fixture.0).is_none());
+        assert!(sample_cpu_mhz(&fixture.0.join("missing")).is_none());
+        let wire = serde_json::to_value(HardwareSample {
+            cpu_percent: None,
+            cpu_mhz: sample_cpu_mhz(&root),
+            ram: None,
+            gpus: None,
+        })
+        .unwrap();
+        assert_eq!(wire["cpu_mhz"][0], 3812.0);
+        assert!(wire["cpu_mhz"][1].is_null());
+        assert!(wire["cpu_mhz"][3].is_null());
+    }
+
     /// RAM uses available memory, byte units and finite percentages, with strict required fields.
     #[test]
     fn ram_accounting_and_invalid_inputs() {
@@ -514,12 +604,14 @@ mod tests {
         let mut sampler = LinuxHardwareSampler {
             stat: fixture.0.join("missing"),
             meminfo: meminfo.clone(),
+            cpufreq: fixture.0.join("missing"),
             drm: fixture.0.join("missing"),
             previous: BTreeMap::new(),
             nvml: OnceCell::from(None),
         };
         let sample = serde_json::to_value(sampler.sample()).unwrap();
         assert!(sample["cpu_percent"].is_null());
+        assert!(sample["cpu_mhz"].is_null());
         assert!(sample["gpus"].is_null());
         assert_eq!(sample["ram"]["percent"], 50.0);
         assert!(read_text(&meminfo, 2).is_none());

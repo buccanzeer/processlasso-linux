@@ -243,21 +243,29 @@ class DaemonHardware:
     cpu_percent: tuple[float | None, ...] | None
     ram: DaemonRam | None
     gpus: tuple[DaemonGpu, ...] | None
+    cpu_mhz: tuple[float | None, ...] | None = None
 
     @classmethod
     def from_wire(cls, row):
         if not isinstance(row, dict):
             raise DaemonProtocolError("Invalid daemon hardware sample")
         cpu, ram, gpus = row.get("cpu_percent"), row.get("ram"), row.get("gpus")
+        speed = row.get("cpu_mhz")
         if cpu is not None and (not isinstance(cpu, list) or any(
             value is not None and not _nonnegative_number(value) for value in cpu
         )):
             raise DaemonProtocolError("Invalid daemon CPU sample")
+        if speed is not None and (not isinstance(speed, list) or not speed or any(
+            value is not None and (not _nonnegative_number(value) or value > 10_000)
+            for value in speed
+        )):
+            raise DaemonProtocolError("Invalid daemon CPU speed")
         if gpus is not None and not isinstance(gpus, list):
             raise DaemonProtocolError("Invalid daemon GPU list")
         return cls(None if cpu is None else tuple(None if value is None else float(value) for value in cpu),
                    None if ram is None else DaemonRam.from_wire(ram),
-                   None if gpus is None else tuple(DaemonGpu.from_wire(gpu) for gpu in gpus))
+                   None if gpus is None else tuple(DaemonGpu.from_wire(gpu) for gpu in gpus),
+                   None if speed is None else tuple(None if value is None else float(value) for value in speed))
 
 
 @dataclass(frozen=True)

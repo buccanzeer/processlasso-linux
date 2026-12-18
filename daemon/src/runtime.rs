@@ -1027,6 +1027,7 @@ mod tests {
     fn unavailable_and_oversized_frames() {
         let hardware = HardwareSample {
             cpu_percent: None,
+            cpu_mhz: None,
             ram: None,
             gpus: None,
         };
@@ -1049,6 +1050,7 @@ mod tests {
         let failed: serde_json::Value = serde_json::from_slice(&encode(frame)).unwrap();
         assert!(failed["processes"].is_null());
         assert!(failed["hardware"].is_object());
+        assert!(failed["hardware"]["cpu_mhz"].is_null());
         assert!(failed["hardware"]["ram"].is_null());
         assert_eq!(failed["games_verified"], false);
         let sample = ProcessSample {
