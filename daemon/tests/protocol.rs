@@ -419,6 +419,31 @@ fn thread_query_is_read_only_and_bound_to_the_selected_lifetime() {
     assert!(rows
         .iter()
         .any(|r| r["tid"] == tid && r["cpu_seconds"].is_number()));
+
+    // The process row reports the union across the group, so it covers every thread's own set.
+    let union = process["current_affinity"]
+        .as_str()
+        .expect("own process CPU set");
+    let ranges = |mask: &str| -> Vec<(u32, u32)> {
+        mask.split(',')
+            .map(|part| {
+                let (first, last) = part.split_once('-').unwrap_or((part, part));
+                (first.parse().unwrap(), last.parse().unwrap())
+            })
+            .collect()
+    };
+    let union = ranges(union);
+    assert!(rows.iter().all(|row| {
+        let Some(mask) = row["affinity"].as_str() else {
+            return true;
+        };
+        ranges(mask)
+            .iter()
+            .all(|(first, last)| union.iter().any(|(low, high)| low <= first && last <= high))
+    }));
+    if let Some(variants) = process.get("affinity_variants") {
+        assert!(variants.as_u64().expect("variant count") >= 2);
+    }
     query["instance"] = json!("previous");
     assert_eq!(
         request(&mut client, query.clone())["code"],

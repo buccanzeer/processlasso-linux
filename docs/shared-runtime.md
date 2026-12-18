@@ -530,10 +530,13 @@ enforcement. Game placement applies once at launch.
 ## Shared desktop preview
 
 Run `python main.py` with the daemon socket already available. The Processes and Games tabs
-show daemon samples and the last observed scheduler preference. The process table shows affinity
-and nice observed on the process leader, plus explicit saved affinity and nice rules. The runtime
-uses the optional `current_affinity`, `always_affinity`, and `always_nice` fields for those
-columns. Saved rules remain visible during a one-time override. The **Status** column shows
+show daemon samples and the last observed scheduler preference. The process table shows the CPU
+set covering the process and every thread in its thread group, the nice value observed on the
+process leader, plus explicit saved affinity and nice rules. The runtime uses the optional
+`current_affinity`, `affinity_variants`, `always_affinity`, and `always_nice` fields for those
+columns. `affinity_variants` counts the distinct CPU sets in the group and appears only when its
+threads differ; the column tooltip names the count and points at the expanded rows. Saved rules
+remain visible during a one-time override. The **Status** column shows
 **🔥 Game** for verified session members and **⏸ Throttled** for corroborated ProBalance state.
 On disconnect, the desktop marks readings as stale and tries to reconnect. When a system tray is available, the tray menu can show or hide the
 window or quit the desktop; closing the window hides it while keeping its daemon connections active.

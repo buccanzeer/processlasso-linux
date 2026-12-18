@@ -35,6 +35,17 @@ def _nice_policy_value(policy):
     return f"{policy.value:+d} [{policy.floor}, {policy.ceiling}]"
 
 
+def _affinity_hint(process):
+    """Explain what the current CPU set covers, including per-thread variation."""
+    if not process.current_affinity:
+        return "No CPU set was readable for this process."
+    hint = f"CPU set for the process and all its threads: {process.current_affinity}."
+    if process.affinity_variants:
+        hint += (f" Its threads use {process.affinity_variants} different CPU sets;"
+                 " expand the row to see each thread's own CPU set.")
+    return hint
+
+
 def _set_cells(item, values):
     for column, value in enumerate(values):
         item.setData(column, Qt.ItemDataRole.DisplayRole, value)
@@ -71,6 +82,7 @@ class _ProcessItem(QTreeWidgetItem):
             process.current_affinity or "—", process.always_affinity or "—",
             process.nice, _nice_policy_value(process.always_nice), _process_badges(process),
         ))
+        self.setToolTip(7, _affinity_hint(process))
 
     def reset_threads(self, message=None):
         self.previous = None
@@ -136,7 +148,8 @@ class ProcessTree(QTreeWidget):
         for column, tip in {
             0: "Process ID, or thread ID on a child row.",
             1: "Double-click a process to show or hide its threads.",
-            7: "CPU mask observed on the process leader or thread.",
+            7: "Union of the CPU sets of the process and every thread; child rows show each "
+               "thread's own CPU set.",
             8: "Saved process-specific CPU affinity rule.",
             9: "Nice value observed on the process leader or thread.",
             10: "Saved absolute nice value or offset and bounds.",

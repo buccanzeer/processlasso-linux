@@ -261,6 +261,27 @@ class DaemonWindowTests(unittest.TestCase):
              "Affinity Current", "Affinity Always", "Nice Current", "Nice Always", "Status"],
         )
 
+    def test_affinity_column_reports_the_group_and_flags_thread_variation(self):
+        server = DaemonProcess(
+            54, 430, 2, "server", (1000, 1000, 1000, 1000), 5, 2**21, 0.0,
+            current_affinity="0-31", affinity_variants=4,
+        )
+        plain = DaemonProcess(
+            55, 431, 2, "plain", (1000, 1000, 1000, 1000), 0, 0, 0.0, current_affinity="0-3")
+        self.bridge.runtime_received.emit(RuntimeSnapshot("daemon", 1, 5, (server, plain)))
+        table = self.window.processes
+        rows = {}
+        for index in range(table.topLevelItemCount()):
+            item = table.topLevelItem(index)
+            assert item is not None
+            rows[item.text(1)] = item
+        self.assertEqual(rows["server"].data(7, Qt.ItemDataRole.DisplayRole), "0-31")
+        self.assertIn("4 different CPU sets", rows["server"].toolTip(7))
+        self.assertIn("expand the row", rows["server"].toolTip(7))
+        self.assertEqual(rows["plain"].data(7, Qt.ItemDataRole.DisplayRole), "0-3")
+        self.assertNotIn("different CPU sets", rows["plain"].toolTip(7))
+        self.assertIn("process and all its threads", rows["plain"].toolTip(7))
+
     def test_renders_daemon_frames_and_resets_cpu_on_restart(self):
         process = DaemonProcess(
             54, 430, 2, "test", (1000,) * 4, 5, 2**21, 65.5, 0.0,

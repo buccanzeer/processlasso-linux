@@ -302,11 +302,13 @@ fn encode_previews(base: Frame<'_>, mut processes: Option<&mut [ProcessSample]>)
             let policy = row.planned_policy.take();
             let name = row.name.take();
             let current_affinity = row.current_affinity.take();
+            let affinity_variants = row.affinity_variants.take();
             let always_affinity = row.always_affinity.take();
             let always_nice = row.always_nice.take();
             had_enrichment |= policy.is_some()
                 || name.is_some()
                 || current_affinity.is_some()
+                || affinity_variants.is_some()
                 || always_affinity.is_some()
                 || always_nice.is_some();
         }
@@ -883,6 +885,7 @@ mod tests {
             name: Some("Game.EXE".into()),
             planned_policy: None,
             current_affinity: None,
+            affinity_variants: None,
             always_affinity: None,
             always_nice: None,
             in_game: false,
@@ -1037,6 +1040,7 @@ mod tests {
             name: None,
             planned_policy: None,
             current_affinity: None,
+            affinity_variants: None,
             always_affinity: None,
             always_nice: None,
             in_game: false,
@@ -1053,6 +1057,7 @@ mod tests {
             comm: "worker".into(),
             name: Some("x".repeat(MAX_JSON)),
             current_affinity: Some("1,".repeat(MAX_JSON)),
+            affinity_variants: Some(3),
             always_affinity: Some("2,".repeat(MAX_JSON)),
             always_nice: Some(processlasso_daemon::process_policy::NicePolicy::Absolute {
                 value: 5,
@@ -1067,6 +1072,7 @@ mod tests {
         assert_eq!(public["processes"][0]["probalance_status"], "throttled");
         assert!(public["processes"][0].get("name").is_none());
         assert!(public["processes"][0].get("current_affinity").is_none());
+        assert!(public["processes"][0].get("affinity_variants").is_none());
         assert!(public["processes"][0].get("always_affinity").is_none());
         assert!(public["processes"][0].get("always_nice").is_none());
         assert_eq!(public["processes"][0]["in_game"], true);

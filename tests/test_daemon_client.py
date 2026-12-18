@@ -311,18 +311,22 @@ class DaemonClientTests(unittest.TestCase):
                "uids": [1000] * 4, "nice": 5, "mem_rss": 64, "cpu_percent": 0.0}
         old = DaemonProcess.from_wire(row)
         self.assertIsNone(old.current_affinity)
+        self.assertIsNone(old.affinity_variants)
         self.assertIsNone(old.always_affinity)
         self.assertIsNone(old.always_nice)
         self.assertFalse(old.in_game)
-        enriched = {**row, "current_affinity": "0-7", "always_affinity": "2-5",
+        enriched = {**row, "current_affinity": "0-7", "affinity_variants": 3,
+                    "always_affinity": "2-5",
                     "always_nice": {"type": "absolute", "value": -2}, "in_game": True}
         self.serve(runtime_response(2, [enriched]))
         process, = self.client.get_runtime().processes
         self.assertEqual(process.current_affinity, "0-7")
+        self.assertEqual(process.affinity_variants, 3)
         self.assertEqual(process.always_affinity, "2-5")
         self.assertEqual(process.always_nice, LaunchNice("absolute", -2))
         self.assertTrue(process.in_game)
-        for key, invalid in (("current_affinity", []), ("always_affinity", ""), ("always_nice", 7), ("in_game", 1)):
+        for key, invalid in (("current_affinity", []), ("always_affinity", ""), ("always_nice", 7),
+                             ("in_game", 1), ("affinity_variants", "3"), ("affinity_variants", 1)):
             with self.subTest(key=key), self.assertRaises(DaemonProtocolError):
                 DaemonProcess.from_wire({**enriched, key: invalid})
 

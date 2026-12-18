@@ -31,9 +31,19 @@ pub fn parse_cpu_ranges(raw: &str) -> Option<Vec<(u16, u16)>> {
         }
         ranges.push((first, last));
     }
+    normalize_cpu_ranges(&mut ranges);
+    Some(ranges)
+}
+
+/// Sort and merge inclusive ranges in place into a canonical disjoint, nonadjacent list.
+///
+/// Ranges may overlap or repeat, which lets callers union several masks by appending all of their
+/// ranges and normalizing once. Empty input leaves an empty list.
+pub(crate) fn normalize_cpu_ranges(ranges: &mut Vec<(u16, u16)>) {
     ranges.sort_unstable();
-    let mut merged: Vec<(u16, u16)> = Vec::new();
-    for (first, last) in ranges {
+    let source = std::mem::take(ranges);
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(source.len());
+    for (first, last) in source {
         if let Some((_, previous_end)) = merged.last_mut() {
             if u32::from(first) <= u32::from(*previous_end) + 1 {
                 *previous_end = (*previous_end).max(last);
@@ -42,7 +52,7 @@ pub fn parse_cpu_ranges(raw: &str) -> Option<Vec<(u16, u16)>> {
         }
         merged.push((first, last));
     }
-    Some(merged)
+    *ranges = merged;
 }
 
 /// Expand the normalized ranges only for callers that need individual CPU IDs.

@@ -259,6 +259,7 @@ mod tests {
             name: None,
             planned_policy: None,
             current_affinity: None,
+            affinity_variants: None,
             always_affinity: None,
             always_nice: None,
             in_game: false,

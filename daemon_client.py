@@ -120,6 +120,7 @@ class DaemonProcess:
     planned_policy: DaemonPolicy | None = None
     probalance_status: str | None = None
     current_affinity: str | None = None
+    affinity_variants: int | None = None
     always_affinity: str | None = None
     always_nice: LaunchNice | None = None
     in_game: bool = False
@@ -157,6 +158,9 @@ class DaemonProcess:
         if any(value is not None and (not isinstance(value, str) or not value.strip())
                for value in (current_affinity, always_affinity)):
             raise DaemonProtocolError("Invalid daemon process affinity")
+        variants = row.get("affinity_variants")
+        if variants is not None and (type(variants) is not int or not 2 <= variants <= 65_535):
+            raise DaemonProtocolError("Invalid daemon process affinity variants")
         always_nice = row.get("always_nice")
         in_game = row.get("in_game", False)
         if type(in_game) is not bool:
@@ -166,7 +170,8 @@ class DaemonProcess:
             row["nice"], row["mem_rss"], float(cpu),
             None if gpu_percent is None else float(gpu_percent), gpu_memory_used, name,
             None if policy is None else DaemonPolicy.from_wire(policy), status,
-            current_affinity=current_affinity, always_affinity=always_affinity,
+            current_affinity=current_affinity, affinity_variants=variants,
+            always_affinity=always_affinity,
             always_nice=None if always_nice is None else LaunchNice.from_wire(always_nice),
             in_game=in_game,
         )

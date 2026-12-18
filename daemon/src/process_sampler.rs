@@ -13,7 +13,7 @@
 //! limits its effects to reads and in-memory state. The daemon controls the sampling cadence.
 
 use crate::{
-    cpu_list::{format_cpu_ranges, parse_cpu_ranges},
+    cpu_list::{format_cpu_ranges, normalize_cpu_ranges, parse_cpu_ranges},
     hardware::GpuProcessSample,
     probalance::ProBalanceStatus,
     process_policy::{EffectivePolicy, NicePolicy},
@@ -29,6 +29,8 @@ const MAX_PROC_FILE_BYTES: u64 = 65_536;
 const MAX_ARG0_BYTES: u64 = 4096;
 const MAX_BASENAME_BYTES: usize = 1024;
 const MAX_ENVIRONMENT_BYTES: u64 = 1024 * 1024;
+/// Task entries examined per thread group per scan, so one huge group cannot stall the poller.
+const MAX_GROUP_TASKS: usize = 512;
 const GAME_MARKER: &[u8] = b"PROCESS_LASSO_GAME_SESSION=";
 
 /// PID and kernel start ticks distinguish a process lifetime within one boot (PLL-STATUS-001).
@@ -51,10 +53,15 @@ pub struct ProcessSample {
     /// Policy proposed from shared settings for an eligible process lifetime.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned_policy: Option<EffectivePolicy>,
-    /// Canonical observed affinity for the process leader, parsed from its identity-bracketed
-    /// status record. Missing or malformed CPU lists are omitted (PLL-STATUS-001).
+    /// Canonical CPU set covering the process and every readable thread in its thread group: the
+    /// union of the leader's mask and each task's mask. Missing or malformed CPU lists are
+    /// omitted (PLL-STATUS-001).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_affinity: Option<String>,
+    /// Distinct CPU sets observed across this thread group, present only when its threads differ.
+    /// Uniform, single-threaded, and unreadable groups omit the field (PLL-STATUS-001).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affinity_variants: Option<u16>,
     /// Explicit saved exact-name affinity, retained even while a temporary manual rule suppresses
     /// it from `planned_policy`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -455,9 +462,11 @@ impl LinuxProcessSampler {
 
     /// Scan process leaders and capture their status alongside identity-checked metrics.
     ///
-    /// The status record supplies the leader's optional affinity; malformed affinity leaves the
-    /// process sample available with that field omitted. `now` and `gpu` supply deterministic
-    /// accounting time and optional driver observations for fixture checks.
+    /// The leader's status supplies its CPU mask and the thread count; groups reporting more than
+    /// one thread contribute each readable task's mask, so `current_affinity` covers the whole
+    /// thread group. Malformed affinity leaves the process sample available with that field
+    /// omitted. `now` and `gpu` supply deterministic accounting time and optional driver
+    /// observations for fixture checks.
     fn sample_at(
         &mut self,
         now: Instant,
@@ -512,6 +521,8 @@ impl LinuxProcessSampler {
                 _ if !stat.is_zombie => process_basename(&entry.path(), &stat),
                 _ => None,
             };
+            let (current_affinity, affinity_variants) =
+                group_affinity(&self.proc_root, pid, &status);
             next.insert(
                 stat.identity,
                 ProcessBaseline {
@@ -529,7 +540,8 @@ impl LinuxProcessSampler {
                 comm: stat.comm,
                 name,
                 planned_policy: None,
-                current_affinity: parse_affinity(&status).map(|ranges| format_cpu_ranges(&ranges)),
+                current_affinity,
+                affinity_variants,
                 always_affinity: None,
                 always_nice: None,
                 in_game: false,
@@ -643,6 +655,78 @@ fn parse_stat(bytes: &[u8], pid: u32) -> Option<ProcessStat> {
         rss_pages: fields.get(21)?.parse().ok()?,
         is_zombie: matches!(*fields.first()?, "Z" | "X" | "x"),
     })
+}
+
+/// Fold a thread group's CPU masks into their union, counting how many distinct sets appear.
+///
+/// The leader's record seeds the union and its `Threads:` line skips the task walk entirely for a
+/// single-threaded group. Larger groups are walked in `/proc` order within `MAX_GROUP_TASKS`
+/// entries, reusing the leader rather than rereading it. Tasks that vanish, fail their status
+/// identity check, or carry an unreadable CPU list are skipped, so the union covers only what was
+/// observed and the count only reflects readable tasks. A truncated walk still reports a union
+/// that contains every mask it read (PLL-STATUS-001). A task that exits and has its ID reused
+/// between the listing and its record is attributed to this group, which can only widen one
+/// display cycle's union; policy writes never use these observations.
+fn group_affinity(
+    proc_root: &Path,
+    pid: u32,
+    leader_status: &[u8],
+) -> (Option<String>, Option<u16>) {
+    let mut ranges: Vec<(u16, u16)> = Vec::new();
+    let mut distinct: Vec<Vec<(u16, u16)>> = Vec::new();
+    let mut fold = |mask: Vec<(u16, u16)>| {
+        if mask.is_empty() {
+            return;
+        }
+        if !distinct.iter().any(|seen| *seen == mask) {
+            distinct.push(mask.clone());
+        }
+        ranges.extend_from_slice(&mask);
+    };
+    fold(parse_affinity(leader_status).unwrap_or_default());
+    if status_threads(leader_status) != Some(1) {
+        if let Ok(entries) = fs::read_dir(proc_root.join(pid.to_string()).join("task")) {
+            for entry in entries.take(MAX_GROUP_TASKS) {
+                let Ok(entry) = entry else { continue };
+                let Some(tid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if tid == pid {
+                    continue;
+                }
+                let Ok(status) = read_proc_file(&entry.path().join("status")) else {
+                    continue;
+                };
+                // Reuse the status identity check so a recycled TID record cannot widen the union.
+                if parse_status(&status, tid).is_none() {
+                    continue;
+                }
+                fold(parse_affinity(&status).unwrap_or_default());
+            }
+        }
+    }
+    normalize_cpu_ranges(&mut ranges);
+    (
+        (!ranges.is_empty()).then(|| format_cpu_ranges(&ranges)),
+        (distinct.len() > 1).then(|| u16::try_from(distinct.len()).unwrap_or(u16::MAX)),
+    )
+}
+
+/// Read a status record's thread count; absent or malformed counts stay unknown.
+fn status_threads(bytes: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut values = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Threads:"));
+    let value = values.next()?.trim();
+    if value.is_empty() || values.next().is_some() {
+        return None;
+    }
+    value.parse::<usize>().ok()
 }
 
 /// Parse a bounded CPU list into sorted merged inclusive ranges (PLL-STATUS-001).
@@ -1069,6 +1153,110 @@ mod tests {
         )
         .unwrap();
         assert!(sampler.sample().unwrap().is_empty());
+    }
+
+    /// Rewrite a leader status with a chosen CPU list and thread count.
+    fn leader_affinity(fixture: &Fixture, pid: u32, cpulist: &str, threads: usize) {
+        fs::write(
+            fixture.0.join(pid.to_string()).join("status"),
+            format!(
+                "Name:\tgame\nPid:\t{pid}\nUid:\t1000\t1000\t1000\t1000\n\
+                 Threads:\t{threads}\nCpus_allowed_list:\t{cpulist}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Place one task record under a leader; its `Pid:` decides whether it identifies.
+    fn task_affinity(fixture: &Fixture, pid: u32, tid: u32, cpulist: &str) {
+        let task = fixture
+            .0
+            .join(pid.to_string())
+            .join("task")
+            .join(tid.to_string());
+        fs::create_dir_all(&task).unwrap();
+        fs::write(
+            task.join("status"),
+            format!(
+                "Name:\tworker\nPid:\t{tid}\nUid:\t1000\t1000\t1000\t1000\n\
+                 Threads:\t1\nCpus_allowed_list:\t{cpulist}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A thread group reports the union of its readable masks plus how many CPU sets differ.
+    #[test]
+    fn samples_group_affinity_and_counts_thread_variants() {
+        let (fixture, mut sampler) = Fixture::new();
+        fixture.process(31, 131, 15);
+        task_affinity(&fixture, 31, 32, "1");
+        task_affinity(&fixture, 31, 33, "8-15,24-31");
+        leader_affinity(&fixture, 31, "0", 3);
+        let rows = sampler.sample().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].current_affinity.as_deref(), Some("0-1,8-15,24-31"));
+        assert_eq!(rows[0].affinity_variants, Some(3));
+        let public = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(public["current_affinity"], "0-1,8-15,24-31");
+        assert_eq!(public["affinity_variants"], 3);
+
+        // Tasks that share the leader's set leave the variant count absent.
+        task_affinity(&fixture, 31, 32, "0-3");
+        task_affinity(&fixture, 31, 33, "3,0-2");
+        leader_affinity(&fixture, 31, "0-3", 3);
+        let public = serde_json::to_value(&sampler.sample().unwrap()[0]).unwrap();
+        assert_eq!(public["current_affinity"], "0-3");
+        assert!(public.get("affinity_variants").is_none());
+
+        // `Threads: 1` means the leader is the whole group, so task records stay unread.
+        leader_affinity(&fixture, 31, "4", 1);
+        let rows = sampler.sample().unwrap();
+        assert_eq!(rows[0].current_affinity.as_deref(), Some("4"));
+        assert_eq!(rows[0].affinity_variants, None);
+
+        // A task record that no longer identifies this TID cannot widen the union.
+        fs::write(
+            fixture.0.join("31/task/32/status"),
+            "Pid:\t99\nUid:\t1000\t1000\t1000\t1000\nThreads:\t1\nCpus_allowed_list:\t30\n",
+        )
+        .unwrap();
+        task_affinity(&fixture, 31, 33, "0");
+        leader_affinity(&fixture, 31, "0", 2);
+        let rows = sampler.sample().unwrap();
+        assert_eq!(rows[0].current_affinity.as_deref(), Some("0"));
+        assert_eq!(rows[0].affinity_variants, None);
+
+        // An unreadable CPU list leaves the leader's set as the only observation.
+        fs::write(
+            fixture.0.join("31/task/32/status"),
+            "Pid:\t32\nUid:\t1000\t1000\t1000\t1000\nThreads:\t1\nCpus_allowed_list:\tbroke\n",
+        )
+        .unwrap();
+        let rows = sampler.sample().unwrap();
+        assert_eq!(rows[0].current_affinity.as_deref(), Some("0"));
+        assert_eq!(rows[0].affinity_variants, None);
+    }
+
+    /// The group walk spends its entry cap without exceeding it, however many tasks are listed.
+    #[test]
+    fn group_affinity_walk_stops_at_its_task_cap() {
+        let (fixture, mut sampler) = Fixture::new();
+        fixture.process(31, 131, 15);
+        let listed = MAX_GROUP_TASKS + 8;
+        for offset in 0..listed {
+            let tid = 500 + offset as u32;
+            task_affinity(&fixture, 31, tid, &format!("{}", offset as u16 + 32));
+        }
+        leader_affinity(&fixture, 31, "0-31", listed + 1);
+        let rows = sampler.sample().unwrap();
+        assert_eq!(rows.len(), 1);
+        let variants = rows[0].affinity_variants.expect("differing thread masks");
+        // Every task mask is distinct, so counting the whole listing would exceed the cap by far.
+        assert!(
+            (MAX_GROUP_TASKS as u16..=(MAX_GROUP_TASKS + 1) as u16).contains(&variants),
+            "counted {variants} sets from {listed} listed tasks"
+        );
     }
 
     /// Validate public metrics, ownership, detached records, and multicore CPU accounting.
